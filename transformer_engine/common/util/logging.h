@@ -2,17 +2,35 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_UTIL_LOGGING_H_
 #define TRANSFORMER_ENGINE_COMMON_UTIL_LOGGING_H_
 
-#include <cublas_v2.h>
 #include <cuda_runtime_api.h>
+#ifdef __HIP_PLATFORM_AMD__
+#include <rccl.h>
+#ifdef USE_HIPBLASLT
+#include <hipblaslt/hipblaslt.h>
+#endif
+#ifdef USE_ROCBLAS
+#define ROCBLAS_BETA_FEATURES_API
+#include <rocblas/rocblas.h>
+#endif
+#else
+#include <cublas_v2.h>
 #include <cudnn.h>
+#endif // __HIP_PLATFORM_AMD__
 #include <nvrtc.h>
 
+#ifndef __HIP_PLATFORM_AMD__
 #include "nccl.h"
+#endif
 
 #ifdef NVTE_WITH_CUBLASMP
 #include <cublasmp.h>
@@ -50,6 +68,15 @@
     }                                                                \
   } while (false)
 
+#define NCCLCHECK(cmd) do {                                \
+  ncclResult_t r = cmd;                                    \
+  if (r != ncclSuccess) {                                  \
+    printf("NCCL error %s:%d: '%s'\n", __FILE__, __LINE__, \
+           ncclGetErrorString(r));                         \
+    exit(EXIT_FAILURE);                                    \
+  }                                                        \
+} while(0)
+
 #define NVTE_CHECK_CUDA(expr)                                                 \
   do {                                                                        \
     const cudaError_t status_NVTE_CHECK_CUDA = (expr);                        \
@@ -58,6 +85,28 @@
     }                                                                         \
   } while (false)
 
+#ifdef __HIP_PLATFORM_AMD__
+#ifdef USE_HIPBLASLT //hipblaslt
+#define NVTE_CHECK_HIPBLASLT(expr)                                         \
+  do {                                                                  \
+    const hipblasStatus_t status_NVTE_CHECK_CUBLAS = (expr);            \
+    if (status_NVTE_CHECK_CUBLAS != CUBLAS_STATUS_SUCCESS) {            \
+      NVTE_ERROR("HIPBLASLT Error: ",                                   \
+                 std::to_string((int)status_NVTE_CHECK_CUBLAS));        \
+    }                                                                   \
+  } while (false)
+#endif
+#ifdef USE_ROCBLAS //rocblas
+#define NVTE_CHECK_ROCBLAS(expr)                                         \
+  do {                                                                  \
+    const rocblas_status status_NVTE_CHECK_CUBLAS = (expr);             \
+    if (status_NVTE_CHECK_CUBLAS != rocblas_status_success) {           \
+      NVTE_ERROR("ROCBLAS Error: " +                                    \
+                 std::string(rocblas_status_to_string(status_NVTE_CHECK_CUBLAS)));      \
+    }                                                                   \
+  } while (false)
+#endif
+#else //cublas
 #define NVTE_CHECK_CUBLAS(expr)                                                      \
   do {                                                                               \
     const cublasStatus_t status_NVTE_CHECK_CUBLAS = (expr);                          \
@@ -65,6 +114,7 @@
       NVTE_ERROR("cuBLAS Error: ", cublasGetStatusString(status_NVTE_CHECK_CUBLAS)); \
     }                                                                                \
   } while (false)
+#endif
 
 #define NVTE_CHECK_CUDNN(expr)                                                  \
   do {                                                                          \

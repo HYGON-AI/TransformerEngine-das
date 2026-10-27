@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
  #pragma once
@@ -15,7 +20,9 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#ifndef __HIP_PLATFORM_AMD__
 #include <cudnn.h>
+#endif
 
 #include <transformer_engine/normalization.h>
 #include <transformer_engine/transformer_engine.h>
@@ -55,7 +62,11 @@ void compute_ref_stats(NormType norm_type,
       current = static_cast<compute_t>(data[i * H + j]);
       sum_sq += (current - m) * (current - m);
     }
+#ifdef __HIP_PLATFORM_AMD__
+    rsigma[i] = 1.0/sqrtf((sum_sq / H) + epsilon);
+#else
     rsigma[i] = rsqrtf((sum_sq / H) + epsilon);
+#endif
   }
 }
 
@@ -68,8 +79,12 @@ inline auto compute_gamma(InputType gamma, const bool zero_centered_gamma, const
   // Remove the use_cudnn check here when it is supported by both backends.
   const bool zero_centered_gamma_in_weight_dtype = use_cudnn && cudnn_zero_centered_gamma_in_weight_dtype;
 
+  #if FP4_TYPE_SUPPORTED
   if constexpr (std::is_same_v<InputType, fp8e5m2> || std::is_same_v<InputType, fp8e4m3> ||
                 std::is_same_v<InputType, fp4e2m1>){
+  #else
+  if constexpr (std::is_same_v<InputType, fp8e5m2> || std::is_same_v<InputType, fp8e4m3>){
+  #endif
     compute_t g = static_cast<compute_t>(gamma);
     if (zero_centered_gamma) {
       g += static_cast<compute_t>(1.f);
@@ -78,11 +93,17 @@ inline auto compute_gamma(InputType gamma, const bool zero_centered_gamma, const
   } else {
     if (zero_centered_gamma_in_weight_dtype){
       compute_t g = static_cast<compute_t>(0.f);
+#ifndef __HIP_PLATFORM_AMD__
       InputType gi = gamma;
       if (zero_centered_gamma) {
         gi = gi + static_cast<InputType>(1.f);
       }
       g = static_cast<compute_t>(gi);
+#else
+      if (zero_centered_gamma) {
+        g += static_cast<compute_t>(1.f);
+      }
+#endif
       return g;
     } else {
       compute_t g = static_cast<compute_t>(gamma);

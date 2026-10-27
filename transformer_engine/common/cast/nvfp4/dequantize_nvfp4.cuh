@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file dequantize_nvfp4.cuh
@@ -11,9 +16,14 @@
 #ifndef TRANSFORMER_ENGINE_DEQUANTIZE_NVFP4_CUH_
 #define TRANSFORMER_ENGINE_DEQUANTIZE_NVFP4_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
 
 #include "../../common.h"
@@ -22,9 +32,18 @@
 #include "../../utils.cuh"
 #include "../mxfp8/swizzle.cuh"
 
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+#include "dequantize_mxfp4.cuh"
+#include "dequantize_transpose_mxfp4.cuh"
+#endif
+
+#ifdef __HIP_PLATFORM_AMD__
+#include "amd_detail/te_fp4.h"
+#else
 #if FP4_TYPE_SUPPORTED
 #include <cuda_fp4.h>
 #endif  // FP4_TYPE_SUPPORTED
+#endif
 
 namespace transformer_engine {
 namespace dispatch {
@@ -69,7 +88,11 @@ __global__ void __launch_bounds__(512)
   float final_scale = static_cast<float>(scale) * amax * factor_inv;
 #pragma unroll
   for (int i = 0; i < 4; i++) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    float4 current = ::transformer_engine::amd_detail::fp4e2m1x4_to_float4_hip(value.small_vec[i]);
+#else
     float4 current = static_cast<float4>(value.small_vec[i]);
+#endif
     OVec out;
     out.data.elt[0] = static_cast<OType>(current.x * final_scale);
     out.data.elt[1] = static_cast<OType>(current.y * final_scale);
@@ -82,7 +105,15 @@ __global__ void __launch_bounds__(512)
 }  // namespace dequantize_kernel
 
 inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream) {
-#if FP4_TYPE_SUPPORTED
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  if (input.has_data()) {
+    mxfp4::dequantize_rowwise(input, output, stream);
+  } else if (input.has_columnwise_data()) {
+    mxfp4::dequantize_transpose_mxfp4(input, output, stream);
+  } else {
+    NVTE_ERROR("NVFP4 dequantize requires rowwise or columnwise FP4 data.");
+  }
+#elif FP4_TYPE_SUPPORTED
   using namespace dequantize_kernel;
   CheckInputTensor(input, "input");
   CheckOutputTensor(*output, "output");

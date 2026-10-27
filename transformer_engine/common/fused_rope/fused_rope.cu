@@ -2,11 +2,19 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <assert.h>
 #include <cuda_runtime.h>
 #include <transformer_engine/fused_rope.h>
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_fp16.h>
+#endif
 
 #include "../common.h"
 #include "../util/logging.h"
@@ -51,6 +59,80 @@ __device__ void fused_rope_block_forward(const scalar_t *src, const float *freqs
   }
   __syncthreads();
 
+#ifdef __HIP_PLATFORM_AMD__
+  const int hd = d2 / 2;
+#pragma unroll
+  for (int h_id = threadIdx.y; h_id < h; h_id += blockDim.y) {
+    if (!interleaved && stride_d == 1 && o_stride_d == 1) {
+      // Non-interleaved, contiguous: pair-coprocess lower/upper halves together.
+      // On HIP: use __half2 aligned 32-bit loads (2 fp16 per instruction) for blockDim.x=32.
+      const int base_src = offset_block + h_id * stride_h;
+      const int base_dst = offset_block_dst + h_id * o_stride_h;
+// #if defined(__HIP_PLATFORM_AMD__)
+      if constexpr (std::is_same<scalar_t, __half>::value) {
+        for (int d2_id = threadIdx.x; d2_id < hd / 2; d2_id += blockDim.x) {
+          int d = d2_id * 2;
+          __half2 v_lo = *reinterpret_cast<const __half2 *>(&src[base_src + d]);
+          __half2 v_hi = *reinterpret_cast<const __half2 *>(&src[base_src + d + hd]);
+          float x0 = __half2float(__low2half(v_lo));
+          float x1 = __half2float(__high2half(v_lo));
+          float x2 = __half2float(__low2half(v_hi));
+          float x3 = __half2float(__high2half(v_hi));
+          float c0 = shared_mem_cos[d],      s0 = shared_mem_sin[d];
+          float c1 = shared_mem_cos[d + 1],  s1 = shared_mem_sin[d + 1];
+          float c2 = shared_mem_cos[d + hd], s2 = shared_mem_sin[d + hd];
+          float c3 = shared_mem_cos[d+hd+1], s3 = shared_mem_sin[d+hd+1];
+          __half2 out_lo = __halves2half2(__float2half(x0 * c0 - x2 * s0),
+                                         __float2half(x1 * c1 - x3 * s1));
+          __half2 out_hi = __halves2half2(__float2half(x2 * c2 + x0 * s2),
+                                         __float2half(x3 * c3 + x1 * s3));
+          *reinterpret_cast<__half2 *>(&dst[base_dst + d])      = out_lo;
+          *reinterpret_cast<__half2 *>(&dst[base_dst + d + hd]) = out_hi;
+        }
+      } else {
+        for (int d_id = threadIdx.x; d_id < hd; d_id += blockDim.x) {
+          float x0 = static_cast<float>(src[base_src + d_id]);
+          float x1 = static_cast<float>(src[base_src + d_id + hd]);
+          float c0 = shared_mem_cos[d_id], s0 = shared_mem_sin[d_id];
+          float c1 = shared_mem_cos[d_id + hd], s1 = shared_mem_sin[d_id + hd];
+          dst[base_dst + d_id]      = static_cast<scalar_t>(x0 * c0 - x1 * s0);
+          dst[base_dst + d_id + hd] = static_cast<scalar_t>(x1 * c1 + x0 * s1);
+        }
+      }
+// #else
+//       for (int d_id = threadIdx.x; d_id < hd; d_id += blockDim.x) {
+//         float x0 = static_cast<float>(src[base_src + d_id]);
+//         float x1 = static_cast<float>(src[base_src + d_id + hd]);
+//         float c0 = shared_mem_cos[d_id], s0 = shared_mem_sin[d_id];
+//         float c1 = shared_mem_cos[d_id + hd], s1 = shared_mem_sin[d_id + hd];
+//         dst[base_dst + d_id]      = static_cast<scalar_t>(x0 * c0 - x1 * s0);
+//         dst[base_dst + d_id + hd] = static_cast<scalar_t>(x1 * c1 + x0 * s1);
+//       }
+// #endif
+    } else {
+      // Interleaved or non-contiguous: original scalar loop.
+#pragma unroll
+      for (int d_id = threadIdx.x; d_id < d2; d_id += blockDim.x) {
+        float v_cos = shared_mem_cos[d_id];
+        float v_sin = shared_mem_sin[d_id];
+        int offset_src = offset_block + h_id * stride_h + d_id * stride_d;
+        int offset_dst = offset_block_dst + h_id * o_stride_h + d_id * o_stride_d;
+        float v_src = static_cast<float>(src[offset_src]);
+        float v_src_rotate;
+        if (!interleaved) {
+          v_src_rotate = (d_id + d2 / 2 < d2)
+                             ? -static_cast<float>(src[offset_src + (d2 / 2) * stride_d])
+                             : static_cast<float>(src[offset_src + (d2 / 2 - d2) * stride_d]);
+        } else {
+          v_src_rotate = (d_id % 2 == 0)
+                             ? -static_cast<float>(src[offset_src + stride_d])
+                             : static_cast<float>(src[offset_src - stride_d]);
+        }
+        dst[offset_dst] = static_cast<scalar_t>(v_src * v_cos + v_src_rotate * v_sin);
+      }
+    }
+  }
+#else
 #pragma unroll
   for (int h_id = threadIdx.y; h_id < h; h_id += blockDim.y) {
 #pragma unroll
@@ -75,6 +157,7 @@ __device__ void fused_rope_block_forward(const scalar_t *src, const float *freqs
       dst[offset_dst] = v_src * v_cos + v_src_rotate * v_sin;
     }
   }
+#endif
 
   // copy the rest
   if (d > d2) {
@@ -106,6 +189,87 @@ __device__ void fused_rope_block_backward(const scalar_t *src, const float *freq
   }
   __syncthreads();
 
+#ifdef __HIP_PLATFORM_AMD__
+  // Backward: d(loss)/d(x_lo) = grad_lo*cos_lo + grad_hi*sin_lo
+  //           d(loss)/d(x_hi) = grad_hi*cos_hi - grad_lo*sin_hi
+  const int hd = d2 / 2;
+#pragma unroll
+  for (int h_id = threadIdx.y; h_id < h; h_id += blockDim.y) {
+    if (!interleaved && stride_d == 1 && o_stride_d == 1) {
+      const int base_src = offset_block + h_id * stride_h;
+      const int base_dst = offset_block_dst + h_id * o_stride_h;
+// #if defined(__HIP_PLATFORM_AMD__)
+      if constexpr (std::is_same<scalar_t, __half>::value) {
+        for (int d2_id = threadIdx.x; d2_id < hd / 2; d2_id += blockDim.x) {
+          int d = d2_id * 2;
+          __half2 v_lo = *reinterpret_cast<const __half2 *>(&src[base_src + d]);
+          __half2 v_hi = *reinterpret_cast<const __half2 *>(&src[base_src + d + hd]);
+          float g0 = __half2float(__low2half(v_lo));
+          float g1 = __half2float(__high2half(v_lo));
+          float g2 = __half2float(__low2half(v_hi));
+          float g3 = __half2float(__high2half(v_hi));
+          float c0 = shared_mem_cos[d],      s0 = shared_mem_sin[d];
+          float c1 = shared_mem_cos[d + 1],  s1 = shared_mem_sin[d + 1];
+          float c2 = shared_mem_cos[d + hd], s2 = shared_mem_sin[d + hd];
+          float c3 = shared_mem_cos[d+hd+1], s3 = shared_mem_sin[d+hd+1];
+          __half2 out_lo = __halves2half2(__float2half(g0 * c0 + g2 * s0),
+                                         __float2half(g1 * c1 + g3 * s1));
+          __half2 out_hi = __halves2half2(__float2half(g2 * c2 - g0 * s2),
+                                         __float2half(g3 * c3 - g1 * s3));
+          *reinterpret_cast<__half2 *>(&dst[base_dst + d])      = out_lo;
+          *reinterpret_cast<__half2 *>(&dst[base_dst + d + hd]) = out_hi;
+        }
+      } else {
+        for (int d_id = threadIdx.x; d_id < hd; d_id += blockDim.x) {
+          float g0 = static_cast<float>(src[base_src + d_id]);
+          float g1 = static_cast<float>(src[base_src + d_id + hd]);
+          float c0 = shared_mem_cos[d_id], s0 = shared_mem_sin[d_id];
+          float c1 = shared_mem_cos[d_id + hd], s1 = shared_mem_sin[d_id + hd];
+          dst[base_dst + d_id]      = static_cast<scalar_t>(g0 * c0 + g1 * s0);
+          dst[base_dst + d_id + hd] = static_cast<scalar_t>(g1 * c1 - g0 * s1);
+        }
+      }
+// #else
+//       for (int d_id = threadIdx.x; d_id < hd; d_id += blockDim.x) {
+//         float g0 = static_cast<float>(src[base_src + d_id]);
+//         float g1 = static_cast<float>(src[base_src + d_id + hd]);
+//         float c0 = shared_mem_cos[d_id], s0 = shared_mem_sin[d_id];
+//         float c1 = shared_mem_cos[d_id + hd], s1 = shared_mem_sin[d_id + hd];
+//         dst[base_dst + d_id]      = static_cast<scalar_t>(g0 * c0 + g1 * s0);
+//         dst[base_dst + d_id + hd] = static_cast<scalar_t>(g1 * c1 - g0 * s1);
+//       }
+// #endif
+    } else {
+      // Interleaved or non-contiguous: original scalar loop.
+#pragma unroll
+      for (int d_id = threadIdx.x; d_id < d2; d_id += blockDim.x) {
+        int offset_src = offset_block + h_id * stride_h + d_id * stride_d;
+        int offset_dst = offset_block_dst + h_id * o_stride_h + d_id * o_stride_d;
+        float v_src = static_cast<float>(src[offset_src]);
+        float v_cos = shared_mem_cos[d_id];
+        float v_src_rotate, v_sin;
+        if (!interleaved) {
+          if (d_id + d2 / 2 < d2) {
+            v_src_rotate = static_cast<float>(src[offset_src + (d2 / 2) * stride_d]);
+            v_sin = shared_mem_sin[d_id + d2 / 2];
+          } else {
+            v_src_rotate = static_cast<float>(src[offset_src + (d2 / 2 - d2) * stride_d]);
+            v_sin = -shared_mem_sin[d_id + d2 / 2 - d2];
+          }
+        } else {
+          if (d_id % 2 == 0) {
+            v_src_rotate = static_cast<float>(src[offset_src + stride_d]);
+            v_sin = shared_mem_sin[d_id + 1];
+          } else {
+            v_src_rotate = static_cast<float>(src[offset_src - stride_d]);
+            v_sin = -shared_mem_sin[d_id - 1];
+          }
+        }
+        dst[offset_dst] = static_cast<scalar_t>(v_src * v_cos + v_src_rotate * v_sin);
+      }
+    }
+  }
+#else
 #pragma unroll
   for (int h_id = threadIdx.y; h_id < h; h_id += blockDim.y) {
 #pragma unroll
@@ -135,6 +299,7 @@ __device__ void fused_rope_block_backward(const scalar_t *src, const float *freq
       dst[offset_dst] = v_src * v_cos + v_src_rotate * v_sin;
     }
   }
+#endif
 
   // copy the rest
   if (d > d2) {
@@ -602,8 +767,16 @@ void fused_rope_forward_launcher(const scalar_t *input, const int *cu_seqlens, c
                                  const int h, const int d, const int d2, const int stride_s_or_t,
                                  const int stride_b, const int stride_h, const int stride_d,
                                  const int64_t total_tokens_in_input, cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  // HCU: blockDim.x=32 with __half2 (2 fp16/thread) covers 64-element wavefront.
+  // warps_per_block=8 → 256 threads = 4 HCU wavefronts.
+  const int block_x = 32;
+  const int warps_per_block = 8;
+#else
+  const int block_x = THREADS_PER_WARP;
   int warps_per_block = h < 16 ? 4 : 8;
-  dim3 threads(THREADS_PER_WARP, warps_per_block);
+#endif
+  dim3 threads(block_x, warps_per_block);
   const int shared_mem_size = 2 * d2 * sizeof(float);  // cos, sin
   int o_stride_s_or_t, o_stride_b;
   if (qkv_format == NVTE_QKV_Format::NVTE_THD) {
@@ -649,8 +822,14 @@ void fused_rope_backward_launcher(const scalar_t *output_grads, const int *cu_se
                                   const int stride_s_or_t, const int stride_b, const int stride_h,
                                   const int stride_d, const int64_t total_tokens_in_input,
                                   cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  const int block_x = 32;
+  const int warps_per_block = 8;
+#else
+  const int block_x = THREADS_PER_WARP;
   int warps_per_block = h < 16 ? 4 : 8;
-  dim3 threads(THREADS_PER_WARP, warps_per_block);
+#endif
+  dim3 threads(block_x, warps_per_block);
   const int shared_mem_size = 2 * d2 * sizeof(float);  // cos, sin
   int o_stride_s_or_t, o_stride_b;
   if (qkv_format == NVTE_QKV_Format::NVTE_THD) {

@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """
 DEPRECATED in favor of `transformer_engine.pytorch.quantization.py`.
@@ -33,7 +38,6 @@ from transformer_engine.common.recipe import (
     CustomRecipe,
 )
 
-
 # Importing each function instead of 'import *' allows us specify '__all__' in
 # quantize.py and also makes any newer additions to quantize.py invisible via
 # fp8.py so that we don't reinforce importing internal TE functions.
@@ -65,4 +69,6 @@ from .quantization import (
     Float8BlockScalingRecipeState,
     NVFP4BlockScalingRecipeState,
     CustomRecipeState,
+    blockwise_fp8_block_len
 )
+

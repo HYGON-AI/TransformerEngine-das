@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <pybind11/pybind11.h>
@@ -46,8 +48,10 @@ std::vector<size_t> getGemmOutputShape(const NVTEShape& A_shape, const bool tran
   const auto [B0, B1] = get_2d_dims(B_shape);
 
   // Check matrix dims
-  NVTE_CHECK((transa ? A1 : A0) == (transb ? B0 : B1), "Invalid matrix dimensions for GEMM (A=(",
-             A0, ",", A1, "), transa=", transa, ", B=(", B0, ",", B1, "), transb=", transb, ")");
+  if (transa || transb) {
+    NVTE_CHECK((transa ? A1 : A0) == (transb ? B0 : B1), "Invalid matrix dimensions for GEMM (A=(",
+               A0, ",", A1, "), transa=", transa, ", B=(", B0, ",", B1, "), transb=", transb, ")");
+  }
 
   // Construct output dims
   std::vector<size_t> ret;

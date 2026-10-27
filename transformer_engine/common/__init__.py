@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """FW agnostic user-end APIs"""
 
@@ -16,7 +21,7 @@ import subprocess
 import sys
 import sysconfig
 from typing import Optional, Tuple
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 @functools.lru_cache(maxsize=None)
 def _is_package_installed(package) -> bool:
@@ -378,7 +383,6 @@ def _load_cuda_library(lib_name: str):
 
     raise RuntimeError(f"{lib_name} shared object not found.")
 
-
 @functools.lru_cache(maxsize=None)
 def _load_core_library():
     """Load shared library with Transformer Engine C extensions"""
@@ -386,29 +390,30 @@ def _load_core_library():
 
 
 if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):
-    sanity_checks_for_pypi_installation()
+    if not IS_HIP_EXTENSION:
+        sanity_checks_for_pypi_installation()
 
-    # `_load_cuda_library` is used for packages that must be loaded
-    # during runtime. Both system and pypi packages are searched
-    # and an error is thrown if not found.
-    _, _CUDNN_LIB_CTYPES = _load_cuda_library("cudnn")
-    system_nvrtc, _NVRTC_LIB_CTYPES = _load_cuda_library("nvrtc")
-    system_curand, _CURAND_LIB_CTYPES = _load_cuda_library("curand")
+        # `_load_cuda_library` is used for packages that must be loaded
+        # during runtime. Both system and pypi packages are searched
+        # and an error is thrown if not found.
+        _, _CUDNN_LIB_CTYPES = _load_cuda_library("cudnn")
+        system_nvrtc, _NVRTC_LIB_CTYPES = _load_cuda_library("nvrtc")
+        system_curand, _CURAND_LIB_CTYPES = _load_cuda_library("curand")
 
-    # This additional step is necessary to be able to install TE wheels
-    # and import TE (without any guards) in an environment where the cuda
-    # toolkit might be absent without being guarded
-    load_libs_for_no_ctk = not system_nvrtc and not system_curand
-    if load_libs_for_no_ctk:
-        _CUBLAS_LIB_CTYPES = _load_cuda_library_from_python("cublas", strict=True)
-        _CUDART_LIB_CTYPES = _load_cuda_library_from_python("cudart", strict=True)
-        _CUDNN_ALL_LIB_CTYPES = _load_cuda_library_from_python("cudnn", strict=True)
+        # This additional step is necessary to be able to install TE wheels
+        # and import TE (without any guards) in an environment where the cuda
+        # toolkit might be absent without being guarded
+        load_libs_for_no_ctk = not system_nvrtc and not system_curand
+        if load_libs_for_no_ctk:
+            _CUBLAS_LIB_CTYPES = _load_cuda_library_from_python("cublas", strict=True)
+            _CUDART_LIB_CTYPES = _load_cuda_library_from_python("cudart", strict=True)
+            _CUDNN_ALL_LIB_CTYPES = _load_cuda_library_from_python("cudnn", strict=True)
 
-    _TE_LIB_CTYPES = _load_core_library()
+        _TE_LIB_CTYPES = _load_core_library()
 
-    # Needed to find the correct headers for NVRTC kernels.
-    _cuda_major_version = _cuda_runtime_major(_TE_LIB_CTYPES)
-    if not os.getenv("NVTE_CUDA_INCLUDE_DIR") and _cuda_major_version is not None:
-        cuda_include_dir = _nvidia_cudart_include_dir(_cuda_major_version)
-        if cuda_include_dir:
-            os.environ["NVTE_CUDA_INCLUDE_DIR"] = cuda_include_dir
+        # Needed to find the correct headers for NVRTC kernels.
+        _cuda_major_version = _cuda_runtime_major(_TE_LIB_CTYPES)
+        if not os.getenv("NVTE_CUDA_INCLUDE_DIR") and _cuda_major_version is not None:
+            cuda_include_dir = _nvidia_cudart_include_dir(_cuda_major_version)
+            if cuda_include_dir:
+                os.environ["NVTE_CUDA_INCLUDE_DIR"] = cuda_include_dir

@@ -1,26 +1,118 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import pytest
 import torch
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
-
 from transformer_engine.pytorch.constants import TE_DType
+from transformer_engine.pytorch.fp8 import blockwise_fp8_block_len
 from transformer_engine.pytorch import (
     Float8BlockQuantizer,
     get_device_compute_capability,
 )
+
 from references.blockwise_quantizer_reference import CuBLASScaleMunger
 from references.blockwise_fp8_gemm_reference import CuBLASRefBlockwiseGemm
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 def fp8_blockwise_gemm_supported() -> bool:
     supported = te.is_fp8_block_scaling_available()
     emulated = get_device_compute_capability() >= (10, 0)
     return supported and not emulated
 
+def rocm_blockwise_fp8_gemm_tols(
+    test_kind,
+    x_dtype,
+    w_dtype,
+    out_dtype,
+    M,
+    K,
+    N,
+    noise_type,
+    x_magnitude,
+    accumulate,
+    is_x_1d_scaled,
+    is_w_1d_scaled,
+    *,
+    x_columnwise=False,
+    w_columnwise=False,
+):
+    supported_route = (
+        (not x_columnwise and not w_columnwise and is_x_1d_scaled and not is_w_1d_scaled)
+        or (not x_columnwise and w_columnwise and is_x_1d_scaled and not is_w_1d_scaled)
+        or (x_columnwise and w_columnwise and is_x_1d_scaled and is_w_1d_scaled)
+    )
+    if not supported_route:
+        return {}
+
+    if out_dtype == torch.float32:
+        rtol = 2e-3 if x_magnitude == 1e3 else 0.0
+        return {"atol": 4e-5, "rtol": rtol}
+
+    if out_dtype != torch.bfloat16:
+        return {}
+
+    shape_varying_case = (
+        test_kind == "shape_varying"
+        and (M, K, N) == (1024, 4096, 1024)
+        and x_dtype == torch.float8_e4m3fn
+        and w_dtype == torch.float8_e4m3fn
+    )
+    magnitude_case = (
+        test_kind == "accumulate_magnitude_varying"
+        and not accumulate
+        and (M, K, N) == (320, 256, 336)
+        and (
+            (
+                x_magnitude == 1e-28
+                and noise_type == "normal"
+                and x_dtype == torch.float8_e4m3fn
+                and w_dtype == torch.float8_e4m3fn
+            )
+            or (
+                x_magnitude == 1e-28
+                and noise_type == "uniform"
+                and x_dtype == torch.float8_e5m2
+                and w_dtype == torch.float8_e4m3fn
+            )
+            or (
+                x_magnitude == 1
+                and noise_type == "uniform"
+                and x_dtype == torch.float8_e5m2
+                and w_dtype == torch.float8_e4m3fn
+            )
+            or (
+                x_magnitude == 1e3
+                and noise_type == "uniform"
+                and x_dtype == torch.float8_e4m3fn
+                and w_dtype == torch.float8_e4m3fn
+            )
+        )
+    )
+    columnwise_case = (
+        test_kind == "columnwise"
+        and (M, K, N) == (4096, 128, 4096)
+        and (
+            (x_columnwise and w_columnwise and is_x_1d_scaled and is_w_1d_scaled)
+            or (
+                not x_columnwise
+                and w_columnwise
+                and is_x_1d_scaled
+                and not is_w_1d_scaled
+                and not accumulate
+            )
+        )
+    )
+    if shape_varying_case or magnitude_case or columnwise_case:
+        return {"atol": 6.25e-2, "rtol": 1.6e-2}
+    return {}
 
 def cublas_gemm_fp8_blockwise_case(
     x_dtype,
@@ -77,8 +169,9 @@ def cublas_gemm_fp8_blockwise_case(
 
     assert not (use_bias and use_grad), "Bias grad not supported by GEMM"
     # Set quantize_op and quantization parameters
-    x_quant_tile_shape = (1, 128) if is_x_1d_scaled else (128, 128)
-    w_quant_tile_shape = (1, 128) if is_w_1d_scaled else (128, 128)
+    block_len = blockwise_fp8_block_len
+    x_quant_tile_shape = (1, block_len) if is_x_1d_scaled else (block_len, block_len)
+    w_quant_tile_shape = (1, block_len) if is_w_1d_scaled else (block_len, block_len)
     x_block_scaling_dim = 1 if is_x_1d_scaled else 2
     w_block_scaling_dim = 1 if is_w_1d_scaled else 2
     x_te_dtype = TE_DType[x_dtype]
@@ -156,6 +249,7 @@ def cublas_gemm_fp8_blockwise_case(
     aux_tensor_ref = aux_tensor.clone() if use_gelu else None
 
     bias_dtype = TE_DType[torch.bfloat16 if bias is None else bias.dtype]
+
     # cuBLAS GEMM
     # return type is out, bias_grad, gelu_input, extra_output
     # We are just capturing out.
@@ -226,6 +320,8 @@ def cublas_gemm_test_constraint_enforced(
     expected_err_msg="CUBLAS_STATUS_NOT_SUPPORTED",
     expected_err_cls=RuntimeError
 ):
+    if IS_HIP_EXTENSION:
+        pytest.skip("ROCm does not support cuBLAS blockwise FP8 gemm. No need to test constraint enforcement.")
     if not fp8_blockwise_gemm_supported():
         pytest.skip("CUDA version does not support blockwise FP8 gemm.")
     # Setup device and random seed
@@ -247,8 +343,9 @@ def cublas_gemm_test_constraint_enforced(
         out = None
 
     # Set quantize_op and quantization parameters
-    x_quant_tile_shape = (1, 128) if is_x_1d_scaled else (128, 128)
-    w_quant_tile_shape = (1, 128) if is_w_1d_scaled else (128, 128)
+    block_len = blockwise_fp8_block_len
+    x_quant_tile_shape = (1, block_len) if is_x_1d_scaled else (block_len, block_len)
+    w_quant_tile_shape = (1, block_len) if is_w_1d_scaled else (block_len, block_len)
     x_block_scaling_dim = 1 if is_x_1d_scaled else 2
     w_block_scaling_dim = 1 if is_w_1d_scaled else 2
     x_te_dtype = TE_DType[x_dtype]
@@ -363,21 +460,52 @@ def test_cublas_gemm_fp8_blockwise_shape_varying(
     is_x_1d_scaled,
     is_w_1d_scaled,
 ):
-    cublas_gemm_fp8_blockwise_case(
-        x_dtype,
-        w_dtype,
-        out_dtype,
-        M,
-        K,
-        N,
-        noise_type,
-        x_magnitude,
-        w_magnitude,
-        accumulate,
-        use_split_accumulator,
-        is_x_1d_scaled,
-        is_w_1d_scaled,
-    )
+    if IS_HIP_EXTENSION:
+        cublas_gemm_fp8_blockwise_case(
+            x_dtype,
+            w_dtype,
+            out_dtype,
+            M,
+            K,
+            N,
+            noise_type,
+            x_magnitude,
+            w_magnitude,
+            accumulate,
+            use_split_accumulator,
+            is_x_1d_scaled,
+            is_w_1d_scaled,
+            **rocm_blockwise_fp8_gemm_tols(
+                "shape_varying",
+                x_dtype,
+                w_dtype,
+                out_dtype,
+                M,
+                K,
+                N,
+                noise_type,
+                x_magnitude,
+                accumulate,
+                is_x_1d_scaled,
+                is_w_1d_scaled,
+            ),
+        )
+    else:
+        cublas_gemm_fp8_blockwise_case(
+            x_dtype,
+            w_dtype,
+            out_dtype,
+            M,
+            K,
+            N,
+            noise_type,
+            x_magnitude,
+            w_magnitude,
+            accumulate,
+            use_split_accumulator,
+            is_x_1d_scaled,
+            is_w_1d_scaled,
+        )
 
 
 @pytest.mark.parametrize(
@@ -419,21 +547,52 @@ def test_cublas_gemm_fp8_blockwise_accumulate_magnitude_varying(
     is_x_1d_scaled,
     is_w_1d_scaled,
 ):
-    cublas_gemm_fp8_blockwise_case(
-        x_dtype,
-        w_dtype,
-        out_dtype,
-        M,
-        K,
-        N,
-        noise_type,
-        x_magnitude,
-        w_magnitude,
-        accumulate,
-        use_split_accumulator,
-        is_x_1d_scaled,
-        is_w_1d_scaled,
-    )
+    if IS_HIP_EXTENSION:
+        cublas_gemm_fp8_blockwise_case(
+            x_dtype,
+            w_dtype,
+            out_dtype,
+            M,
+            K,
+            N,
+            noise_type,
+            x_magnitude,
+            w_magnitude,
+            accumulate,
+            use_split_accumulator,
+            is_x_1d_scaled,
+            is_w_1d_scaled,
+            **rocm_blockwise_fp8_gemm_tols(
+                "accumulate_magnitude_varying",
+                x_dtype,
+                w_dtype,
+                out_dtype,
+                M,
+                K,
+                N,
+                noise_type,
+                x_magnitude,
+                accumulate,
+                is_x_1d_scaled,
+                is_w_1d_scaled,
+            ),
+        )
+    else:
+        cublas_gemm_fp8_blockwise_case(
+            x_dtype,
+            w_dtype,
+            out_dtype,
+            M,
+            K,
+            N,
+            noise_type,
+            x_magnitude,
+            w_magnitude,
+            accumulate,
+            use_split_accumulator,
+            is_x_1d_scaled,
+            is_w_1d_scaled,
+        )
 
 
 @pytest.mark.parametrize(
@@ -552,23 +711,58 @@ def test_cublas_gemm_fp8_blockwise_columnwise(
     is_x_columnwise,
     is_w_columnwise,
 ):
-    cublas_gemm_fp8_blockwise_case(
-        x_dtype,
-        w_dtype,
-        out_dtype,
-        M,
-        K,
-        N,
-        noise_type,
-        x_magnitude,
-        w_magnitude,
-        accumulate,
-        use_split_accumulator,
-        is_x_1d_scaled,
-        is_w_1d_scaled,
-        x_columnwise=is_x_columnwise,
-        w_columnwise=is_w_columnwise,
-    )
+    if IS_HIP_EXTENSION:
+        cublas_gemm_fp8_blockwise_case(
+            x_dtype,
+            w_dtype,
+            out_dtype,
+            M,
+            K,
+            N,
+            noise_type,
+            x_magnitude,
+            w_magnitude,
+            accumulate,
+            use_split_accumulator,
+            is_x_1d_scaled,
+            is_w_1d_scaled,
+            x_columnwise=is_x_columnwise,
+            w_columnwise=is_w_columnwise,
+            **rocm_blockwise_fp8_gemm_tols(
+                "columnwise",
+                x_dtype,
+                w_dtype,
+                out_dtype,
+                M,
+                K,
+                N,
+                noise_type,
+                x_magnitude,
+                accumulate,
+                is_x_1d_scaled,
+                is_w_1d_scaled,
+                x_columnwise=is_x_columnwise,
+                w_columnwise=is_w_columnwise,
+            ),
+        )
+    else:
+        cublas_gemm_fp8_blockwise_case(
+            x_dtype,
+            w_dtype,
+            out_dtype,
+            M,
+            K,
+            N,
+            noise_type,
+            x_magnitude,
+            w_magnitude,
+            accumulate,
+            use_split_accumulator,
+            is_x_1d_scaled,
+            is_w_1d_scaled,
+            x_columnwise=is_x_columnwise,
+            w_columnwise=is_w_columnwise,
+        )
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 set -e
 
@@ -23,7 +25,11 @@ git checkout $TARGET_BRANCH
 git submodule update --init --recursive
 
 # Install deps
-/opt/python/cp310-cp310/bin/pip install cmake pybind11[global] ninja setuptools wheel 'nvidia-cudnn-frontend>=1.25.0'
+/opt/python/cp310-cp310/bin/pip install cmake pybind11[global] ninja setuptools wheel
+
+if [[ "${NVTE_USE_ROCM:-0}" != "1" ]]; then
+        /opt/python/cp310-cp310/bin/pip install cmake pybind11[global] ninja setuptools wheel 'nvidia-cudnn-frontend>=1.25.0'
+fi
 
 if $BUILD_METAPACKAGE ; then
         cd /TransformerEngine

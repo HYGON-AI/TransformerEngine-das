@@ -1,12 +1,18 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """PyTorch wrapper functions for Cross Entropy Triton kernels."""
 
 from typing import Union
 from functools import reduce
 from operator import mul
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import torch
 import torch.distributed as dist
@@ -71,7 +77,7 @@ def cross_entropy_forward(
         ignore_idx=ignore_idx,
         n_non_ignore=n_non_ignore,
         BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=32,
+        num_warps=16 if IS_HIP_EXTENSION else 32,
     )
 
     n_non_ignore = torch.clamp(n_non_ignore, min=1)
@@ -106,7 +112,7 @@ def cross_entropy_forward(
         reduce_loss=reduce_loss,
         label_smoothing=label_smoothing,
         BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=32,
+        num_warps=16 if IS_HIP_EXTENSION else 32,
     )
 
     loss = (
@@ -139,7 +145,7 @@ def cross_entropy_backward(
             1 if grad_output.numel() > 1 else 0,
             V,
             BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=32,
+            num_warps=16 if IS_HIP_EXTENSION else 32,
         )
 
     return grad_input

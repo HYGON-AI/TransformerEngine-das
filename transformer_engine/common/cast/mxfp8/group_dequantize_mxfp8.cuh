@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file group_dequantize_mxfp8.cuh
@@ -12,7 +14,9 @@
 #define TRANSFORMER_ENGINE_GROUP_DEQUANTIZE_MXFP8_CUH_
 
 #include <cuda.h>
+#ifndef __HIP_PLATFORM_AMD__
 #include <cudaTypedefs.h>
+#endif
 #include <cuda_runtime.h>
 #include <transformer_engine/transformer_engine.h>
 
@@ -27,6 +31,7 @@ namespace dispatch {
 namespace mxfp8 {
 namespace group_dequantize_kernel {
 
+#ifndef __HIP_PLATFORM_AMD__
 constexpr int MAX_SUPPORTED_TENSOR_DESCRIPTORS = 64;
 __device__ alignas(128) CUtensorMap g_tensor_maps_input[MAX_SUPPORTED_TENSOR_DESCRIPTORS];
 __device__ alignas(128) CUtensorMap g_tensor_maps_output[MAX_SUPPORTED_TENSOR_DESCRIPTORS];
@@ -369,10 +374,14 @@ __global__ void __launch_bounds__(128)
   destroy_barriers<ITERATIONS>(mbar, is_master_thread);
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
+#endif
 }  // namespace group_dequantize_kernel
 
 inline void group_dequantize(const GroupedTensor *input, GroupedTensor *output,
                              cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("group_dequantize is not supported on HCU platform.");
+#else
   using namespace group_dequantize_kernel;
 
   checkCuDriverContext(stream);
@@ -486,6 +495,7 @@ inline void group_dequantize(const GroupedTensor *input, GroupedTensor *output,
           });  // NOLINT(*)
   );           // NOLINT(*)
   NVTE_CHECK_CUDA(cudaGetLastError());
+#endif
 }
 
 }  // namespace mxfp8

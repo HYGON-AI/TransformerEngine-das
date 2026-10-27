@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_UTIL_HANDLE_MANAGER_H_
@@ -9,7 +11,11 @@
 
 #include <vector>
 
+#ifdef __HIP_PLATFORM_AMD__
+#include "hip_runtime.h"
+#else
 #include "cuda_runtime.h"
+#endif
 #include "logging.h"
 
 namespace transformer_engine::detail {

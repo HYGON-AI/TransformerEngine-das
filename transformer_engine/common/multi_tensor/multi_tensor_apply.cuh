@@ -2,7 +2,13 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
+
 #pragma once
 
 #include <assert.h>
@@ -35,16 +41,16 @@ struct TensorListMetadata<n, true> : public TensorListMetadataBase<n, true> {
   void *fp8_meta_addresses[3][depth_to_max_tensors[n - 1]];
 };
 
-template <typename T, typename U, typename... ArgTypes>
-__global__ void multi_tensor_apply_kernel(int64_t chunk_size, volatile int *noop_flag, T tl,
+template <int64_t block_size, typename T, typename U, typename... ArgTypes>
+__global__ void __launch_bounds__(block_size) multi_tensor_apply_kernel(int64_t chunk_size, volatile int *noop_flag, T tl,
                                           U callable, ArgTypes... args) {
   // Hand the chunk information to the user-supplied functor to process however
   // it likes.
   callable(chunk_size, noop_flag, tl, args...);
 }
 
-template <int depth, bool USE_FP8 = false, typename T, typename... ArgTypes>
-void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
+template <int64_t block_size, int depth, bool USE_FP8 = false, typename T, typename... ArgTypes>
+void multi_tensor_apply(int64_t chunk_size,
                         const transformer_engine::Tensor &noop_flag,
                         std::vector<std::vector<transformer_engine::Tensor *>> tensor_lists,
                         T callable, cudaStream_t stream, ArgTypes... args) {
@@ -64,6 +70,7 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
   tl.start_tensor_this_launch = 0;
   int loc_block_info = 0;
   int loc_tensor_info = 0;
+  auto kernel = &multi_tensor_apply_kernel<block_size, TensorListMetadata<depth, USE_FP8>, T, ArgTypes...>;
   for (int t = 0; t < num_tensors_per_list; t++) {
     tl.sizes[loc_tensor_info] = tensor_lists[0][t]->numel();
     for (int d = 0; d < depth; d++)
@@ -89,7 +96,7 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
       bool blocks_full = (loc_block_info == depth_to_max_blocks[depth - 1]);
       bool last_chunk = (t == num_tensors_per_list - 1 && chunk == chunks_this_tensor - 1);
       if (tensors_full || blocks_full || last_chunk) {
-        multi_tensor_apply_kernel<<<loc_block_info, block_size, 0, stream>>>(
+        kernel<<<loc_block_info, block_size, 0, stream>>>(
             chunk_size, reinterpret_cast<int *>(noop_flag.data.dptr), tl, callable, args...);
 
         NVTE_CHECK_CUDA(cudaGetLastError());

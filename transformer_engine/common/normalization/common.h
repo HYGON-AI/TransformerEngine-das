@@ -2,14 +2,18 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_NORM_COMMON_H_
 #define TRANSFORMER_ENGINE_COMMON_NORM_COMMON_H_
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cudnn.h>
 #include <cudnn_frontend.h>
 #include <cudnn_frontend_utils.h>
+#endif
 #include <transformer_engine/normalization.h>
 #include <transformer_engine/transformer_engine.h>
 
@@ -30,7 +34,9 @@ namespace transformer_engine {
 
 namespace normalization {
 
+#ifndef __HIP_PLATFORM_AMD__
 namespace fe = cudnn_frontend;
+#endif
 
 template <typename KernelParamsType>
 struct LaunchParams {
@@ -200,7 +206,8 @@ class CudnnNormalizationPlan : public NormalizationPlanBase {
 
  private:
   void _build() override;
-
+  
+#ifndef __HIP_PLATFORM_AMD__
   const bool _zero_centered, _fp8_out;
   int _ndim_scale_block;
   const NVTE_Norm_Stage _norm_stage;
@@ -219,6 +226,7 @@ class CudnnNormalizationPlan : public NormalizationPlanBase {
   fe::graph::Graph _graph;
   std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*> _variant_pack;
   cudnnHandle_t _handle;
+#endif
 };
 
 class NormalizationPlanRegistry {

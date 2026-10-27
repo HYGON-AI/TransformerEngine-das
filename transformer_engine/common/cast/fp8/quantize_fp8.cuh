@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize_fp8.cuh
@@ -12,7 +17,9 @@
 #define TRANSFORMER_ENGINE_QUANTIZE_FP8_CUH_
 
 #include <cuda.h>
+#ifndef __HIP_PLATFORM_AMD__
 #include <cudaTypedefs.h>
+#endif
 #include <cuda_runtime.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/cast.h>
@@ -26,6 +33,9 @@
 
 #include "../../common.h"
 #include "../../transpose/cast_transpose.h"
+#ifdef __HIP_PLATFORM_AMD__
+#include "../../util/cuda_runtime.h"
+#endif
 #include "../../util/math.h"
 #include "../../util/ptx.cuh"
 #include "../../util/vectorized_pointwise.h"
@@ -53,6 +63,11 @@ constexpr size_t FP8_BUFF_STAGES_NUM = FP8_BUFFER_DIM_Y;               //  16
 constexpr size_t FP8_ITERATIONS = FP8_CHUNK_DIM_Y / FP8_BUFFER_DIM_Y;  //   8 = 128 / 16
 static_assert(FP8_ITERATIONS >= FP8_PREFETCH_BUFFERS_NUM);
 
+#ifdef __HIP_PLATFORM_AMD__
+constexpr int FP8_HIP_VECTOR_SIZE = 4;
+#endif
+
+#ifndef __HIP_PLATFORM_AMD__
 template <bool IS_DBIAS, bool IS_DACT, typename ParamOP, float (*OP)(float, const ParamOP &),
           typename IType, typename OType>
 __global__ void __launch_bounds__(FP8_THREADS_PER_CHUNK)
@@ -232,6 +247,79 @@ __global__ void __launch_bounds__(FP8_THREADS_PER_CHUNK)
   destroy_barriers<FP8_ITERATIONS>(mbar, is_master_thread);
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
+#else
+// HIP vectorized path. Each thread owns a group of adjacent columns so input,
+// output, and workspace accesses can use packed global-memory transactions.
+template <int NVEC, bool IS_DBIAS, bool IS_DACT, typename ParamOP,
+          float (*OP)(float, const ParamOP &), typename IType, typename OType>
+__global__ void __launch_bounds__(FP8_THREADS_PER_CHUNK)
+    cast_fp8_2D_vectorized_kernel_hip(
+        const IType *const input_ptr, const IType *const act_input_ptr, OType *const output_ptr,
+        float *const dbias_workspace, float *const amax_ptr, float *const scale_inv_ptr,
+        const float *const scale_ptr, const size_t rows, const size_t cols) {
+  const size_t block_offset_Y = blockIdx.y * FP8_CHUNK_DIM_Y;
+  const size_t block_offset_X = blockIdx.x * FP8_THREADS_PER_CHUNK * NVEC;
+  const size_t column = block_offset_X + threadIdx.x * NVEC;
+  const bool valid_vector = column + NVEC <= cols;
+  const float scale = (scale_ptr != nullptr) ? *scale_ptr : 1.f;
+
+  float partial_dbias[NVEC] = {};
+  float amax = 0.f;
+
+#pragma unroll
+  for (int row_in_tile = 0; row_in_tile < FP8_CHUNK_DIM_Y; ++row_in_tile) {
+    const size_t row = block_offset_Y + row_in_tile;
+    if (valid_vector && row < rows) {
+      const size_t offset = row * cols + column;
+      Vec<IType, NVEC> input;
+      Vec<IType, NVEC> act_input;
+      Vec<OType, NVEC> output;
+      input.load_from(input_ptr + offset);
+      if constexpr (IS_DACT) {
+        act_input.load_from(act_input_ptr + offset);
+      }
+#pragma unroll
+      for (int element = 0; element < NVEC; ++element) {
+        float elt = static_cast<float>(input.data.elt[element]);
+        if constexpr (IS_DACT) {
+          elt *= OP(static_cast<float>(act_input.data.elt[element]), {});
+        }
+        if constexpr (IS_DBIAS) {
+          partial_dbias[element] += elt;
+        }
+        __builtin_assume(amax >= 0);
+        amax = fmaxf(amax, fabsf(elt));
+        output.data.elt[element] = static_cast<OType>(elt * scale);
+      }
+      output.store_to(output_ptr + offset);
+    }
+  }
+
+  if constexpr (IS_DBIAS) {
+    if (valid_vector) {
+      Vec<float, NVEC> workspace_output;
+#pragma unroll
+      for (int element = 0; element < NVEC; ++element) {
+        workspace_output.data.elt[element] = partial_dbias[element];
+      }
+      const size_t dbias_offset = blockIdx.y * cols + column;
+      workspace_output.store_to(dbias_workspace + dbias_offset);
+    }
+  }
+
+  if (amax_ptr != nullptr) {
+    const int warp_id = threadIdx.x / THREADS_PER_WARP;
+    amax = reduce_max<FP8_THREADS_PER_CHUNK / THREADS_PER_WARP>(amax, warp_id);
+    if (threadIdx.x == 0) {
+      atomicMaxFloat(amax_ptr, amax);
+    }
+  }
+
+  if (threadIdx.x == 0 && blockIdx.x == 0 && scale_inv_ptr != nullptr) {
+    reciprocal<float>(scale_inv_ptr, scale);
+  }
+}
+#endif
 }  // namespace quantize_2D_kernel
 
 namespace quantize_1D_kernel {
@@ -241,6 +329,10 @@ constexpr size_t CHUNKS_PER_BLOCK = 128;
 constexpr size_t THREADS_PER_BLOCK = FP8_THREADS_PER_CHUNK;
 constexpr size_t CHUNK_SIZE = THREADS_PER_BLOCK;
 constexpr size_t ELEMS_PER_BLOCK = CHUNKS_PER_BLOCK * CHUNK_SIZE;
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr size_t HIP_CHUNKS_PER_BLOCK = 32;
+constexpr size_t HIP_ELEMS_PER_BLOCK = HIP_CHUNKS_PER_BLOCK * CHUNK_SIZE;
+#endif
 constexpr size_t CHUNKS_PER_ITERATION = 32;
 constexpr size_t SHMEM_DIM = CHUNKS_PER_ITERATION * CHUNK_SIZE;
 constexpr size_t ITERATIONS = CHUNKS_PER_BLOCK / CHUNKS_PER_ITERATION;
@@ -253,11 +345,56 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK)
     cast_fp8_1D_kernel(const IType *input_ptr, OType *output_ptr, float *const amax_ptr,
                        float *const scale_inv_ptr, const float *const scale_ptr, const size_t N,
                        const float *const noop) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-
   if (noop != nullptr && noop[0] == 1.0f) {
     return;
   }
+#if defined(__HIP_PLATFORM_AMD__)
+  const size_t block_offset = blockIdx.x * HIP_ELEMS_PER_BLOCK;
+
+  // Use one 16B input transaction per thread while keeping the 128-thread block geometry.
+  constexpr size_t NVEC = TMA_GMEM_ALIGNMENT / sizeof(IType);
+  constexpr size_t VECTORS_PER_THREAD =
+      HIP_ELEMS_PER_BLOCK / (THREADS_PER_BLOCK * NVEC);
+  static_assert(HIP_ELEMS_PER_BLOCK % (THREADS_PER_BLOCK * NVEC) == 0);
+
+  using InputVec = Vec<IType, NVEC>;
+  using OutputVec = Vec<OType, NVEC>;
+
+  float amax = 0.f;
+  const float scale = (scale_ptr != nullptr) ? *scale_ptr : 1.f;
+
+#pragma unroll
+  for (int vec = 0; vec < VECTORS_PER_THREAD; ++vec) {
+    const size_t offset = block_offset + (vec * THREADS_PER_BLOCK + threadIdx.x) * NVEC;
+    InputVec input;
+    OutputVec output;
+    input.load_from(input_ptr + offset);
+#pragma unroll
+    for (int elt_idx = 0; elt_idx < NVEC; ++elt_idx) {
+      float elt = static_cast<float>(input.data.elt[elt_idx]);
+      if constexpr (IS_ACT) {
+        elt = OP(elt, {});
+      }
+      __builtin_assume(amax >= 0);
+      amax = fmaxf(amax, fabsf(elt));
+      output.data.elt[elt_idx] = static_cast<OType>(elt * scale);
+    }
+    output.store_to(output_ptr + offset);
+  }
+
+  const bool is_master_thread = (threadIdx.x == 0);
+  if (amax_ptr != nullptr) {
+    const int warp_id = threadIdx.x / THREADS_PER_WARP;
+    amax = reduce_max<THREADS_PER_BLOCK / THREADS_PER_WARP>(amax, warp_id);
+    if (is_master_thread) {
+      atomicMaxFloat(amax_ptr, amax);
+    }
+  }
+
+  if (is_master_thread && blockIdx.x == 0 && scale_inv_ptr != nullptr) {
+    reciprocal<float>(scale_inv_ptr, scale);
+  }
+#elif (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 
   const size_t block_offset = blockIdx.x * ELEMS_PER_BLOCK;
   const IType *input = input_ptr + block_offset;
@@ -353,7 +490,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK)
   }
 
   destroy_barriers<ITERATIONS>(mbar, is_master_thread);
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif
 }
 }  // namespace quantize_1D_kernel
 
@@ -367,8 +504,12 @@ void quantize_1D(const Tensor &input, const Tensor *noop, Tensor *output, cudaSt
   NVTE_CHECK(is_fp8_dtype(output->dtype()), "Output must have FP8 type.");
   NVTE_CHECK(output->scale_inv.dptr != nullptr, "Scaling tensor must be allocated");
 
+#if defined(__HIP_PLATFORM_AMD__)
+  const size_t blocks = DIVUP(N, HIP_ELEMS_PER_BLOCK);
+#else
   const size_t chunks = DIVUP(N, CHUNK_SIZE);
   const size_t blocks = DIVUP(chunks, CHUNKS_PER_BLOCK);
+#endif
 
   float *const amax_ptr = reinterpret_cast<float *>(output->amax.dptr);
   float *const scale_inv_ptr = reinterpret_cast<float *>(output->scale_inv.dptr);
@@ -396,7 +537,9 @@ template <bool IS_DBIAS, bool IS_DACT, typename ParamOP, float (*OP)(float, cons
 void quantize_2D(const Tensor &input, const Tensor *act_input, Tensor *output, Tensor *dbias,
                  Tensor *workspace, cudaStream_t stream) {
   using namespace quantize_2D_kernel;
+#ifndef __HIP_PLATFORM_AMD__
   checkCuDriverContext(stream);
+#endif
 
   const auto [rows, cols] = input.flat_2d_dims();
   const size_t chunks_Y = DIVUP(rows, FP8_CHUNK_DIM_Y);
@@ -429,6 +572,43 @@ void quantize_2D(const Tensor &input, const Tensor *act_input, Tensor *output, T
   const dim3 block(FP8_THREADS_PER_CHUNK);
   const dim3 grid(blocks_X, blocks_Y);
 
+#ifdef __HIP_PLATFORM_AMD__
+  constexpr size_t fp8_cols_alignment = TMA_GMEM_ALIGNMENT;
+  NVTE_CHECK(cols % fp8_cols_alignment == 0, "Shape not supported. For 8-bit data type, expected multiple of ", fp8_cols_alignment, ", got ", cols);
+  NVTE_CHECK(is_aligned_tensor_data(input, TMA_GMEM_ALIGNMENT), "Tensor data pointer must be 16B aligned");
+  NVTE_CHECK(is_aligned_tensor_data(*output, TMA_GMEM_ALIGNMENT), "Tensor data pointer must be 16B aligned");
+  if constexpr (IS_DACT) {
+    NVTE_CHECK(is_aligned_tensor_data(*act_input, TMA_GMEM_ALIGNMENT), "Tensor data pointer must be 16B aligned");
+  }
+  if constexpr (IS_DBIAS) {
+    NVTE_CHECK(is_aligned_ptr(workspace_ptr, TMA_GMEM_ALIGNMENT), "Workspace data pointer must be 16B aligned");
+  }
+
+  TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
+      input.data.dtype, IType,
+      TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
+          output->data.dtype, OType,
+          const IType *input_ptr = reinterpret_cast<const IType *>(input.data.dptr);
+          const IType *act_input_ptr = nullptr;
+          if constexpr (IS_DACT) {
+            act_input_ptr = reinterpret_cast<const IType *>(act_input->data.dptr);
+          }
+          OType *output_ptr = reinterpret_cast<OType *>(output->data.dptr);
+
+          constexpr size_t cols_per_block = FP8_THREADS_PER_CHUNK * FP8_HIP_VECTOR_SIZE;
+          const dim3 vectorized_grid(DIVUP(cols, cols_per_block), blocks_Y);
+          hipLaunchKernelGGL(
+              (cast_fp8_2D_vectorized_kernel_hip<FP8_HIP_VECTOR_SIZE, IS_DBIAS, IS_DACT, ParamOP,
+                                                 OP, IType, OType>),
+              vectorized_grid, block, 0, stream, input_ptr, act_input_ptr, output_ptr, workspace_ptr,
+              amax_ptr, scale_inv_ptr, scale_ptr, rows, cols);
+          NVTE_CHECK_CUDA(hipGetLastError());
+
+          if constexpr (IS_DBIAS) {
+            common::reduce_dbias<IType>(workspace_ptr, dbias, dbias_rows, dbias_cols, stream);
+          });  // NOLINT(*)
+  );           // NOLINT(*)
+#else
   TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
       input.data.dtype, IType,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
@@ -459,6 +639,7 @@ void quantize_2D(const Tensor &input, const Tensor *act_input, Tensor *output, T
             common::reduce_dbias<IType>(workspace_ptr, dbias, dbias_rows, dbias_cols, stream);
           });  // NOLINT(*)
   );           // NOLINT(*)
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 namespace detail {
@@ -466,10 +647,23 @@ using Empty = transformer_engine::Empty;
 __device__ inline float identity(float value, const Empty &) { return value; }
 }  // namespace detail
 
+#ifdef __HIP_PLATFORM_AMD__
+template <typename ParamOP, float (*OP)(float, const ParamOP &)>
+struct KernelType
+{
+    static constexpr auto op = OP;
+};
+#endif
+
 template <typename ParamOP, float (*OP)(float, const ParamOP &)>
 void CastVectorizedUnaryKernelLauncher(const Tensor &input, const Tensor *noop, Tensor *output,
                                        cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  using kernel = KernelType<ParamOP, OP>;                                      
+  constexpr float (*UnaryOP)(float, const ParamOP &) = (kernel::op == nullptr) ? KernelType<ParamOP, &detail::identity>::op : kernel::op;
+#else
   constexpr float (*UnaryOP)(float, const ParamOP &) = (OP == nullptr) ? detail::identity : OP;
+#endif
   const size_t N = product(input.data.shape);
   TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
       input.data.dtype, IType,
@@ -493,7 +687,12 @@ void CastVectorizedUnaryKernelLauncher(const Tensor &input, const Tensor *noop, 
 template <typename ParamOP, float (*OP)(float, const ParamOP &)>
 void CastVectorizedUnaryGradKernelLauncher(const Tensor &grad, const Tensor *input, Tensor *output,
                                            cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  using kernel = KernelType<ParamOP, OP>;                                      
+  constexpr float (*UnaryOP)(float, const ParamOP &) = (kernel::op == nullptr) ? KernelType<ParamOP, &detail::identity>::op : kernel::op;
+#else
   constexpr float (*UnaryOP)(float, const ParamOP &) = (OP == nullptr) ? detail::identity : OP;
+#endif
   const size_t N = product(input->data.shape);
   TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
       input->data.dtype, IType,
@@ -537,8 +736,14 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
   NVTE_CHECK(!is_fp8_dtype(input.dtype()), "Input must be in higher precision.");
   NVTE_CHECK(output->data.shape == input.data.shape, "Input and output shapes need to match.");
 
-  // Supported by the Arch >= 10.0
-  if (is_supported_by_CC_100()) {
+  // Supported by CUDA Arch >= 10.0 or a supported HIP architecture.
+#ifdef __HIP_PLATFORM_AMD__
+  const bool is_supported_hip_arch =
+      cuda::sm_arch_name().rfind("gfx938", 0) == 0;
+#else
+  constexpr bool is_supported_hip_arch = false;
+#endif
+  if (is_supported_by_CC_100() || is_supported_hip_arch) {
     if (!IS_DBIAS && !IS_DACT) {
       if (common::full_tile_1D_tensor(output, ELEMS_PER_BLOCK) && is_fp8_dtype(output->dtype()) &&
           is_aligned_tensor_data(input, TMA_GMEM_ALIGNMENT) &&

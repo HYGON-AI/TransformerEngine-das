@@ -2,15 +2,18 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_FUSED_ATTN_UTILS_H_
 #define TRANSFORMER_ENGINE_FUSED_ATTN_UTILS_H_
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cudnn.h>
 #include <cudnn_frontend.h>
 #include <cudnn_frontend_utils.h>
-
+#endif
 #include <cstdint>
 #include <mutex>
 
@@ -20,7 +23,7 @@
 
 namespace transformer_engine {
 namespace fused_attn {
-
+#ifndef __HIP_PLATFORM_AMD__
 using namespace transformer_engine;
 
 enum NVTE_QKV_Matrix {
@@ -359,6 +362,8 @@ DType get_ragged_offset_dtype(NVTE_QKV_Layout_Group layout_group, int64_t num_at
 size_t get_max_batch_size(size_t batch_size);
 size_t get_max_tokens(size_t num_tokens);
 
+#endif  // !__HIP_PLATFORM_AMD__
+
 class FusedAttnOffsetManager {
  public:
   static FusedAttnOffsetManager &Instance() {
@@ -390,7 +395,6 @@ void PopulateRngStateAsync(void *rng_state_dst, const void *const seed, size_t q
                            cudaStream_t stream);
 
 uint32_t GetRuntimeNumSegments(void *cu_seqlen, void *workspace, size_t len, cudaStream_t stream);
-
 }  // namespace fused_attn
 }  // namespace transformer_engine
 

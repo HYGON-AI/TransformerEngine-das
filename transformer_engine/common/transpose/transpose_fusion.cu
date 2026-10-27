@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <cuda_runtime.h>
@@ -45,7 +50,11 @@ inline __device__ void transpose_regs_partial_dbias(const IVec (&in)[nvec_out],
 #pragma unroll
   for (unsigned int j = 0; j < nvec_in; ++j) {
     CType elt = step_dbias.data.elt[j];
+#ifdef __HIP_PLATFORM_AMD__
+    elt = __shfl(elt, dbias_shfl_src_lane);  // shuffle data in a warp
+#else
     elt = __shfl_sync(0xffffffff, elt, dbias_shfl_src_lane);  // shuffle data in warp
+#endif
     out_dbias.data.elt[j] += elt;
   }
 }
@@ -469,7 +478,21 @@ void fp8_transpose_dbias(const Tensor &input, Tensor *transposed_output, Tensor 
           param.scale_inv =
               reinterpret_cast<const ComputeType *>(transposed_output->scale_inv.dptr);
           param.workspace = reinterpret_cast<ComputeType *>(workspace->data.dptr);
-
+#ifdef __HIP_PLATFORM_AMD__
+          if (full_tile) {
+            cudaFuncSetAttribute((const void *)transpose_dbias_kernel<nvec_in, nvec_out, Param>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            transpose_dbias_kernel<nvec_in, nvec_out, Param>
+                <<<n_blocks, cast_transpose_num_threads, shared_size_transpose, stream>>>(
+                    param, row_length, num_rows, n_tiles);
+          } else {
+            cudaFuncSetAttribute((const void *)transpose_dbias_kernel_notaligned<nvec_in, nvec_out, Param>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            transpose_dbias_kernel_notaligned<nvec_in, nvec_out, Param>
+                <<<n_blocks, cast_transpose_num_threads, shared_size_transpose, stream>>>(
+                    param, row_length, num_rows, n_tiles);
+          }
+#else
           if (full_tile) {
             NVTE_CHECK_CUDA(cudaFuncSetAttribute(transpose_dbias_kernel<nvec_in, nvec_out, Param>,
                                                  cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -487,7 +510,7 @@ void fp8_transpose_dbias(const Tensor &input, Tensor *transposed_output, Tensor 
                     param, row_length, num_rows, n_tiles);
             NVTE_CHECK_CUDA(cudaGetLastError());
           }
-
+#endif
           reduce_dbias<BiasType>(*workspace, dbias, row_length, num_rows, nvec_out,
                                  stream););  // NOLINT(*)
   );                                         // NOLINT(*)

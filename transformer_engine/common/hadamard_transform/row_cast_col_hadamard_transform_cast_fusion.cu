@@ -2,15 +2,21 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#include <transformer_engine/hadamard_transform.h>
+
+#include "../util/logging.h"
+
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 #include <cutlass/arch/barrier.h>
-#include <transformer_engine/hadamard_transform.h>
 
 #include <cuda/barrier>
 #include <cute/tensor.hpp>
@@ -37,9 +43,11 @@
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/command_line.h"
 #include "cutlass/util/print_error.hpp"
+#endif
 
 // clang-format off
 
+#ifndef __HIP_PLATFORM_AMD__
 namespace transformer_engine {
 namespace detail {
 namespace {
@@ -1356,10 +1364,15 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
 
 }  // namespace transformer_engine
 
+#endif  // !__HIP_PLATFORM_AMD__
+
 void nvte_quantize_with_hadamard_transform(const NVTETensor input, NVTETensor output,
                                            const NVTETensor hadamard_matrix,
                                            const NVTEQuantizationConfig quant_config,
                                            cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("nvte_quantize_with_hadamard_transform is not supported on ROCm.");
+#else
   NVTE_API_CALL(nvte_quantize_with_hadamard_transform);
   using namespace transformer_engine;
   QuantizationConfig quant_config_cpp;
@@ -1369,4 +1382,5 @@ void nvte_quantize_with_hadamard_transform(const NVTETensor input, NVTETensor ou
   hadamard_transform_cast_fusion(*convertNVTETensorCheck(input), *convertNVTETensorCheck(output),
                                  *convertNVTETensorCheck(hadamard_matrix), quant_config_cpp,
                                  stream);
+#endif
 }

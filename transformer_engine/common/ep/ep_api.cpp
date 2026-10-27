@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file ep_api.cpp
@@ -11,13 +13,17 @@
  *  stubs so framework bindings still link without NCCL EP support.
  */
 
+#ifdef __HIP_PLATFORM_AMD__
+#define cudaStream_t hipStream_t
+#endif
+
 #include <transformer_engine/ep.h>
 
-#include <algorithm>
-#include <cstddef>
-#include <cstring>
-
+#ifdef __HIP_PLATFORM_AMD__
+#include "../util/logging_hip.h"
+#else
 #include "../util/logging.h"
+#endif
 
 #if defined(NVTE_WITH_NCCL_EP)
 

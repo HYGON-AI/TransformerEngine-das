@@ -3,6 +3,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """FSDP2 model sharding tests.
 
@@ -42,6 +44,7 @@ from transformer_engine.pytorch.tensor import NVFP4Tensor
 
 import torch
 import torch.distributed as dist
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from torch.distributed.tensor import DTensor
 import torch.nn.functional as F
 from torch import nn, optim
@@ -329,6 +332,14 @@ def _run_training(args):
                 output = model(input_data)
                 loss = F.mse_loss(output, target)
 
+        # Avoid overlapping pending forward amax reduction with the deeper
+        # multi-stream FSDP2 backward communication graph on HIP.
+        if (
+            IS_HIP_EXTENSION
+            and args.recipe == "DelayedScaling"
+            and args.layer_type == "TransformerLayer"
+        ):
+            torch.cuda.synchronize(device)
         loss.backward()
         optimizer.step()
         dist_print(f"Iteration {iteration} completed with loss {loss.item()}")

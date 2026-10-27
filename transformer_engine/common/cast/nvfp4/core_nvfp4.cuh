@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file core_nvfp4.cuh
@@ -11,21 +16,32 @@
 #ifndef TRANSFORMER_ENGINE_CORE_NVFP4_CUH_
 #define TRANSFORMER_ENGINE_CORE_NVFP4_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <limits>
 
 #include "../../common.h"
+#ifndef __HIP_PLATFORM_AMD__
 #include "../../util/curanddx.hpp"
+#endif
 #include "../../util/math.h"
 #include "../../util/ptx.cuh"
 #include "../../utils.cuh"
 
+#ifdef __HIP_PLATFORM_AMD__
+#include "amd_detail/te_fp4.h"
+#else
 #if FP4_TYPE_SUPPORTED
 #include <cuda_fp4.h>
 #endif  // FP4_TYPE_SUPPORTED
+#endif
 
 namespace transformer_engine {
 namespace dispatch {
@@ -94,6 +110,7 @@ __device__ __forceinline__ float compute_global_encode_scaling_factor_FP4(const 
   return global_encode_scale;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 __device__ __forceinline__ uint32_t get_rbits(
     transformer_engine::curanddx::detail::philox4x32_native_state<NVTE_BUILD_NUM_PHILOX_ROUNDS>
         &rng,
@@ -108,6 +125,7 @@ __device__ __forceinline__ uint32_t get_rbits(
   const uint32_t rbits = rbits_arr[rnd_idx++];
   return rbits;
 }
+#endif
 
 #endif  // FP4_TYPE_SUPPORTED
 

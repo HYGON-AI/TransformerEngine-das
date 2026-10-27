@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file ptx.cuh
@@ -11,6 +16,12 @@
 #ifndef TRANSFORMER_ENGINE_PTX_CUH_
 #define TRANSFORMER_ENGINE_PTX_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+
+#include "amd_detail/te_fp4.h"
+#else
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -20,8 +31,17 @@
 #include <cuda_fp4.h>
 #endif  // FP4_TYPE_SUPPORTED
 #include <cuda_bf16.h>
+#endif
 
 #include "common/utils.cuh"
+
+#ifndef FP4_TYPE_SUPPORTED
+#ifdef __HIP_PLATFORM_AMD__
+#define FP4_TYPE_SUPPORTED 1
+#else
+#define FP4_TYPE_SUPPORTED (CUDA_VERSION >= 12080)
+#endif
+#endif  // FP4_TYPE_SUPPORTED fallback for standalone ptx
 
 namespace transformer_engine {
 
@@ -73,6 +93,13 @@ constexpr bool is_supported_arch() {
     return false;
   }
 }
+
+#ifdef __HIP_PLATFORM_AMD__
+#define __CUDA_ARCH_HAS_FEATURE__(FEATURE)           \
+  ((__CUDA_ARCH__ >= 100 && FEATURE == SM100_ALL) || \
+   (__CUDA_ARCH__ >= 101 && FEATURE == SM101_ALL) || \
+   (__CUDA_ARCH__ >= 120 && FEATURE == SM120_ALL))
+#endif
 
 #if CUDA_VERSION < 12090
 #if __CUDA_ARCH_HAS_FEATURE__(SM90_ALL)
@@ -299,6 +326,9 @@ __device__ __forceinline__ void mbarrier_wait_parity_acquire_cta_shared_cta(uint
 }
 
 __device__ __forceinline__ void try_cancel_cta(uint64_t *mbar, __uint128_t *response_data_ptr) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_DEVICE_ERROR("try_cancel_cta is not supported on rocm platform.");
+#else
   constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
   if constexpr (is_blackwell) {
     uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
@@ -313,10 +343,14 @@ __device__ __forceinline__ void try_cancel_cta(uint64_t *mbar, __uint128_t *resp
         "Cluster Launch Control PTX instructions are architecture-specific. "
         "Try recompiling with sm_XXXa instead of sm_XXX.");
   }
+#endif
 }
 
 __device__ __forceinline__ void get_cancelled_cta_id_2D(__uint128_t *response_data_ptr,
                                                         int32_t &ctaid_X, int32_t &ctaid_Y) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_DEVICE_ERROR("get_cancelled_cta_id_2D is not supported on rocm platform.");
+#else
   constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
   if constexpr (is_blackwell) {
     uint32_t workID_response = __cvta_generic_to_shared(response_data_ptr);
@@ -343,6 +377,7 @@ __device__ __forceinline__ void get_cancelled_cta_id_2D(__uint128_t *response_da
         "Cluster Launch Control PTX instructions are architecture-specific. "
         "Try recompiling with sm_XXXa instead of sm_XXX.");
   }
+#endif
 }
 
 constexpr uint32_t BF16_MANTISSA_BITS = 7;
@@ -388,6 +423,9 @@ __device__ __forceinline__ float exp2f(e8m0_t biased_exp) {
 }
 
 __device__ __forceinline__ e8m0_t float_to_e8m0(float val) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_DEVICE_ERROR("float_to_e8m0 is not supported on rocm platform.");
+#else
   constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
   if constexpr (is_blackwell) {
     uint16_t out;
@@ -419,6 +457,7 @@ __device__ __forceinline__ e8m0_t float_to_e8m0(float val) {
     }
     return exponent;
   }
+#endif
 }
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cp-async-bulk-tensor
@@ -530,11 +569,21 @@ __device__ __forceinline__ void fence_proxy_async_shared_cta() {
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 }
 
+#if ((defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)) || defined(__HIP_PLATFORM_AMD__)
+
 template <typename T>
 struct alignas(2 * sizeof(T)) FPx2 {
   T x;
   T y;
 };
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+using bf16x2 = FPx2<bf16>;
+using fp16x2 = FPx2<fp16>;
+#endif
+
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 
 template <typename T>
 struct alignas(4 * sizeof(T)) FPx4 {
@@ -581,9 +630,15 @@ static_assert(sizeof(fp8e4m3x2) == 2);
 static_assert(sizeof(fp8e5m2x2) == 2);
 
 #if FP4_TYPE_SUPPORTED
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+using fp4e2m1 = ::transformer_engine::amd_detail::__te_fp4_e2m1;
+using fp4e2m1x2 = ::transformer_engine::amd_detail::__te_fp4x2_e2m1;
+using fp4e2m1x4 = ::transformer_engine::amd_detail::__te_fp4x4_e2m1;
+#else
 using fp4e2m1 = __nv_fp4_e2m1;
 using fp4e2m1x2 = __nv_fp4x2_e2m1;
 using fp4e2m1x4 = __nv_fp4x4_e2m1;
+#endif
 static_assert(sizeof(fp4e2m1x2) == 1);
 static_assert(sizeof(fp4e2m1x4) == 2);
 
@@ -629,6 +684,13 @@ __device__ __forceinline__ float stochastic_round_fp4_e2m1(const float x, const 
 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_stochastic_rounding(
     const uint64_t in_4x, const float2 scale, const uint32_t rbits) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  (void)rbits;
+  const bf16 *in = reinterpret_cast<const bf16 *>(&in_4x);
+  return fp4e2m1x4(
+      make_float4(static_cast<float>(in[0]) * scale.x, static_cast<float>(in[1]) * scale.y,
+                  static_cast<float>(in[2]) * scale.x, static_cast<float>(in[3]) * scale.y));
+#else
   uint16_t out_4x = 0;
   constexpr bool has_rs = ARCH_HAS_STOCHASTIC_ROUNDING;
   if constexpr (has_rs) {
@@ -670,11 +732,19 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_stochastic_roun
     out_4x = *reinterpret_cast<const uint16_t *>(&packed);
   }
   return *reinterpret_cast<fp4e2m1x4 *>(&out_4x);
+#endif
 }
 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_rn(const uint64_t in_4x,
                                                                     const float2 scale,
                                                                     const uint32_t rbits) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  (void)rbits;
+  const bf16 *in = reinterpret_cast<const bf16 *>(&in_4x);
+  return fp4e2m1x4(
+      make_float4(static_cast<float>(in[0]) * scale.x, static_cast<float>(in[1]) * scale.y,
+                  static_cast<float>(in[2]) * scale.x, static_cast<float>(in[3]) * scale.y));
+#else
   constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
   uint32_t out_4x = 0;  // Only need 16 bit. Using 32 bit container for packing.
   if constexpr (is_blackwell) {
@@ -716,6 +786,7 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_rn(const uint64
         "Try recompiling with sm_XXXa instead of sm_XXX.");
   }
   return reinterpret_cast<fp4e2m1x4 *>(&out_4x)[0];
+#endif
 }
 
 template <bool USE_STOCHASTIC_ROUNDING>
@@ -731,6 +802,11 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x(const uint64_t in_4x
 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_stochastic_rounding(
     const float2 in01, const float2 in23, const float2 scale, const uint32_t rbits) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  (void)rbits;
+  return fp4e2m1x4(
+      make_float4(in01.x * scale.x, in01.y * scale.y, in23.x * scale.x, in23.y * scale.y));
+#else
   uint16_t out_4x = 0;
   constexpr bool has_rs = ARCH_HAS_STOCHASTIC_ROUNDING;
   if constexpr (has_rs) {
@@ -765,12 +841,18 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_stochastic_roun
     out_4x = *reinterpret_cast<const uint16_t *>(&packed);
   }
   return *reinterpret_cast<fp4e2m1x4 *>(&out_4x);
+#endif
 }
 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_rn(const float2 in01,
                                                                     const float2 in23,
                                                                     const float2 scale,
                                                                     const uint32_t rbits) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  (void)rbits;
+  return fp4e2m1x4(
+      make_float4(in01.x * scale.x, in01.y * scale.y, in23.x * scale.x, in23.y * scale.y));
+#else
   constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
   uint32_t out_4x = 0;  // Only need 16 bit. Using 32 bit container for packing.
   if constexpr (is_blackwell) {
@@ -807,6 +889,7 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_rn(const float2
         "Try recompiling with sm_XXXa instead of sm_XXX.");
   }
   return reinterpret_cast<fp4e2m1x4 *>(&out_4x)[0];
+#endif
 }
 
 template <bool USE_STOCHASTIC_ROUNDING>
@@ -823,6 +906,20 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x(const float2 in01, c
 template <typename SCALING_COEFFICIENT_TYPE>
 __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_round_to_nearest(
     const uint64_t in03, const uint64_t in47, const SCALING_COEFFICIENT_TYPE scaling_coefficient) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  const bf16 *in0 = reinterpret_cast<const bf16 *>(&in03);
+  const bf16 *in1 = reinterpret_cast<const bf16 *>(&in47);
+  const float scale = static_cast<float>(scaling_coefficient);
+  const uint32_t lo =
+      fp4e2m1x4(make_float4(static_cast<float>(in0[0]) * scale, static_cast<float>(in0[1]) * scale,
+                            static_cast<float>(in0[2]) * scale, static_cast<float>(in0[3]) * scale))
+          .data;
+  const uint32_t hi =
+      fp4e2m1x4(make_float4(static_cast<float>(in1[0]) * scale, static_cast<float>(in1[1]) * scale,
+                            static_cast<float>(in1[2]) * scale, static_cast<float>(in1[3]) * scale))
+          .data;
+  return lo | (hi << 16);
+#else
   uint32_t out_8x = 0;
   constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
   if constexpr (is_blackwell) {
@@ -909,12 +1006,18 @@ __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_round_to_nearest(
         "Try recompiling with sm_XXXa instead of sm_XXX.");
   }
   return out_8x;
+#endif
 }
 
 template <typename SCALING_COEFFICIENT_TYPE>
 __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_stochastic_rounding(
     const uint64_t in03, const uint64_t in47, const SCALING_COEFFICIENT_TYPE scaling_coefficient,
     const uint32_t rbits03, const uint32_t rbits47) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  (void)rbits03;
+  (void)rbits47;
+  return mul_cvt_bf16_to_fp4_8x_round_to_nearest(in03, in47, scaling_coefficient);
+#else
   uint32_t out_8x = 0;
   constexpr bool has_rs = ARCH_HAS_STOCHASTIC_ROUNDING;
   if constexpr (has_rs) {
@@ -1007,6 +1110,7 @@ __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_stochastic_rounding(
     }
   }
   return out_8x;
+#endif
 }
 
 #endif  // FP4_TYPE_SUPPORTED
@@ -1155,13 +1259,18 @@ __device__ __forceinline__ void mul_cvt_2x(fp8e5m2x2 &out, const fp16x2 &in, con
   NVTE_DEVICE_ERROR("mul_cvt_2x is only supported on SM 10.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 
+#if ((defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)) || defined(__HIP_PLATFORM_AMD__)
 __device__ __forceinline__ void abs_max_2x(bf16x2 &dst, const bf16x2 &p1, const bf16x2 &p2) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   asm volatile("max.xorsign.abs.bf16x2 %0, %1, %2;"
                : "=r"(reinterpret_cast<uint32_t &>(dst))
                : "r"(reinterpret_cast<const uint32_t &>(p1)),
                  "r"(reinterpret_cast<const uint32_t &>(p2)));
+#elif defined(__HIP_PLATFORM_AMD__)
+  dst.x = __hmax(__habs(p1.x), __habs(p2.x));
+  dst.y = __hmax(__habs(p1.y), __habs(p2.y));
 #else
   NVTE_DEVICE_ERROR("abs_max_2x is only supported on SM 8.9+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
@@ -1173,11 +1282,19 @@ __device__ __forceinline__ void abs_max_2x(fp16x2 &dst, const fp16x2 &p1, const 
                : "=r"(reinterpret_cast<uint32_t &>(dst))
                : "r"(reinterpret_cast<const uint32_t &>(p1)),
                  "r"(reinterpret_cast<const uint32_t &>(p2)));
+#elif defined(__HIP_PLATFORM_AMD__)
+  const uint32_t abs_p1 = reinterpret_cast<const uint32_t &>(p1) & 0x7FFF7FFFu;
+  const uint32_t abs_p2 = reinterpret_cast<const uint32_t &>(p2) & 0x7FFF7FFFu;
+  uint32_t result;
+  asm volatile("v_pk_max_f16 %0, %1, %2;" : "=v"(result) : "v"(abs_p1), "v"(abs_p2));
+  reinterpret_cast<uint32_t &>(dst) = result;
 #else
   NVTE_DEVICE_ERROR("abs_max_2x is only supported on SM 8.9+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
 }
+#endif  // CUDA SM 9.0+
 
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 __device__ __forceinline__ int32_t elect_one_sync(uint32_t mask = 0xFFFFFFFFu) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   int32_t pred = 0;
@@ -2047,6 +2164,7 @@ __device__ __forceinline__ void st_shared_b64(fp4e2m1x2 *__restrict__ dst_smem,
   const uint32_t dst_smem_ptr = __cvta_generic_to_shared(dst_smem);
   asm volatile("st.shared.b64 [%0], %1;" : : "r"(dst_smem_ptr), "l"(fp4_pack_x16));
 }
+#endif
 #endif
 }  // namespace ptx
 

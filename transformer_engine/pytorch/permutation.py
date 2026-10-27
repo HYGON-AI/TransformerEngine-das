@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """MoE Permutation API"""
 import warnings
@@ -966,6 +971,7 @@ def moe_permute_and_pad_with_probs(
     routing_map: torch.Tensor,
     tokens_per_expert: torch.Tensor,
     align_size: int,
+    num_out_tokens: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """
     Permute the tokens and probs based on the routing_map.
@@ -988,6 +994,11 @@ def moe_permute_and_pad_with_probs(
         Tensor of shape `[num_experts]` containing actual token counts per expert.
     align_size : int
         the alignment size for the input tensor.
+    num_out_tokens : int, default = None
+        Fixed number of output tokens. If provided, the remaining output rows after per-expert
+        alignment are added as padding to the last expert. This avoids host synchronization when
+        capturing CUDA graphs. The caller must ensure this value is no smaller than the total
+        aligned token count.
     """
     if isinstance(inp, QuantizedTensor) and torch.compiler.is_compiling():
         raise RuntimeError(
@@ -1008,17 +1019,27 @@ def moe_permute_and_pad_with_probs(
     # Calculate aligned token counts per expert
     target_tokens_per_expert = (torch.ceil(tokens_per_expert / align_size) * align_size).long()
 
-    if torch.equal(tokens_per_expert, target_tokens_per_expert):
-        pad_offsets = None
+    if num_out_tokens is None:
+        if torch.equal(tokens_per_expert, target_tokens_per_expert):
+            pad_offsets = None
+        else:
+            pad_lengths = target_tokens_per_expert - tokens_per_expert
+            cum_pad = torch.cumsum(pad_lengths, dim=0)
+            pad_offsets = torch.cat(
+                [torch.zeros(1, dtype=cum_pad.dtype, device=inp.device), cum_pad[:-1]]
+            )
+        num_out_tokens = target_tokens_per_expert.sum().item()
     else:
         pad_lengths = target_tokens_per_expert - tokens_per_expert
         cum_pad = torch.cumsum(pad_lengths, dim=0)
         pad_offsets = torch.cat(
             [torch.zeros(1, dtype=cum_pad.dtype, device=inp.device), cum_pad[:-1]]
         )
+        target_tokens_per_expert = target_tokens_per_expert.clone()
+        target_tokens_per_expert[-1] += num_out_tokens - target_tokens_per_expert.sum()
 
     output, row_id_map, permuted_probs = torch.ops.te_moe.permute_mask_map_fwd(
-        inp, routing_map, target_tokens_per_expert.sum().item(), probs, pad_offsets
+        inp, routing_map, num_out_tokens, probs, pad_offsets
     )
     return output, permuted_probs, row_id_map, pad_offsets, target_tokens_per_expert
 

@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Functionality for CPU offloading of tensors saved for backward pass."""
 from __future__ import annotations
@@ -17,6 +22,14 @@ __all__ = ["get_cpu_offload_context"]
 
 CPUOffloadEnabled = False
 CPUOffloadedLayer = False
+
+def get_cpu_offloading():
+    global CPUOffloadEnabled
+    return CPUOffloadEnabled
+
+def set_cpu_offloading(cpu_offloading):
+    global CPUOffloadEnabled
+    CPUOffloadEnabled = cpu_offloading
 
 
 def mark_activation_offload(*tensors, offload: bool = True):

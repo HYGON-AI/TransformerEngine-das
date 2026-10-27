@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """
 Utils/Helper classes and methods for attention
@@ -49,7 +54,7 @@ from transformer_engine.pytorch.tensor.storage.mxfp8_tensor_storage import MXFP8
 
 from transformer_engine.pytorch.quantization import get_fp8_te_dtype
 from transformer_engine.pytorch.constants import TE_DType, MXFP8_BLOCK_SCALING_SIZE
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch.utils import (
     get_device_compute_capability,
@@ -122,7 +127,7 @@ class FlashAttentionUtils:
     version = PkgVersion("0")
     version_required = PkgVersion("2.1.1")
     version_required_blackwell = PkgVersion("2.7.3")
-    max_version = PkgVersion("2.8.4")
+    max_version = PkgVersion("2.9.0") if IS_HIP_EXTENSION else PkgVersion("2.8.4")
     v2_plus = False
     v2_1_plus = False
     v2_3_plus = False
@@ -557,7 +562,7 @@ def get_attention_backend(
         use_flash_attention = False
 
     # Filter: Compute capability
-    if device_compute_capability < (8, 0):
+    if not IS_HIP_EXTENSION and device_compute_capability < (8, 0):
         if use_flash_attention_2 and FlashAttentionUtils.is_installed:
             logger.debug("Disabling FlashAttention 2 for compute capability < sm80")
         use_flash_attention_2 = False
@@ -711,6 +716,11 @@ def get_attention_backend(
                     use_fused_attention = False
         if use_fused_attention and (fp8_recipe.float8_block_scaling() or fp8_recipe.nvfp4()):
             logger.debug("Disabling FusedAttention for %s", fp8_recipe.__class__.__name__)
+            use_fused_attention = False
+
+        # TODO: rocm fused attention backends does not support fp8 yet
+        if IS_HIP_EXTENSION and use_fused_attention:
+            logger.debug("Disabling ROCm FusedAttention as it does not support FP8")
             use_fused_attention = False
 
         if device_compute_capability == (12, 0):
@@ -892,6 +902,11 @@ def get_attention_backend(
             use_flash_attention_4 = False
 
     # Filter: Head dimension
+    if not IS_HIP_EXTENSION:
+        if use_flash_attention_2 and FlashAttentionUtils.is_installed:
+            logger.debug("Disabling FlashAttention 2 as it does not support MLA.")
+            use_flash_attention_2 = False
+
     if head_dim_qk != head_dim_v:
         qkv_layout_group = qkv_layout.replace("b", "").replace("s", "").replace("t", "")
         if use_fused_attention and qkv_layout_group != "hd_hd_hd":
@@ -913,6 +928,10 @@ def get_attention_backend(
                     head_dim_qk,
                 )
             use_fused_attention = False
+    else:
+        if use_fused_attention and head_dim_qk != head_dim_v:
+            logger.debug("Disabling FusedAttention as it does not support MLA in rocm backend.")
+            use_fused_attention = False
 
     fa2_padded_head_dim = max(head_dim_qk, head_dim_v)
     if (  # pylint: disable=too-many-boolean-expressions
@@ -927,20 +946,20 @@ def get_attention_backend(
             )
         )
     ):
-        logger.debug(
-            "Disabling FlashAttention 2 due to unsupported head_dim_qk and head_dim_v. "
-            "Supported after padding: padded head_dim %%8 = 0, padded head_dim <= 256 "
-            "(>192 requires sm80/90/100+). "
-            "Found: head_dim_qk = %s, head_dim_v = %s, padded head_dim = %s, on sm%s.",
-            head_dim_qk,
-            head_dim_v,
-            fa2_padded_head_dim,
-            ".".join([str(i) for i in device_compute_capability]),
-        )
-        use_flash_attention_2 = False
-
+        if not (IS_HIP_EXTENSION and head_dim_qk == 256 and head_dim_v == 256):
+            if FlashAttentionUtils.is_installed:
+                logger.debug(
+                    "Disabling FlashAttention 2 due to unsupported head_dim_qk and head_dim_v. "
+                    "Supported after padding: padded head_dim %%8 = 0, padded head_dim <= 256 "
+                    "(>192 requires sm80/90/100+). "
+                    "Found: head_dim_qk = %s, head_dim_v = %s, padded head_dim = %s, on sm%s.",
+                    head_dim_qk,
+                    head_dim_v,
+                    fa2_padded_head_dim,
+                    ".".join([str(i) for i in device_compute_capability]),
+                )
+            use_flash_attention_2 = False
     if use_flash_attention_3 and FlashAttentionUtils.v3_is_installed:
-
         def _is_fa3_supported(num_heads, num_gqa_groups, head_dim_qk, head_dim_v, qkv_dtype):
             if head_dim_qk > 256 or num_heads % num_gqa_groups != 0:
                 return False
@@ -1076,21 +1095,18 @@ def get_attention_backend(
                 logger.debug("Disabling UnfusedDotProductAttention for pad_between_seqs = True")
             use_unfused_attention = False
         if device_compute_capability == (12, 0):
-            if cudnn_version < (9, 18, 1):
-                if use_fused_attention:
-                    logger.debug(
-                        "Disabling FusedAttention as qkv_format = thd is"
-                        " not supported for compute capability = sm120 and cuDNN version < 9.18.1"
-                    )
-                use_fused_attention = False
-            elif qkv_layout in {"t3hd", "th3d"}:
-                if use_fused_attention:
-                    logger.debug(
-                        "Disabling FusedAttention as qkv_layout = %s is not supported for"
-                        " compute capability = sm120",
-                        qkv_layout,
-                    )
-                use_fused_attention = False
+            if use_fused_attention:
+                logger.debug(
+                    "Disabling FusedAttention as qkv_format = thd is"
+                    " not supported for compute capability = sm120"
+                )
+            use_fused_attention = False
+        if IS_HIP_EXTENSION and use_fused_attention and pad_between_seqs:
+            logger.debug(
+                "Disabling rocm fused attn for qkv_format = thd when there is "
+                "padding between sequences, i.e. [a, a, PAD, b, b, b, PAD, c, PAD]"
+            )
+            use_fused_attention = False
 
     # Filter: Dropout
     if attention_dropout != 0.0:
@@ -1634,7 +1650,7 @@ def get_attention_backend(
     )
 
     # Select FusedAttention for performance
-    if use_flash_attention and use_fused_attention and device_compute_capability >= (9, 0):
+    if use_flash_attention and use_fused_attention  and (not IS_HIP_EXTENSION) and device_compute_capability >= (9, 0):
         logger.debug(
             "Disabling FlashAttention to give FusedAttention preference on Hopper+ "
             "for performance reasons"

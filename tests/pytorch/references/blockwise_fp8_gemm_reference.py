@@ -1,12 +1,19 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 from typing import Tuple
 
 import torch
 import triton
 import triton.language as tl
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
+from transformer_engine.pytorch.fp8 import blockwise_fp8_block_len
 
 
 @triton.jit
@@ -134,7 +141,7 @@ class CuBLASRefBlockwiseGemm:
         N, K_w = qw.shape
         assert K == K_w, "K dimension mismatch between qx and qw"
 
-        tile_len = 128
+        tile_len = blockwise_fp8_block_len
         # Calculate grid sizes without padding
         grid_m = (M + tile_len - 1) // tile_len
         grid_n = (N + tile_len - 1) // tile_len
@@ -195,14 +202,17 @@ class CuBLASRefBlockwiseGemm:
                     # Perform qgemm with scaling factors fused in the GEMM
                     # Accumulate should be in float32 format, which aligns with the split_accumulate in FP8 GEMM
                     one = torch.tensor(1.0, dtype=torch.float32, device=qx.device)
-                    y_partial = torch._scaled_mm(
-                        qx_block,
-                        qw_block.t(),
-                        scale_a=one,
-                        scale_b=one,
-                        out_dtype=torch.float32,
-                        use_fast_accum=not use_split_accumulator,
-                    )
+                    if IS_HIP_EXTENSION:
+                        y_partial = torch.mm(qx_block.to(torch.float), qw_block.t().to(torch.float))
+                    else:
+                        y_partial = torch._scaled_mm(
+                            qx_block,
+                            qw_block.t(),
+                            scale_a=one,
+                            scale_b=one,
+                            out_dtype=torch.float32,
+                            use_fast_accum=not use_split_accumulator,
+                        )
 
                     # Accumulate the partial result
                     if is_a_1d_scaled and is_b_1d_scaled:

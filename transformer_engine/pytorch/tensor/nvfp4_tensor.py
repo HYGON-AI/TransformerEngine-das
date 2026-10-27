@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Tensor class with NVFP4 data"""
 from __future__ import annotations
@@ -14,7 +19,7 @@ import torch
 import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import NVFP4BlockScaling, Recipe
-from ..constants import NVFP4_BLOCK_SCALING_SIZE, dist_group_type, DType
+from ..constants import NVFP4_BLOCK_SCALING_SIZE, dist_group_type, fp4_block_scaling_size, DType
 from ..utils import (
     canonicalize_process_group,
     devices_match,
@@ -264,9 +269,10 @@ class NVFP4Quantizer(Quantizer):
             return False
         if inp.ndim < 2:
             return False
-        if inp.shape[-1] % NVFP4_BLOCK_SCALING_SIZE != 0:
+        block_size = fp4_block_scaling_size()
+        if inp.shape[-1] % block_size != 0:
             return False
-        if math.prod(inp.shape[:-1]) % NVFP4_BLOCK_SCALING_SIZE != 0:
+        if math.prod(inp.shape[:-1]) % block_size != 0:
             return False
         return True
 
@@ -286,24 +292,24 @@ class NVFP4Quantizer(Quantizer):
         Returns
         -------
         Tuple[int, int]
-            Shape of the scaling tensor as (outer_dim, inner_dim)
-            For NVFP4 1D blockwise quantization, blocksize is 16
-            - If columnwise: (round_to_multiple(K, 128), round_to_multiple(roundup(M / 16), 4))
-            - If rowwise: (round_to_multiple(M, 128), round_to_multiple(roundup(K / 16), 4))
-        Swizzle kernel will be performed before GEMM to suit the need of CuBLAS.
-        CuBLAS doc: https://docs.nvidia.com/cuda/cublas/index.html#d-block-scaling-factors-layout
+            Shape of the scaling tensor as (outer_dim, inner_dim).
+
+            Block size is 16 on CUDA NVFP4 and 32 on HIP standard MXFP4.
+            Scale tensors are padded to multiples of 128 along the outer
+            dimension for GEMM-ready swizzled layouts.
         """
         M, K = 1, 1
         M = math.prod(shape[:-1])
         K = shape[-1]
 
+        block_size = fp4_block_scaling_size()
         if columnwise:
             outer = round_up_to_nearest_multiple(K, 128)
-            inner = round_up_to_nearest_multiple(math.ceil(M / NVFP4_BLOCK_SCALING_SIZE), 4)
+            inner = round_up_to_nearest_multiple(math.ceil(M / block_size), 4)
             return (outer, inner)
         # rowwise
         outer = round_up_to_nearest_multiple(M, 128)
-        inner = round_up_to_nearest_multiple(math.ceil(K / NVFP4_BLOCK_SCALING_SIZE), 4)
+        inner = round_up_to_nearest_multiple(math.ceil(K / block_size), 4)
         return (outer, inner)
 
     @staticmethod
@@ -338,6 +344,91 @@ class NVFP4Quantizer(Quantizer):
         shape = list(shape)
         shape[-1] = shape[-1] // 2
         return tuple(shape)
+
+    def make_empty(
+        self,
+        shape: Iterable[int],
+        *,
+        dtype: torch.dtype = torch.float32,
+        device: Optional[torch.device] = None,
+        pin_memory: bool = False,
+        requires_grad: bool = False,
+    ) -> NVFP4Tensor:
+
+        # Canonicalize tensor attributes
+        if device is None:
+            device = torch.device("cuda")
+
+        block_size = fp4_block_scaling_size()
+        assert shape[-1] % block_size == 0, (
+            f"Incorrect shape {shape} for FP4. Tensor dims must be divisible by"
+            f" {block_size}"
+        )
+
+        flat_first_dim = math.prod(shape[:-1])
+        assert flat_first_dim % block_size == 0, (
+            f"Incorrect shape {shape} for FP4. Tensor dims must be divisible by"
+            f" {block_size}"
+        )
+
+        # Allocate FP4 data
+        data = None
+        scale_inv = None
+        amax_rowwise = None
+        if self.rowwise_usage:
+            data = torch.empty(
+                self.convert_shape_for_fp4(shape),
+                dtype=torch.uint8,
+                device=device,
+                pin_memory=pin_memory,
+            )
+            scale_shape = self.get_scale_shape(shape, columnwise=False)
+            scale_inv = torch.empty(
+                scale_shape, dtype=torch.uint8, device=device, pin_memory=pin_memory
+            )
+            # Allocate per tensor scale inverse. FP32 format.
+            amax_rowwise = torch.zeros(1, dtype=torch.float32, device=device, pin_memory=pin_memory)
+
+        # Allocate FP8 data transpose if needed
+        columnwise_data = None
+        columnwise_scale_inv = None
+        amax_columnwise = None
+        if self.columnwise_usage:
+            # enforce 2D shape to avoid [S, B, H] shape and B and be 1
+            # and the transposed shape is [H, S, B], so divide last dim by 2 gives zero
+            shape_2d = tuple([flat_first_dim, shape[-1]])
+            columnwise_data = torch.empty(
+                self.convert_shape_for_fp4(self.get_columnwise_shape(shape_2d)),
+                dtype=torch.uint8,
+                device=device,
+                pin_memory=pin_memory,
+            )
+            columnwise_scale_shape = self.get_scale_shape(shape, columnwise=True)
+            columnwise_scale_inv = torch.empty(
+                columnwise_scale_shape,
+                dtype=torch.uint8,
+                device=device,
+                pin_memory=pin_memory,
+            )
+            amax_columnwise = torch.zeros(
+                1, dtype=torch.float32, device=device, pin_memory=pin_memory
+            )
+
+        # Construct FP8 tensor
+        return NVFP4Tensor(
+            shape=shape,
+            dtype=dtype,
+            rowwise_data=data,
+            rowwise_scale_inv=scale_inv,
+            columnwise_data=columnwise_data,
+            columnwise_scale_inv=columnwise_scale_inv,
+            amax_rowwise=amax_rowwise,
+            amax_columnwise=amax_columnwise,
+            fp4_dtype=self.dtype,
+            quantizer=self,
+            requires_grad=requires_grad,
+            with_gemm_swizzled_scales=False,
+        )
 
     def calibrate(self, tensor: torch.Tensor) -> None:
         pass  # Calibration is no-op

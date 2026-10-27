@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize_transpose_nvfp4.cuh
@@ -11,9 +13,14 @@
 #ifndef TRANSFORMER_ENGINE_GROUP_QUANTIZE_TRANSPOSE_NVFP4_CUH_
 #define TRANSFORMER_ENGINE_GROUP_QUANTIZE_TRANSPOSE_NVFP4_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
 
 #include "../../common.h"
@@ -32,7 +39,7 @@ using namespace quantization_and_transposition_SF;
 using namespace core;
 using namespace ptx;
 
-#if FP4_TYPE_SUPPORTED
+#if FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
 
 constexpr int kMaxTensorsPerKernel = 64;  // Args must be <4 KB, expand 64 if needed
 struct MultiAmaxCastTransposeFusionArgs {
@@ -732,7 +739,7 @@ __global__ void __launch_bounds__(THREADS_NUM)
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
 
-#endif  // FP4_TYPE_SUPPORTED
+#endif  // FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
 }  // namespace group_quantize_transpose_kernel
 
 template <bool use_2d_quantization>
@@ -740,7 +747,7 @@ void group_quantize_transpose(const Tensor &input, const Tensor *noop,
                               std::vector<Tensor *> &output_list, const size_t *split_sections,
                               size_t num_tensors, const QuantizationConfig *quant_config,
                               cudaStream_t stream) {
-#if FP4_TYPE_SUPPORTED
+#if FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
   using namespace group_quantize_transpose_kernel;
   using namespace ptx;
   bool use_stochastic_rounding = quant_config ? quant_config->stochastic_rounding : false;
@@ -889,9 +896,11 @@ void group_quantize_transpose(const Tensor &input, const Tensor *noop,
                                                           scale_stride, rng_state, kernel_args);
         NVTE_CHECK_CUDA(cudaGetLastError());
       }););
+#elif defined(__HIP_PLATFORM_AMD__)
+  NVTE_ERROR("NVFP4 group quantize transpose is not supported on HIP.");
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
-#endif  // FP4_TYPE_SUPPORTED
+#endif  // FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
 }
 
 }  // namespace nvfp4

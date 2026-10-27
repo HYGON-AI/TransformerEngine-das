@@ -1,14 +1,23 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+# mpirun -np 8 --allow-run-as-root --oversubscribe --quiet python3 /home/TransformerEngine/tests/pytorch/distributed/run_gemm_with_overlap.py --check-numerics --seed=42 --seq-length=1024 --batch-size=2 --num-heads=48 --head-dim=64 --comm-type=AG --p2p
+# mpirun -np 8 --allow-run-as-root --oversubscribe --quiet python3 /home/TransformerEngine/tests/pytorch/distributed/run_gemm_with_overlap.py --check-numerics --seed=42 --seq-length=1024 --batch-size=2 --num-heads=48 --head-dim=64 --comm-type=RS --p2p
+# UB_SKIPMC=1 mpirun -np 8 --allow-run-as-root --oversubscribe --quiet python3 /home/TransformerEngine/tests/pytorch/distributed/run_layer_with_overlap.py --seed=42 --seq-length=1024 --batch-size=2 --num-heads=48 --head-dim=64 --layer-type LayerNormLinear --linear-parallel-mode column   --num-layers 1 --overlap-rs-dgrad
+# NVTE_FUSED_ATTN=0 NVTE_FLASH_ATTN=1 UB_SKIPMC=1 mpirun -np 8 --allow-run-as-root --oversubscribe --quiet python3 /home/TransformerEngine/tests/pytorch/distributed/run_layer_with_overlap.py --seed=42 --seq-length=1024 --batch-size=2 --num-heads=48 --head-dim=64 --layer-type MultiheadAttention   --num-layers 1 --overlap-rs-dgrad
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 import os
 import subprocess
 from pathlib import Path
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine.pytorch as te
 import transformer_engine.pytorch.cpp_extensions as tex
+import logging
 
 if torch.cuda.device_count() < 2:
     pytest.skip("Comm+GEMM overlap requires at least 2 GPUs.")
@@ -19,8 +28,8 @@ mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
 RNG_SEED: int = 42
 SEQ_LENGTH: int = 1024
 BATCH_SIZE: int = 2
-NUM_HEADS: int = 32
-HEAD_DIM: int = 48
+NUM_HEADS: int = 48
+HEAD_DIM: int = 64
 TE_LAYERS = [
     te.Linear,
     te.LayerNormLinear,
@@ -37,7 +46,7 @@ TEST_ROOT = Path(__file__).parent.resolve()
 NUM_PROCS: int = min(torch.cuda.device_count(), MAX_GPUS_TO_USE)
 LAUNCH_CMD = ["torchrun", f"--nproc_per_node={NUM_PROCS}"]
 if tex.ubuf_built_with_mpi():
-    LAUNCH_CMD = ["mpirun", "-np", str(NUM_PROCS), "--oversubscribe", "--quiet", "python3"]
+    LAUNCH_CMD = ["mpirun", "-np", str(NUM_PROCS), "-x", "NVTE_FUSED_ATTN=0", "-x", "NVTE_FLASH_ATTN=1", "-x", "UB_SKIPMC=1", "--allow-run-as-root", "--oversubscribe", "--quiet", "python3"]
 
 # Fall back on CUDA IPC if the platform does not support CUDA multicast
 if not tex.device_supports_multicast():
@@ -94,6 +103,7 @@ def _run_gemm_with_overlap(
                 )
             test_cmd.append("--use-cublasmp")
 
+    logging.info(f"test_cmd: {test_cmd}")
     result = subprocess.run(test_cmd, env=os.environ, capture_output=True, check=False)
     if (
         result.returncode != 0
@@ -157,7 +167,16 @@ def _run_layer_with_overlap(
         # NVTE_ALLOW_NONDETERMINISTIC_ALGO=0, so disable it entirely for this test.
         os.environ["NVTE_FUSED_ATTN"] = "0"
 
-    result = subprocess.run(test_cmd, env=os.environ, capture_output=True, check=False)
+    test_env = os.environ.copy()
+    if (
+        IS_HIP_EXTENSION
+        and layer_type == te.TransformerLayer.__name__
+        and quantization == "fp8_current_scaling"
+    ):
+        # Candidate 1 keeps full and overlap-split FP8 GEMMs numerically consistent.
+        test_env["TE_HIPBLASLT_ALGO_SELECTION"] = "1"
+
+    result = subprocess.run(test_cmd, env=test_env, capture_output=True, check=False)
 
     os.unsetenv("PYTORCH_JIT")
     os.unsetenv("NVTE_TORCH_COMPILE")

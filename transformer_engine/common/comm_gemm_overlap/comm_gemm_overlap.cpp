@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <transformer_engine/comm_gemm.h>
@@ -48,6 +53,21 @@ bool ubuf_built_with_mpi() {
 #else
   return false;
 #endif
+}
+
+static inline int getIntEnv(const char *name, int defval, int minval)
+{
+  int val = defval;
+  const char* env = std::getenv(name);
+  if (env != nullptr && env[0] != '\0')
+  {
+     val = atoi(env);
+     if (val < minval)
+     {
+        val = minval;
+     }
+  }
+  return val;
 }
 
 /***************************************************************************************************
@@ -127,10 +147,47 @@ void CommOverlapCore::initialize(int tp_size, int num_splits, int num_max_stream
     _gemm_priority = gemm_priority;
     _comm_priority = comm_priority;
   }
+  
+  int comm_cu_nums = getIntEnv("NVTE_UB_COMM_CU_NUMS", 8, 4);
+  unsigned int cuMask[4];
+  unsigned int cuMaskSize = 4;
+  if (comm_cu_nums == 4) {
+    cuMask[0] = 0xfffffff0;  
+    cuMask[1] = 0xffffffff;
+    cuMask[2] = 0xffffffff;
+    cuMask[3] = 0xffffffff;
+  } else if (comm_cu_nums == 8) {
+    cuMask[0] = 0xffffff00;  
+    cuMask[1] = 0xffffffff;
+    cuMask[2] = 0xffffffff;
+    cuMask[3] = 0xffffffff;
+  } else if (comm_cu_nums == 16) {
+    cuMask[0] = 0xffff0000;  
+    cuMask[1] = 0xffffffff;
+    cuMask[2] = 0xffffffff;
+    cuMask[3] = 0xffffffff;
+  } else if (comm_cu_nums == 32) {
+    cuMask[0] = 0x00000000;  
+    cuMask[1] = 0xffffffff;
+    cuMask[2] = 0xffffffff;
+    cuMask[3] = 0xffffffff;
+  } else {
+    NVTE_CHECK(false, "comm_cu_nums must be 4,8,16,32");
+  }
+
+  const char *NVTE_UB_COMM_CU_NUMS = std::getenv("NVTE_UB_COMM_CU_NUMS");
+  static cudaStream_t compute_streams[NVTE_COMM_OVERLAP_MAX_STREAMS];
   for (int i = 0; i < std::min(num_max_streams, num_splits); i++) {
-    cudaStream_t stream;
-    NVTE_CHECK_CUDA(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, _gemm_priority));
-    _stream_compute.push_back(std::move(stream));
+    if (compute_streams[i] == nullptr) {
+      if (NVTE_UB_COMM_CU_NUMS != nullptr && NVTE_UB_COMM_CU_NUMS[0] != '\0') {
+#ifdef __HIP_PLATFORM_AMD__
+        NVTE_CHECK_CUDA(hipExtStreamCreateWithCUMask(&compute_streams[i], cuMaskSize, cuMask));
+#endif
+      } else {
+        NVTE_CHECK_CUDA(cudaStreamCreateWithPriority(&compute_streams[i], cudaStreamNonBlocking, _gemm_priority));
+      }
+    }
+    _stream_compute.push_back(compute_streams[i]);
   }
 
   _num_splits = num_splits;
@@ -166,8 +223,12 @@ void CommOverlapCore::initialize(int tp_size, int num_splits, int num_max_stream
     This is needed only for Hopper, which uses persistent CTA execution.
   */
   int max_connection = transformer_engine::getenv<int>("CUDA_DEVICE_MAX_CONNECTIONS", 8);
+#ifdef USE_ROCM
+  int runtime_version = 6;
+#else
   int runtime_version = 0;
   NVTE_CHECK_CUDA(cudaRuntimeGetVersion(&runtime_version));
+#endif
   cudaDeviceProp deviceProp;
   NVTE_CHECK_CUDA(cudaGetDeviceProperties(&deviceProp, 0));
   if (runtime_version >= 12030 && deviceProp.major == 9 && max_connection > 1) {
@@ -404,6 +465,11 @@ CommOverlapBase::CommOverlapBase(const std::vector<size_t> &buffer_shape, DType 
                       allgather_handle, barrier_handle, num_splits, num_max_streams, comm_cga_size,
                       gemm_priority, comm_priority, num_comm_sm, set_sm_margin, false,
                       atomic_gemm) {
+  const char *NVTE_BLAS_MULSTREAM = std::getenv("NVTE_FORCE_BLAS_MULSTREAM");
+  if(NVTE_BLAS_MULSTREAM != nullptr && NVTE_BLAS_MULSTREAM[0] == '1'){
+    _ub_force_blas_multistream = true;
+  }
+  _ub_stream_nums = num_max_streams;
   initialize(buffer_shape, buffer_dtype, rs_overlap_first_gemm);
 }
 
@@ -424,8 +490,47 @@ void CommOverlapBase::initialize(const std::vector<size_t> &buffer_shape, DType 
   }
   _ubuf = TensorWrapper(buffer_ptr, buffer_shape, buffer_dtype);
 
-  NVTE_CHECK_CUDA(
-      cudaStreamCreateWithPriority(&_stream_comm, cudaStreamNonBlocking, _comm_priority));
+  int comm_cu_nums = getIntEnv("NVTE_UB_COMM_CU_NUMS", 8, 4);
+  unsigned int cuMask[4];
+  unsigned int cuMaskSize = 4;
+  if (comm_cu_nums == 4) {
+    cuMask[0] = 0x0000000f;
+    cuMask[1] = 0x00000000;
+    cuMask[2] = 0x00000000;
+    cuMask[3] = 0x00000000;
+  } else if (comm_cu_nums == 8) {
+    cuMask[0] = 0x000000ff;
+    cuMask[1] = 0x00000000;
+    cuMask[2] = 0x00000000;
+    cuMask[3] = 0x00000000;
+  } else if (comm_cu_nums == 16) {
+    cuMask[0] = 0x0000ffff;
+    cuMask[1] = 0x00000000;
+    cuMask[2] = 0x00000000;
+    cuMask[3] = 0x00000000;
+  } else if (comm_cu_nums == 32) {
+    cuMask[0] = 0xffffffff;
+    cuMask[1] = 0x00000000;
+    cuMask[2] = 0x00000000;
+    cuMask[3] = 0x00000000;
+  } else {
+    NVTE_CHECK(false, "comm_cu_nums must be 4,8,16,32");
+  }
+  
+  const char *NVTE_UB_COMM_CU_NUMS = std::getenv("NVTE_UB_COMM_CU_NUMS");
+  static cudaStream_t comm_stream;
+  if (comm_stream == nullptr) {
+    if (NVTE_UB_COMM_CU_NUMS != nullptr && NVTE_UB_COMM_CU_NUMS[0] != '\0') {
+#ifdef __HIP_PLATFORM_AMD__
+      NVTE_CHECK_CUDA(
+        hipExtStreamCreateWithCUMask(&comm_stream, cuMaskSize, cuMask));
+#endif
+    } else {
+      NVTE_CHECK_CUDA(
+        cudaStreamCreateWithPriority(&comm_stream, cudaStreamNonBlocking, _comm_priority));
+    }
+  }
+  _stream_comm = comm_stream;
   NVTE_CHECK_CUDA(cudaEventCreateWithFlags(&_start_d2dcopy, 0));
 }
 
@@ -663,9 +768,15 @@ void CommOverlapBase::split_overlap_rs(const TensorWrapper &A, bool transa, cons
     auto bias_chunk = maybe_get_bias_chunk(0);
     auto workspace_chunk = get_tensor_chunk(workspace, 0, {workspace_size_chunk});
 
-    nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
+    if (_ub_stream_nums == 1 || _ub_force_blas_multistream == 1) {
+      nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
                      pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
                      use_split_accumulator, _math_sms, _stream_compute[0]);
+    } else {
+      nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias.data(),
+                     pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
+                     use_split_accumulator, _math_sms, _stream_compute[0], 1, 0, 0);
+    }
 
     for (int i = 1; i < _num_splits; i++) {
       input_a_chunk = get_tensor_chunk(A, i * input_a_chunk_size, input_a_chunk_shape);
@@ -674,10 +785,17 @@ void CommOverlapBase::split_overlap_rs(const TensorWrapper &A, bool transa, cons
       workspace_chunk = get_tensor_chunk(
           workspace, (i % _stream_compute.size()) * workspace_size_chunk, {workspace_size_chunk});
 
-      nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
-                       pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(),
-                       accumulate, use_split_accumulator, _math_sms,
-                       _stream_compute[i % _stream_compute.size()]);
+      if (_ub_stream_nums == 1 || _ub_force_blas_multistream == 1) {
+        nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
+                         pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(),
+                         accumulate, use_split_accumulator, _math_sms,
+                         _stream_compute[i % _stream_compute.size()]);
+      } else {
+        nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
+                         pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(),
+                         accumulate, use_split_accumulator, _math_sms,
+                         _stream_compute[i % _stream_compute.size()], 1, 0, i % _stream_compute.size());
+      }
 
       NVTE_CHECK_CUDA(
           cudaEventRecord(_start_comm, _stream_compute[(i - 1) % _stream_compute.size()]));
@@ -723,10 +841,17 @@ void CommOverlapBase::split_overlap_rs(const TensorWrapper &A, bool transa, cons
       auto workspace_chunk = get_tensor_chunk(
           workspace, (i % _stream_compute.size()) * workspace_size_chunk, {workspace_size_chunk});
 
-      nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
+      if (_ub_stream_nums == 1 || _ub_force_blas_multistream == 1) {
+        nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
                        pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(),
                        accumulate, use_split_accumulator, _math_sms,
                        _stream_compute[i % _stream_compute.size()]);
+      } else {
+        nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
+                       pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(),
+                       accumulate, use_split_accumulator, _math_sms,
+                       _stream_compute[i % _stream_compute.size()], 1, 0, i % _stream_compute.size());
+      }
 
       NVTE_CHECK_CUDA(cudaEventRecord(_start_comm, _stream_compute[i % _stream_compute.size()]));
       NVTE_CHECK_CUDA(cudaStreamWaitEvent(_stream_comm, _start_comm, 0));
@@ -799,6 +924,11 @@ CommOverlapP2PBase::CommOverlapP2PBase(const std::vector<size_t> &buffer_shape, 
                       allgather_handle, barrier_handle, tp_size, num_max_streams, comm_cga_size,
                       gemm_priority, comm_priority, num_comm_sm, set_sm_margin, use_ce,
                       atomic_gemm) {
+  const char *NVTE_BLAS_MULSTREAM = std::getenv("NVTE_FORCE_BLAS_MULSTREAM");
+  if(NVTE_BLAS_MULSTREAM != nullptr && NVTE_BLAS_MULSTREAM[0] == '1'){
+    _ub_force_blas_multistream = true;
+  }      
+  _ub_stream_nums = num_max_streams;
   initialize(buffer_shape, buffer_dtype, comm_type, aggregate);
 }
 
@@ -855,13 +985,19 @@ void CommOverlapP2PBase::initialize(const std::vector<size_t> &buffer_shape, DTy
     NVTE_CHECK_CUDA(cudaMemset(_counter.dptr(), 0, sizeof(int32_t)));
   }
 
-  for (int i = 0; i < _stream_compute.size(); i++) {
-    cudaStream_t stream;
-    NVTE_CHECK_CUDA(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, _comm_priority));
-    _stream_send.push_back(std::move(stream));
+  static cudaStream_t send_streams[NVTE_COMM_OVERLAP_MAX_STREAMS];
+  static cudaStream_t recv_stream;
+  for (int i = 0; i < std::min(_ub_stream_nums, _tp_size); i++) {
+    if (send_streams[i] == nullptr) {
+      NVTE_CHECK_CUDA(cudaStreamCreateWithPriority(&send_streams[i], cudaStreamNonBlocking, _comm_priority));
+    }
+    _stream_send.push_back(send_streams[i]);
   }
-  NVTE_CHECK_CUDA(
-      cudaStreamCreateWithPriority(&_stream_recv, cudaStreamNonBlocking, _comm_priority));
+  if (recv_stream == nullptr) {
+    NVTE_CHECK_CUDA(
+      cudaStreamCreateWithPriority(&recv_stream, cudaStreamNonBlocking, _comm_priority));
+  }
+  _stream_recv = recv_stream;
   NVTE_CHECK_CUDA(cudaEventCreateWithFlags(&_stop_send, 0));
   NVTE_CHECK_CUDA(cudaEventCreateWithFlags(&_stop_recv, 0));
 }
@@ -1133,10 +1269,17 @@ void CommOverlapP2PBase::split_overlap_ag(const TensorWrapper &A, bool transa,
       auto workspace_chunk = get_tensor_chunk(
           workspace, (i % _stream_compute.size()) * workspace_size_chunk, {workspace_size_chunk});
 
-      nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
+      if (_ub_stream_nums == 1 || _ub_force_blas_multistream == 1) {
+        nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
                        aux_chunk.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
                        use_split_accumulator, _math_sms,
                        _stream_compute[i % _stream_compute.size()]);
+      } else {
+        nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
+                       aux_chunk.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
+                       use_split_accumulator, _math_sms,
+                       _stream_compute[i % _stream_compute.size()], 1, 0, i % _stream_compute.size());
+      }
 
       if (i < num_steps - 1) {
         // P2P communication
@@ -1180,10 +1323,17 @@ void CommOverlapP2PBase::split_overlap_ag(const TensorWrapper &A, bool transa,
       auto workspace_chunk = get_tensor_chunk(
           workspace, (i % _stream_compute.size()) * workspace_size_chunk, {workspace_size_chunk});
 
-      nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
+      if (_ub_stream_nums == 1 || _ub_force_blas_multistream == 1) {
+        nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
                        aux_chunk.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
                        use_split_accumulator, _math_sms,
                        _stream_compute[i % _stream_compute.size()]);
+      } else {
+        nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
+                       aux_chunk.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
+                       use_split_accumulator, _math_sms,
+                       _stream_compute[i % _stream_compute.size()], 1, 0, i % _stream_compute.size());
+      }
 
       if (i < _tp_size - 1) {
         // P2P communication

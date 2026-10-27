@@ -2,12 +2,18 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "../util/cuda_runtime.h"
-
+#ifndef __HIP_PLATFORM_AMD__
 #include <cublasLt.h>
 #include <dlfcn.h>
+#endif
 
 #include <filesystem>
 #include <fstream>
@@ -22,6 +28,7 @@ namespace transformer_engine {
 
 namespace cuda {
 
+#ifndef __HIP_PLATFORM_AMD__
 namespace {
 
 // String with build-time CUDA include path
@@ -105,6 +112,7 @@ std::filesystem::path python_cuda_directory() {
 }
 
 }  // namespace
+#endif // __HIP_PLATFORM_AMD__
 
 int num_devices() {
   auto query_num_devices = []() -> int {
@@ -162,6 +170,24 @@ int sm_count(int device_id) {
   return cache[device_id];
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+const std::string &sm_arch_name(int device_id) {
+  static std::vector<std::string> cache(num_devices(), "");
+  static std::vector<std::once_flag> flags(num_devices());
+  if (device_id < 0) {
+    device_id = current_device();
+  }
+  NVTE_CHECK(0 <= device_id && device_id < num_devices(), "invalid HIP device ID");
+  auto init = [&] () {
+    cudaDeviceProp prop;
+    NVTE_CHECK_CUDA(cudaGetDeviceProperties(&prop, device_id));
+    cache[device_id] = prop.gcnArchName;
+  };
+  std::call_once(flags[device_id], init);
+  return cache[device_id];
+}
+#endif // __HIP_PLATFORM_AMD__
+
 void stream_priority_range(int *low_priority, int *high_priority, int device_id) {
   static std::vector<std::pair<int, int>> cache(num_devices());
   static std::vector<std::once_flag> flags(num_devices());
@@ -216,6 +242,7 @@ bool supports_multicast(int device_id) {
 #endif
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 const std::string &include_directory(bool required) {
   static std::string path;
 
@@ -281,8 +308,15 @@ const std::string &include_directory(bool required) {
   // Return cached path
   return path;
 }
+#endif // __HIP_PLATFORM_AMD__
 
 int include_directory_version(bool required) {
+#ifdef __HIP_PLATFORM_AMD__
+  if (required) {
+    NVTE_ERROR("CUDA Toolkit headers are not used on HIP.");
+  }
+  return -1;
+#else
   // Header path
   const auto &include_dir = cuda::include_directory(false);
   if (include_dir.empty()) {
@@ -323,6 +357,7 @@ int include_directory_version(bool required) {
         header_path.string(), ").");
   }
   return -1;
+#endif
 }
 
 int cudart_version() {
@@ -337,8 +372,12 @@ int cudart_version() {
 
 size_t cublas_version() {
   // Cache version to avoid cuBLAS logging overhead
+#ifdef __HIP_PLATFORM_AMD__
+  return 0;
+#else
   static size_t version = cublasLtGetVersion();
   return version;
+#endif
 }
 
 }  // namespace cuda

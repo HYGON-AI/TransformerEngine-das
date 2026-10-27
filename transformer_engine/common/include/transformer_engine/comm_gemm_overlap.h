@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_COMM_GEMM_OVERLAP_H_
@@ -176,6 +178,8 @@ class CommOverlapCore {
 
 class CommOverlapBase : public CommOverlapCore {
  protected:
+  int _ub_stream_nums;
+  bool _ub_force_blas_multistream;
   int _rs_kernel_type;
   bool _rs_overlap_first_gemm;
   cudaStream_t _stream_comm;
@@ -254,6 +258,8 @@ class CommOverlapBase : public CommOverlapCore {
 
 class CommOverlapP2PBase : public CommOverlapCore {
  protected:
+  int _ub_stream_nums;
+  bool _ub_force_blas_multistream;
   bool _is_reduce_scatter{false};
   bool _use_multiatomic_ag{false};
   bool _aggregate;

@@ -2,12 +2,16 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_UTIL_CUDA_NVML_H_
 #define TRANSFORMER_ENGINE_COMMON_UTIL_CUDA_NVML_H_
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <nvml.h>
+#endif
 
 #include <string>
 
@@ -17,6 +21,7 @@
 namespace transformer_engine {
 
 namespace cuda_nvml {
+#ifndef __HIP_PLATFORM_AMD__
 
 /*! \brief Get pointer corresponding to symbol in CUDA NVML library */
 void *get_symbol(const char *symbol);
@@ -45,11 +50,13 @@ inline const char *get_nvml_error_string(nvmlReturn_t rc) {
   FuncT *func = reinterpret_cast<FuncT *>(get_symbol("nvmlErrorString"));
   return (*func)(rc);
 }
+#endif
 
 }  // namespace cuda_nvml
 
 }  // namespace transformer_engine
 
+#ifndef __HIP_PLATFORM_AMD__
 #define NVTE_CHECK_CUDA_NVML(expr)                                                             \
   do {                                                                                         \
     const nvmlReturn_t status_NVTE_CHECK_CUDA_NVML = (expr);                                   \
@@ -65,5 +72,6 @@ inline const char *get_nvml_error_string(nvmlReturn_t rc) {
   do {                                                                                         \
     NVTE_CHECK_CUDA_NVML(::transformer_engine::cuda_nvml::call(#symbol VA_ARGS(__VA_ARGS__))); \
   } while (false)
+#endif
 
 #endif  // TRANSFORMER_ENGINE_COMMON_UTIL_CUDA_NVML_H_

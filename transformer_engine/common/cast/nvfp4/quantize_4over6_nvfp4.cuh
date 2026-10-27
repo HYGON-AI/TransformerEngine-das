@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize_4over6_nvfp4.cuh
@@ -20,10 +22,16 @@
 #ifndef TRANSFORMER_ENGINE_QUANTIZE_4OVER6_NVFP4_CUH_
 #define TRANSFORMER_ENGINE_QUANTIZE_4OVER6_NVFP4_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include <hip/hip_fp16.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
 
 #include <cstdint>
@@ -37,6 +45,7 @@ namespace transformer_engine {
 namespace dispatch {
 namespace nvfp4 {
 
+#ifndef __HIP_PLATFORM_AMD__
 #if FP4_TYPE_SUPPORTED
 
 #define TRANSFORMER_ENGINE_NVFP4_4OVER6_MODE_SWITCH(MODE, MODE_CONST, ...) \
@@ -657,9 +666,16 @@ void launch_quantize_4over6(const Tensor &input, const Tensor *noop, Tensor *out
 
 #endif  // FP4_TYPE_SUPPORTED
 
+#endif  // __HIP_PLATFORM_AMD__
+
 template <bool use_2d_quantization>
 void quantize_4over6(const Tensor &input, const Tensor *noop, Tensor *output,
                      const QuantizationConfig *quant_config, cudaStream_t stream) {
+
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("NVFP4 4over6 quantization is not supported on ROCm.");
+#else
+
 #if FP4_TYPE_SUPPORTED
   using namespace quantize_4over6_kernel;
 
@@ -720,6 +736,7 @@ void quantize_4over6(const Tensor &input, const Tensor *noop, Tensor *output,
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED
+#endif
 }
 
 }  // namespace nvfp4

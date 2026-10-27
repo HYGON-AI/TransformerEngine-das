@@ -2,12 +2,16 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_FUSED_ROUTER_ASYNC_LOADER_H_
 #define TRANSFORMER_ENGINE_FUSED_ROUTER_ASYNC_LOADER_H_
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda_pipeline.h>
+#endif
 
 #include <type_traits>
 

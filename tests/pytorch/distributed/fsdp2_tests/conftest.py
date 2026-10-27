@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Shared pytest fixtures for FSDP2 distributed tests.
 
@@ -15,6 +20,8 @@ import torch
 import torch.distributed as dist
 from transformer_engine.pytorch import fp8
 from transformer_engine.pytorch.utils import is_non_tn_fp8_gemm_supported
+from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 # Ensure the correct CUDA device is active before _parametrize_recipes()
 # runs at collection time, since the session-scoped dist_init fixture
@@ -104,6 +111,8 @@ def _cleanup():
     yield
     if dist.is_initialized():
         dist.barrier()
+    if IS_HIP_EXTENSION:
+        FP8GlobalStateManager.reset()
     gc.collect()
     torch.cuda.empty_cache()
 

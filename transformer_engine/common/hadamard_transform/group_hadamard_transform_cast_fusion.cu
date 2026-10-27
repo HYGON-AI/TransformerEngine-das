@@ -2,15 +2,21 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#include <transformer_engine/hadamard_transform.h>
+
+#include "../util/logging.h"
+
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 #include <cutlass/arch/barrier.h>
-#include <transformer_engine/hadamard_transform.h>
 
 #include <cuda/barrier>
 #include <cute/tensor.hpp>
@@ -28,7 +34,9 @@
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/command_line.h"
 #include "cutlass/util/print_error.hpp"
+#endif
 
+#ifndef __HIP_PLATFORM_AMD__
 namespace transformer_engine {
 namespace detail {
 namespace {
@@ -972,10 +980,15 @@ void group_hadamard_transform_cast_fusion_columnwise(
 
 }  // namespace transformer_engine
 
+#endif  // !__HIP_PLATFORM_AMD__
+
 void nvte_group_hadamard_transform_cast_fusion_columnwise(
     const NVTETensor input, NVTETensor *outputs, const NVTETensor hadamard_matrix,
     const size_t *split_sections, const size_t num_tensors,
     const NVTEQuantizationConfig quant_config, cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("nvte_group_hadamard_transform_cast_fusion_columnwise is not supported on ROCm.");
+#else
   NVTE_API_CALL(nvte_multi_hadamard_transform_cast_fusion_columnwise);
   using namespace transformer_engine;
   NVTE_CHECK(num_tensors > 0, "Number of tensors should be greater than 0.");
@@ -995,4 +1008,5 @@ void nvte_group_hadamard_transform_cast_fusion_columnwise(
   group_hadamard_transform_cast_fusion_columnwise(
       *input_tensor, output_list, split_sections, num_tensors,
       *convertNVTETensorCheck(hadamard_matrix), quant_config_cpp, stream);
+#endif
 }

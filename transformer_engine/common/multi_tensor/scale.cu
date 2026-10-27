@@ -2,9 +2,14 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <assert.h>
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#endif
 #include <cuda_fp8.h>
 // Stringstream is a big hammer, but I want to rely on operator<< for dtype.
 #include <transformer_engine/multi_tensor.h>
@@ -127,7 +132,7 @@ void multi_tensor_scale_cuda(int chunk_size, Tensor is_infinite,
       tensor_lists[0][0]->dtype(), p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           tensor_lists[1][0]->dtype(), g_in_type,
-          multi_tensor_apply<2>(BLOCK_SIZE, chunk_size, is_infinite, tensor_lists,
+          multi_tensor_apply<BLOCK_SIZE, 2>(chunk_size, is_infinite, tensor_lists,
                                 ScaleFunctor<p_in_type, g_in_type>(), stream, scale);))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
@@ -139,7 +144,7 @@ void multi_tensor_scale_tensor_cuda(int chunk_size, Tensor is_infinite,
       tensor_lists[0][0]->dtype(), p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           tensor_lists[1][0]->dtype(), g_in_type,
-          multi_tensor_apply<2>(BLOCK_SIZE, chunk_size, is_infinite, tensor_lists,
+          multi_tensor_apply<BLOCK_SIZE, 2>(chunk_size, is_infinite, tensor_lists,
                                 ScalePtrFunctor<p_in_type, g_in_type>(), stream, scale);))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }

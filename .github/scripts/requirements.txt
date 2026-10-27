@@ -1,0 +1,17 @@
+wheel
+pydantic
+importlib-metadata
+packaging
+pybind11
+pandas
+nvdlfw_inspect==0.2.2
+psutil
+einops
+expecttest
+pyyaml
+pytest==8.2.1
+setuptools==79.0.1
+onnxruntime_extensions
+onnxscript
+transformers
+tensorrt

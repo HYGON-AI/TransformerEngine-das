@@ -2,11 +2,19 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <limits>
 // Stringstream is a big hammer, but I want to rely on operator<< for dtype.
 #include <assert.h>
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#endif
 #include <cuda_fp8.h>
 #include <transformer_engine/multi_tensor.h>
 #include <transformer_engine/transformer_engine.h>
@@ -82,9 +90,9 @@ void multi_tensor_compute_scale_and_scale_inv_cuda(int chunk_size, Tensor noop_f
                                                    std::vector<std::vector<Tensor *>> tensor_lists,
                                                    float max_fp8, bool force_pow_2_scales,
                                                    float epsilon, cudaStream_t stream) {
-  multi_tensor_apply<3>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
-                        ComputeScaleAndScaleInvFunctor(), stream, max_fp8, force_pow_2_scales,
-                        epsilon);
+  multi_tensor_apply<BLOCK_SIZE, 3>(chunk_size, noop_flag, tensor_lists,
+                        ComputeScaleAndScaleInvFunctor(), stream, max_fp8,
+                        force_pow_2_scales, epsilon);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
@@ -96,7 +104,7 @@ void multi_tensor_compute_scale_inv_e8m0_cuda(int chunk_size,
   NVTE_CHECK(scale_inv_dtype == DType::kByte || scale_inv_dtype == DType::kFloat8E8M0,
              "scale_inv should be e8m0/uint8");
   Tensor dummy;
-  multi_tensor_apply<2>(BLOCK_SIZE, chunk_size, dummy, tensor_lists, ComputeScaleInvE8M0Functor(),
+  multi_tensor_apply<BLOCK_SIZE, 2>(chunk_size, dummy, tensor_lists, ComputeScaleInvE8M0Functor(),
                         stream);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }

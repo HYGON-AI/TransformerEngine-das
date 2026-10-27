@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <cmath>
@@ -10,9 +12,10 @@
 #include <random>
 #include <vector>
 
+#include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
-#include <cuda_runtime.h>
+
 #include <gtest/gtest.h>
 
 #if FP4_TYPE_SUPPORTED
@@ -32,11 +35,16 @@ using namespace test;
 namespace {
 
 float2 cvt_fp4x2_to_float2(fp4e2m1x2 fp4_pair) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    return {amd_detail::decode_e2m1_hip(fp4_pair.data & 0x0f),
+            amd_detail::decode_e2m1_hip((fp4_pair.data >> 4) & 0x0f)};
+#else
     const __half2_raw raw =
         __nv_cvt_fp4x2_to_halfraw2(
             *reinterpret_cast<__nv_fp4x2_storage_t *>(&fp4_pair), __NV_E2M1);
     const __half2 h2(raw);
     return {static_cast<float>(h2.x), static_cast<float>(h2.y)};
+#endif
 }
 
 template <typename OType>

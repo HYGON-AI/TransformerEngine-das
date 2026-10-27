@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize_transpose_nvfp4_tuned_1D.cuh
@@ -11,9 +16,14 @@
 #ifndef TRANSFORMER_ENGINE_QUANTIZE_TRANSPOSE_NVFP4_TUNED_1D_CUH_
 #define TRANSFORMER_ENGINE_QUANTIZE_TRANSPOSE_NVFP4_TUNED_1D_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
 
 #include "../../../common.h"
@@ -32,7 +42,7 @@ using namespace quantization_and_transposition_SF;
 using namespace core;
 using namespace ptx;
 
-#if FP4_TYPE_SUPPORTED
+#if FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
 
 struct TunableConfig {
   static constexpr int CHUNK_DIM_Y = 128;
@@ -685,7 +695,8 @@ __global__ void __launch_bounds__(THREADS_NUM) quantize_transpose_nvfp4_tuned_1D
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
 
-#endif  // FP4_TYPE_SUPPORTED
+#endif  // FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
+
 }  // namespace quantize_transpose_tuned_kernel
 
 inline void quantize_transpose_tuned_1D(const Tensor &input, const Tensor *noop, Tensor *output,
@@ -699,6 +710,9 @@ inline void quantize_transpose_tuned_1D(const Tensor &input, const Tensor *noop,
   const bool use_fast_math = quant_config ? quant_config->use_fast_math : false;
   const bool row_scaled_nvfp4 = output->row_scaled_nvfp4;
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  NVTE_ERROR("NVFP4 optimized quantize transpose is not supported on HIP.");
+#else
   // If transposed output is allocated, return the transposed data
   // Otherwise, it's not necesary to return the transposed data.
   const bool return_transpose = output->has_columnwise_data();
@@ -818,6 +832,7 @@ inline void quantize_transpose_tuned_1D(const Tensor &input, const Tensor *noop,
                     scales_transpose_ptr, noop_ptr, amax_rowwise_ptr, amax_colwise_ptr, rows, cols,
                     scale_stride, scale_stride_transpose, rng_state);
               }););););
+#endif
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED

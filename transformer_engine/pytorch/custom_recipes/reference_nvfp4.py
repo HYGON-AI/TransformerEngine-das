@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """NVFP4 recipe reference implementation."""
 
@@ -358,6 +363,7 @@ class NVFP4QuantizerRef(Quantizer):
         nvfp4_4over6_err_use_fast_math: bool = False,
         with_rht: bool = False,
         with_random_sign_mask: bool = True,
+        rht_dim: Optional[int] = None,
     ):
         nvfp4_4over6_err_mode = nvfp4_4over6_err_mode.upper()
         if row_scaled_nvfp4:
@@ -386,6 +392,7 @@ class NVFP4QuantizerRef(Quantizer):
         self.nvfp4_4over6_err_use_fast_math = nvfp4_4over6_err_use_fast_math
         self.with_rht = with_rht
         self.with_random_sign_mask = with_random_sign_mask
+        self.rht_dim = rht_dim
 
     @property
     def custom(self) -> bool:
@@ -427,8 +434,8 @@ class NVFP4QuantizerRef(Quantizer):
         if not self.with_rht:
             return x
 
-        # RHT dimension equals the quantization tile length (NVFP4 uses 16)
-        rht_dim = self.quant_tile_shape[1]
+        # MXFP4 uses 32-wide quantization blocks, while the current RHT path is 16-wide.
+        rht_dim = self.rht_dim if self.rht_dim is not None else self.quant_tile_shape[1]
         if x.shape[-1] % rht_dim != 0:
             raise ValueError(
                 f"Inner dimension {x.shape[-1]} must be divisible by hadamard dimension {rht_dim}"
@@ -669,27 +676,24 @@ class NVFP4QuantizerRef(Quantizer):
                 f"_quantize_blockwise_reference expects a 2D tensor, got {x.ndim}D with shape"
                 f" {x.shape}"
             )
-        using_2d_quantization = tile_len_x == 16 and tile_len_y == 16
+        using_2d_quantization = tile_len_x == tile_len_y
         m, n = x.shape
         # Compute vec_max based on the original x (before reshape)
-        # For 1D quantization: amax over each row chunk of 16
-        # For 2D quantization: amax over each 16x16 block, but output shape is still (128, 8, 1), filled with block amax
+        # For 1D quantization: amax over each row chunk.
+        # For 2D quantization: amax over each square block, repeated across rows.
         if using_2d_quantization:
-            # x shape: (128, 128)
             x_blocks = (
                 x.unfold(0, tile_len_y, tile_len_y)
                 .unfold(1, tile_len_x, tile_len_x)
                 .to(torch.float32)
-            )  # (8, 8, 16, 16)
-            block_amax = torch.amax(torch.abs(x_blocks), dim=(-1, -2))  # (8, 8)
-            # Now, expand to (128, 8, 1) by repeating each block_amax for 16 rows
-            vec_max = block_amax.repeat_interleave(tile_len_y, dim=0).unsqueeze(-1)  # (128, 8, 1)
+            )
+            block_amax = torch.amax(torch.abs(x_blocks), dim=(-1, -2))
+            vec_max = block_amax.repeat_interleave(tile_len_y, dim=0).unsqueeze(-1)
         else:
-            # x shape: (128, 128)
-            x_reshaped = x.view(m, n // tile_len_x, tile_len_x)  # (128, 8, 16)
+            x_reshaped = x.view(m, n // tile_len_x, tile_len_x)
             vec_max = torch.amax(torch.abs(x_reshaped), dim=-1, keepdim=True).to(
                 torch.float32
-            )  # (128, 8, 1)
+            )
         x = x.view(m, n // tile_len_x, tile_len_x)
         FLOAT4_E2M1_MAX = torch.tensor(6.0, device=x.device, dtype=torch.float32)
         FLOAT8_E4M3_MAX = torch.tensor(448.0, device=x.device, dtype=torch.float32)
@@ -850,15 +854,18 @@ class NVFP4QuantizerRef(Quantizer):
         """
         global_amax_col = None
         if self.pow_2_scales:
-            if self.quant_tile_shape != (1, 32):
-                raise ValueError(
-                    f"MXFP4 only supports 1x32 tile shape, got {self.quant_tile_shape}"
-                )
-            if self.row_scaled_nvfp4:
-                raise ValueError("Row-scaled NVFP4 is only supported for NVFP4 (non-pow2) mode.")
-            # TODO(etsykunov): Fix bug where global_amax_row and
-            # global_amax_col are not defined
-            # global_amax = torch.empty(0, device=tensor.device, dtype=torch.float32)
+            assert self.quant_tile_shape in (
+                (1, 32),
+                (32, 32),
+            ), "MXFP4 only supports 1x32 or 32x32 tile shape, got {self.quant_tile_shape}"
+            row_input = tensor
+            col_input = (
+                self._apply_rht(tensor.t().contiguous())
+                if self.with_rht
+                else tensor.t().contiguous()
+            )
+            global_amax_row = torch.empty(0, device=tensor.device, dtype=torch.float32)
+            global_amax_col = torch.empty(0, device=tensor.device, dtype=torch.float32)
         else:
             if self.quant_tile_shape not in ((1, 16), (16, 16)):
                 raise ValueError(

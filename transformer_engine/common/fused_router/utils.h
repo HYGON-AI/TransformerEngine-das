@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_FUSED_ROUTER_UTILS_H_
@@ -14,6 +19,10 @@
 #include "../utils.cuh"
 #include "transformer_engine/fused_router.h"
 #include "transformer_engine/transformer_engine.h"
+
+#ifdef __HIP_PLATFORM_AMD__
+#define __syncwarp __syncthreads
+#endif
 
 namespace transformer_engine {
 namespace fused_router {
@@ -45,8 +54,13 @@ inline void check_shared_memory_capacity_num_experts(size_t shared_memory_size, 
   int device_id;
   NVTE_CHECK_CUDA(cudaGetDevice(&device_id));
   int max_smem_per_block;
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_CHECK_CUDA(cudaDeviceGetAttribute(&max_smem_per_block,
+                                         cudaDevAttrMaxSharedMemoryPerBlock, device_id));
+#else
   NVTE_CHECK_CUDA(cudaDeviceGetAttribute(&max_smem_per_block,
                                          cudaDevAttrMaxSharedMemoryPerBlockOptin, device_id));
+#endif
   NVTE_CHECK(shared_memory_size <= static_cast<size_t>(max_smem_per_block), "Shared memory size (",
              shared_memory_size, " bytes) exceeds device capacity (", max_smem_per_block,
              " bytes). Try reducing num_experts (currently ", num_experts, ").");
@@ -84,21 +98,36 @@ __device__ inline T warp_reduce_on_shmem(T *data_ptr, int data_size, int lane_id
       val = (data_ptr[i] > val) ? static_cast<CompType>(data_ptr[i]) : val;
     }
   }
-
   // Warp shuffle butterfly reduction
   if constexpr (type == ReduceFuncType::SUM) {
+#ifdef __HIP_PLATFORM_AMD__
+    val += __shfl_xor_sync((unsigned long long)0xffffffff, val, 16, kThreadsPerWarp);
+    val += __shfl_xor_sync((unsigned long long)0xffffffff, val, 8, kThreadsPerWarp);
+    val += __shfl_xor_sync((unsigned long long)0xffffffff, val, 4, kThreadsPerWarp);
+    val += __shfl_xor_sync((unsigned long long)0xffffffff, val, 2, kThreadsPerWarp);
+    val += __shfl_xor_sync((unsigned long long)0xffffffff, val, 1, kThreadsPerWarp);
+#else
     val += __shfl_xor_sync(0xffffffff, val, 16);
     val += __shfl_xor_sync(0xffffffff, val, 8);
     val += __shfl_xor_sync(0xffffffff, val, 4);
     val += __shfl_xor_sync(0xffffffff, val, 2);
     val += __shfl_xor_sync(0xffffffff, val, 1);
+#endif
   } else {
     auto shfl_max = [](CompType a, CompType b) { return a > b ? a : b; };
+#ifdef __HIP_PLATFORM_AMD__
+    val = shfl_max(val, __shfl_xor_sync((unsigned long long)0xffffffff, val, 16, kThreadsPerWarp));
+    val = shfl_max(val, __shfl_xor_sync((unsigned long long)0xffffffff, val, 8, kThreadsPerWarp));
+    val = shfl_max(val, __shfl_xor_sync((unsigned long long)0xffffffff, val, 4, kThreadsPerWarp));
+    val = shfl_max(val, __shfl_xor_sync((unsigned long long)0xffffffff, val, 2, kThreadsPerWarp));
+    val = shfl_max(val, __shfl_xor_sync((unsigned long long)0xffffffff, val, 1, kThreadsPerWarp));
+#else
     val = shfl_max(val, __shfl_xor_sync(0xffffffff, val, 16));
     val = shfl_max(val, __shfl_xor_sync(0xffffffff, val, 8));
     val = shfl_max(val, __shfl_xor_sync(0xffffffff, val, 4));
     val = shfl_max(val, __shfl_xor_sync(0xffffffff, val, 2));
     val = shfl_max(val, __shfl_xor_sync(0xffffffff, val, 1));
+#endif
   }
   __syncwarp();
   return T(val);
@@ -371,9 +400,15 @@ __device__ inline void radix_topk_and_mask(CompType *scores, int data_size, int 
     bool is_greater = valid && (u > desired);
 
     // Warp ballot to count how many lanes have a qualifying element
+#ifdef __HIP_PLATFORM_AMD__
+    unsigned long long ballot = __ballot_sync((unsigned long long)0xffffffff, is_greater);
+    int lane_prefix = __popcll(ballot & ((1ull << lane_id) - 1));  // exclusive prefix
+    int total_qualifying = __popcll(ballot);
+#else
     unsigned int ballot = __ballot_sync(0xffffffff, is_greater);
     int lane_prefix = __popc(ballot & ((1u << lane_id) - 1));  // exclusive prefix
     int total_qualifying = __popc(ballot);
+#endif
 
     if (is_greater) {
       int out_idx = write_pos + lane_prefix;
@@ -395,9 +430,15 @@ __device__ inline void radix_topk_and_mask(CompType *scores, int data_size, int 
     unsigned int u = valid ? float_to_ordered_uint(scores[i]) : 0;
     bool is_equal = valid && (u == desired);
 
+#ifdef __HIP_PLATFORM_AMD__
+    unsigned long long ballot = __ballot_sync((unsigned long long)0xffffffff, is_equal);
+    int lane_prefix = __popcll(ballot & ((1ull << lane_id) - 1));
+    int total_equal = __popcll(ballot);
+#else
     unsigned int ballot = __ballot_sync(0xffffffff, is_equal);
     int lane_prefix = __popc(ballot & ((1u << lane_id) - 1));
     int total_equal = __popc(ballot);
+#endif
 
     if (is_equal && lane_prefix < tie_remaining) {
       int out_idx = write_pos + lane_prefix;
@@ -444,16 +485,16 @@ __device__ inline void naive_topk_and_mask_smallk(CompType *scores, int data_siz
       }
     }
     for (int s = kThreadsPerWarp / 2; s > 0; s /= 2) {
-      auto shuffled_val = __shfl_xor_sync(0xffffffff, val, s);
-      auto shuffled_index = __shfl_xor_sync(0xffffffff, index, s);
+      auto shuffled_val = __shfl_xor_sync((unsigned long long)0xffffffff, val, s);
+      auto shuffled_index = __shfl_xor_sync((unsigned long long)0xffffffff, index, s);
       if (shuffled_val > val) {
         val = shuffled_val;
         index = shuffled_index;
       }
     }
 
-    CompType chosen_val = __shfl_sync(0xffffffff, val, 0);
-    int chosen_index = __shfl_sync(0xffffffff, index, 0);
+    CompType chosen_val = __shfl_sync((unsigned long long)0xffffffff, val, 0);
+    int chosen_index = __shfl_sync((unsigned long long)0xffffffff, index, 0);
     if (lane_id == 0) {
       topk_indices[k] = chosen_index;
       topk_scores[k] = chosen_val;
@@ -495,8 +536,13 @@ __device__ inline void naive_topk_and_mask_generic(CompType *scores, int data_si
     }
     // Warp shuffle between threads
     for (int s = 16; s > 0; s /= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+      auto shuffled_val = __shfl_xor_sync((unsigned long long)0xffffffff, val, s, kThreadsPerWarp);
+      auto shuffled_index = __shfl_xor_sync((unsigned long long)0xffffffff, index, s, kThreadsPerWarp);
+#else
       auto shuffled_val = __shfl_xor_sync(0xffffffff, val, s);
       auto shuffled_index = __shfl_xor_sync(0xffffffff, index, s);
+#endif
       if (shuffled_val > val) {
         val = shuffled_val;
         index = shuffled_index;

@@ -1,3 +1,5 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 [submodule "3rdparty/googletest"]
 	path = 3rdparty/googletest
 	url = https://github.com/google/googletest.git
@@ -7,3 +9,6 @@
 [submodule "3rdparty/nccl-extensions"]
 	path = 3rdparty/nccl-extensions
 	url = https://github.com/NVIDIA/nccl-extensions.git
+[submodule "3rdparty/hipify_torch"]
+	path = 3rdparty/hipify_torch
+	url = https://github.com/ROCm/hipify_torch.git

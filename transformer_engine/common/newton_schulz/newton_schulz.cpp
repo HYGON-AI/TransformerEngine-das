@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "transformer_engine/newton_schulz.h"
@@ -203,7 +205,13 @@ void nvte_newton_schulz(NVTECusolverMpCtx* ctx, int64_t m, int64_t n, NVTETensor
   NVTE_CHECK(t->shape()[1] == local_cols, "Tensor cols:", t->shape()[1], "Local cols:", local_cols);
   const int64_t lld = std::max(local_cols, static_cast<int64_t>(1));
 
-  const cudaDataType_t cuda_dtype = get_cuda_dtype(t->dtype());
+  cudaDataType_t cuda_dtype = get_cuda_dtype(t->dtype());
+#ifdef __HIP_PLATFORM_AMD__
+  // hipSolverMP uses its SDK-defined BF16 ABI value, which may differ from HIP_R_16BF.
+  if (t->dtype() == DType::kBFloat16) {
+    cuda_dtype = HIPSOLVERMP_R_16BF;
+  }
+#endif
 
   // Create matrix descriptor
   auto mat_desc = MakeCusolverMpMatrixDesc(ctx->grid.get(), cuda_dtype, n, m, nb, mb, 0, 0, lld);

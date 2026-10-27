@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "../extensions.h"
@@ -10,7 +15,7 @@ namespace transformer_engine::pytorch {
 
 void fp8_block_scaling_compute_partial_amax(const at::Tensor &tensor, at::Tensor amax, size_t h,
                                             size_t w, size_t start_offset, size_t block_len) {
-  TORCH_CHECK(block_len == 128, "Currently only block_len = 128 is supported");
+  TORCH_CHECK(block_len == 128 || block_len == 64, "Currently only block_len = 128 or 64 is supported");
   TORCH_CHECK(amax.dim() == 2, "amax must be a 2D tensor");
   TORCH_CHECK(amax.scalar_type() == at::ScalarType::Float, "amax must be a float tensor");
   TORCH_CHECK(tensor.scalar_type() == at::ScalarType::Float ||
@@ -28,7 +33,7 @@ void fp8_block_scaling_compute_partial_amax(const at::Tensor &tensor, at::Tensor
 void fp8_block_scaling_partial_cast(const at::Tensor &inp, at::Tensor out, const at::Tensor &scale,
                                     size_t h, size_t w, size_t start_offset, size_t block_len,
                                     const transformer_engine::DType out_dtype) {
-  TORCH_CHECK(block_len == 128, "Currently only block_len = 128 is supported");
+  TORCH_CHECK(block_len == 128 || block_len == 64, "Currently only block_len = 128 or 64 is supported");
   TORCH_CHECK(scale.dim() == 2, "scale must be a 2D tensor");
   TORCH_CHECK(scale.scalar_type() == at::ScalarType::Float, "scale must be a float tensor");
   TORCH_CHECK(
@@ -51,6 +56,9 @@ void fp8_block_scaling_partial_cast(const at::Tensor &inp, at::Tensor out, const
 void mxfp8_scaling_compute_partial_amax(const at::Tensor &input, at::Tensor amax_rowwise,
                                         at::Tensor amax_colwise, int rows, int cols,
                                         size_t start_offset) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("nvte_mxfp8_scaling_compute_partial_amax is not supported on ROCm.");
+#else
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(amax_rowwise.is_contiguous(), "amax_rowwise must be contiguous");
   TORCH_CHECK(amax_colwise.is_contiguous(), "amax_colwise must be contiguous");
@@ -62,12 +70,16 @@ void mxfp8_scaling_compute_partial_amax(const at::Tensor &input, at::Tensor amax
   nvte_mxfp8_scaling_compute_partial_amax(input_cu.data(), amax_rowwise_cu.data(),
                                           amax_colwise_cu.data(), rows, cols, start_offset,
                                           at::cuda::getCurrentCUDAStream());
+#endif
 }
 
 void mxfp8_scaling_partial_cast(const at::Tensor &input, at::Tensor output_rowwise,
                                 at::Tensor output_colwise, const at::Tensor &scale_inv_rowwise,
                                 const at::Tensor &scale_inv_colwise, int rows, int cols,
                                 size_t start_offset) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("nvte_mxfp8_scaling_partial_cast is not supported on ROCm.");
+#else
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(output_rowwise.is_contiguous(), "output_rowwise must be contiguous");
   TORCH_CHECK(output_colwise.is_contiguous(), "output_colwise must be contiguous");
@@ -84,6 +96,7 @@ void mxfp8_scaling_partial_cast(const at::Tensor &input, at::Tensor output_rowwi
                                   output_colwise_cu.data(), scale_inv_rowwise_cu.data(),
                                   scale_inv_colwise_cu.data(), rows, cols, start_offset,
                                   at::cuda::getCurrentCUDAStream());
+#endif
 }
 
 }  // namespace transformer_engine::pytorch

@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "utils.cuh"
@@ -91,16 +93,25 @@ __global__ void __launch_bounds__(block_size) cast_transpose_optimized_kernel(
       local_output_c.store_to(&output_c[row * row_length + col]);
     }
   }
-
+#ifndef __HIP_PLATFORM_AMD__
   // Copy from registers to shared memory to global memory
   __shared__ OVecT shared_output_t[THREADS_PER_WARP][THREADS_PER_WARP + 1];
+#else
+  constexpr size_t inner_dim = THREADS_PER_WARP + 1;
+  constexpr size_t outter_dim = THREADS_PER_WARP;
+  __shared__ OVecT shared_output_t[outter_dim * inner_dim];
+#endif
 #pragma unroll
   for (size_t j2 = 0; j2 < nvec_in; ++j2) {
 #pragma unroll
     for (size_t iter = 0; iter < num_iterations; ++iter) {
       const size_t i1 = tidy + iter * bdimy;
       const size_t j1 = tidx;
+#ifndef __HIP_PLATFORM_AMD__
       shared_output_t[j1][i1] = local_output_t[j2][iter];
+#else
+      shared_output_t[j1 * inner_dim + i1] = local_output_t[j2][iter];
+#endif
     }
     __syncthreads();
 #pragma unroll
@@ -109,7 +120,11 @@ __global__ void __launch_bounds__(block_size) cast_transpose_optimized_kernel(
       const size_t j1 = tidy + iter * bdimy;
       const size_t row = tile_row + i1 * nvec_out;
       const size_t col = tile_col + j1 * nvec_in + j2;
+#ifndef __HIP_PLATFORM_AMD__
       shared_output_t[j1][i1].store_to(&output_t[col * num_rows + row]);
+#else
+      shared_output_t[j1 * inner_dim + i1].store_to(&output_t[col * num_rows + row]);
+#endif
     }
     __syncthreads();
   }
