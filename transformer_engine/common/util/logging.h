@@ -37,7 +37,11 @@
 #endif  // NVTE_WITH_CUBLASMP
 
 #ifdef NVTE_WITH_CUSOLVERMP
+#ifdef __HIP_PLATFORM_AMD__
+#include <hipsolverMp.h>
+#else
 #include <cusolverMp.h>
+#endif
 #endif  // NVTE_WITH_CUSOLVERMP
 
 #include <iostream>
@@ -162,6 +166,15 @@
 
 #ifdef NVTE_WITH_CUSOLVERMP
 
+#ifdef __HIP_PLATFORM_AMD__
+#define NVTE_CHECK_CUSOLVERMP(expr)                                                   \
+  do {                                                                                \
+    const hipsolverStatus_t status_NVTE_CHECK_CUSOLVERMP = (expr);                    \
+    if (status_NVTE_CHECK_CUSOLVERMP != HIPSOLVER_STATUS_SUCCESS) {                   \
+      NVTE_ERROR("cuSolverMp Error: ", std::to_string(status_NVTE_CHECK_CUSOLVERMP)); \
+    }                                                                                 \
+  } while (false)
+#else
 #define NVTE_CHECK_CUSOLVERMP(expr)                                                   \
   do {                                                                                \
     const cusolverStatus_t status_NVTE_CHECK_CUSOLVERMP = (expr);                     \
@@ -169,6 +182,7 @@
       NVTE_ERROR("cuSolverMp Error: ", std::to_string(status_NVTE_CHECK_CUSOLVERMP)); \
     }                                                                                 \
   } while (false)
+#endif
 
 #endif  // NVTE_WITH_CUSOLVERMP
 

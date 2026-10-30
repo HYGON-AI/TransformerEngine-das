@@ -2604,8 +2604,12 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   }
 
   // Restriction for the RHT cast fusion kernel because we are using MMA hardware for computing RHT
-#ifdef __HIP_PLATFORM_AMD__
-  bool eligible_for_rht_cast_fusion = false;
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  const bool eligible_for_rht_cast_fusion =
+      input.dtype() == DType::kBFloat16 && rows % 32 == 0 && cols % 16 == 0 &&
+      !this->stochastic_rounding && !this->with_2d_quantization;
+#elif defined(__HIP_PLATFORM_AMD__)
+  const bool eligible_for_rht_cast_fusion = false;
 #else
   const bool eligible_for_rht_cast_fusion =
       input.dtype() == DType::kBFloat16 &&
@@ -2655,12 +2659,6 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
 #endif
     }
   }
-#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
-  bool eligible_for_rht_cast_fusion =
-      input.dtype() == DType::kBFloat16 && rows % 32 == 0 && cols % 16 == 0 &&
-      !this->stochastic_rounding && !this->with_2d_quantization;
-#endif
-
   // Compute amax.
 #if !(defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
   if (this->with_rht) {

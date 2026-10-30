@@ -7,7 +7,7 @@ for the HYGON-maintained Transformer Engine repository. Original source headers,
 ## NVIDIA Transformer Engine
 
 - Source: [NVIDIA/TransformerEngine](https://github.com/NVIDIA/TransformerEngine), upstream `main`.
-- Revision: integration baseline [`868d8d9216da361c666519652115e23688db5211`](https://github.com/NVIDIA/TransformerEngine/tree/868d8d9216da361c666519652115e23688db5211).
+- Revision: integration baseline [`172bd93773ad6ee4ba44b460b7f10ef42fc89d57`](https://github.com/NVIDIA/TransformerEngine/tree/172bd93773ad6ee4ba44b460b7f10ef42fc89d57).
 - Location: upstream-derived source, tests, examples, and build support throughout this repository.
 - License: Apache License, Version 2.0; see [LICENSE](LICENSE).
 - Original copyright: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. Original attribution for the inherited MaxText sharding-check helper in `examples/jax/encoder/common.py`: Copyright 2023 Google LLC.

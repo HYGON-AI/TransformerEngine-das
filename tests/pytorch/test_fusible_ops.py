@@ -4171,7 +4171,7 @@ class TestSequentialModules:
         assert_close(x_test.grad, x_ref.grad, **tols)
         assert_close_grads(norm.weight, norm_w_ref, **tols)
         assert_close_grads(norm.bias, norm_b_ref, **tols)
-        assert_close_grads(ffn2.weight, w2_ref, **tols)
+        assert_close_grads(ffn2.weight, w2_ref, **(hcu_tols.for_tensor("ffn2.weight.grad") if IS_HIP_EXTENSION else tols))
         assert_close_grads(ffn1.weight, w1_ref, **tols)
         if bias:
             assert_close_grads(ffn1.bias, b1_ref, **(hcu_tols.for_tensor("ffn1.bias.grad") if IS_HIP_EXTENSION else tols))

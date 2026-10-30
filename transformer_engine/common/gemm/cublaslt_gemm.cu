@@ -421,7 +421,7 @@ __device__ float compute_nvfp4_raw_gemm_accum(const uint8_t *A, const uint8_t *B
                                               const float *A_amax, const float *B_amax, int d_row,
                                               int d_col, int k, int A_scale_stride,
                                               int B_scale_stride, bool A_swizzled_scale,
-                                              bool B_swizzled_scale) {
+                                              bool B_swizzled_scale, float reciprocal_factor) {
   AccumType acc = 0.0;
   for (int scale_col = 0; scale_col < k / kNvfp4BlockSize; ++scale_col) {
     AccumType block_acc = 0.0;
@@ -439,7 +439,6 @@ __device__ float compute_nvfp4_raw_gemm_accum(const uint8_t *A, const uint8_t *B
   }
 
   // torch.div(float32_tensor, Python float) matches reciprocal multiplication on this path.
-  constexpr float reciprocal_factor = 1.0f / (6.0f * 6.0f * 448.0f * 448.0f);
   const float amax_product = (*A_amax) * (*B_amax);
   const float alpha = nvfp4_fp32_mul(amax_product, reciprocal_factor);
   return static_cast<float>(static_cast<AccumType>(alpha) * acc);
@@ -450,7 +449,8 @@ __global__ void nvfp4_raw_gemm_kernel(const uint8_t *A, const uint8_t *B, const 
                                       const uint8_t *B_scale, const float *A_amax,
                                       const float *B_amax, const BType *bias, OType *D, int m,
                                       int n, int k, int A_scale_stride, int B_scale_stride,
-                                      float gemm_alpha, bool A_swizzled_scale, bool B_swizzled_scale,
+                                      float gemm_alpha, float reciprocal_factor,
+                                      bool A_swizzled_scale, bool B_swizzled_scale,
                                       bool use_double_accum, bool accumulate) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int total = m * n;
@@ -461,10 +461,10 @@ __global__ void nvfp4_raw_gemm_kernel(const uint8_t *A, const uint8_t *B, const 
   float acc = use_double_accum
                   ? compute_nvfp4_raw_gemm_accum<double>(
                         A, B, A_scale, B_scale, A_amax, B_amax, d_row, d_col, k, A_scale_stride,
-                        B_scale_stride, A_swizzled_scale, B_swizzled_scale)
+                        B_scale_stride, A_swizzled_scale, B_swizzled_scale, reciprocal_factor)
                   : compute_nvfp4_raw_gemm_accum<float>(
                         A, B, A_scale, B_scale, A_amax, B_amax, d_row, d_col, k, A_scale_stride,
-                        B_scale_stride, A_swizzled_scale, B_swizzled_scale);
+                        B_scale_stride, A_swizzled_scale, B_swizzled_scale, reciprocal_factor);
   acc *= gemm_alpha;
   if (accumulate) {
     acc += static_cast<float>(D[idx]);
@@ -531,6 +531,9 @@ void nvfp4_fallback_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *out
   const int B_scale_stride = static_cast<int>(B_scale.shape.back());
   const bool A_swizzled_scale = inputA->with_gemm_swizzled_scales;
   const bool B_swizzled_scale = inputB->with_gemm_swizzled_scales;
+  const float fp8_max_A = static_cast<float>(inputA->nvfp4_e4m3_max);
+  const float fp8_max_B = static_cast<float>(inputB->nvfp4_e4m3_max);
+  const float reciprocal_factor = 1.0f / (6.0f * 6.0f * fp8_max_A * fp8_max_B);
   const void *bias_ptr = bias ? inputBias->data.dptr : nullptr;
   const DType bias_dtype = bias ? inputBias->data.dtype : DType::kFloat32;
   // BF16 fprop/dgrad exact tests are sensitive to tie cases; use the slower path for parity only.
@@ -547,7 +550,8 @@ void nvfp4_fallback_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *out
             reinterpret_cast<const float *>(A_amax.dptr),
             reinterpret_cast<const float *>(B_amax.dptr), reinterpret_cast<const BType *>(bias_ptr),
             reinterpret_cast<bf16 *>(outputD->data.dptr), m, n, k, A_scale_stride, B_scale_stride,
-            gemm_alpha, A_swizzled_scale, B_swizzled_scale, use_double_accum, accumulate););
+            gemm_alpha, reciprocal_factor, A_swizzled_scale, B_swizzled_scale, use_double_accum,
+            accumulate););
     NVTE_CHECK_CUDA(cudaGetLastError());
   } else {
     TRANSFORMER_ENGINE_TYPE_SWITCH_OUTPUT(
@@ -560,7 +564,8 @@ void nvfp4_fallback_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *out
             reinterpret_cast<const float *>(A_amax.dptr),
             reinterpret_cast<const float *>(B_amax.dptr), reinterpret_cast<const BType *>(bias_ptr),
             reinterpret_cast<float *>(outputD->data.dptr), m, n, k, A_scale_stride, B_scale_stride,
-            gemm_alpha, A_swizzled_scale, B_swizzled_scale, use_double_accum, accumulate););
+            gemm_alpha, reciprocal_factor, A_swizzled_scale, B_swizzled_scale, use_double_accum,
+            accumulate););
     NVTE_CHECK_CUDA(cudaGetLastError());
   }
 }
@@ -1521,8 +1526,6 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
   hipblasLtMatrixLayout_t Adesc = nullptr, Bdesc = nullptr, Cdesc = nullptr, Ddesc = nullptr;
   hipblasLtMatmulPreference_t preference = nullptr;
   hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_DEFAULT;
-  const bool use_manual_fp8_bias_epilogue =
-      use_fp8 && bias && !gelu && !grad && D_type == HIP_R_32F && !is_blockwise_fp8;
 
   int64_t ld_gelumat = (int64_t)ldd;
 
@@ -1568,7 +1571,7 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
       NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
         operationDesc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, &blockwise_modeB, sizeof(blockwise_modeB)));
     }
-    if (bias && !use_manual_fp8_bias_epilogue) {
+    if (bias) {
       NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
           operationDesc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)));
     }
@@ -1587,18 +1590,14 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
     NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
         operationDesc, HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &ld_gelumat, sizeof(ld_gelumat)));
   } else if (bias) {
-    if (use_manual_fp8_bias_epilogue) {
-      epilogue = HIPBLASLT_EPILOGUE_DEFAULT;
+    if (grad) {
+      // grad output is always input B
+      epilogue = HIPBLASLT_EPILOGUE_BGRADB;
     } else {
-      if (grad) {
-        // grad output is always input B
-        epilogue = HIPBLASLT_EPILOGUE_BGRADB;
-      } else {
-        epilogue = HIPBLASLT_EPILOGUE_BIAS;
-      }
-      NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
-          operationDesc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)));
+      epilogue = HIPBLASLT_EPILOGUE_BIAS;
     }
+    NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
+        operationDesc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)));
 
   } else if (gelu) {
     if (grad) {
@@ -1844,16 +1843,6 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
     update_tensor_scale_inv(outputD, stream);
   }
 
-  if (use_manual_fp8_bias_epilogue) {
-    DType bias_dtype = get_transformer_engine_dtype_from_hipblaslt_dtype(bias_type);
-    TRANSFORMER_ENGINE_TYPE_SWITCH_OUTPUT(
-        bias_dtype, BType,
-        detail::add_bias_kernelLauncher<float, BType>(
-            reinterpret_cast<const float*>(D), reinterpret_cast<float*>(D),
-            reinterpret_cast<const BType*>(bias_ptr), reinterpret_cast<float*>(outputD->amax.dptr),
-            reinterpret_cast<const float*>(outputD->scale.dptr), n, m, stream););
-  }
-
   NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutDestroy(Ddesc));
   NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutDestroy(Bdesc));
   NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutDestroy(Adesc));
@@ -2080,10 +2069,9 @@ void hipblaslt_groupedgemm(std::vector<const Tensor*>& inputA, std::vector<const
   float beta = (accumulate) ? one : zero;
   // No action needed, default is HIPBLASLT_EPILOGUE_DEFAULT. (Gemm only)
   std::vector<hipblaslt_ext::GemmEpilogueV2> epilogue{hipblaslt_ext::GemmEpilogueV2()};
-  if(use_bias && !grad)
-  {
-    const hipDataType bias_type = get_hipblaslt_dtype(bias[0]->data.dtype);
-    NVTE_CHECK(bias_type == HIP_R_32F || bias_type == HIP_R_16BF);
+  const hipDataType bias_type = use_bias ? get_hipblaslt_dtype(bias[0]->data.dtype) : HIP_R_32F;
+  if (use_bias && !grad) {
+    NVTE_CHECK(bias_type == HIP_R_32F || bias_type == HIP_R_16BF || bias_type == HIP_R_16F);
     epilogue[0].setMode(HIPBLASLT_EPILOGUE_BIAS);
     epilogue[0].setBiasDataType(bias_type);
   }

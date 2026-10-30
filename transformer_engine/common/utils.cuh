@@ -14,7 +14,7 @@
 
 #ifdef __HIP_PLATFORM_AMD__
 #ifdef __HIPCC_RTC__
-#include <hip/amd_detail/hip_assert.h>
+// HIPRTC already provides device assertions through hiprtc_runtime.h.
 using namespace __hip_internal;
 #else
 #include <cstdint>

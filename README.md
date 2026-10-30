@@ -66,7 +66,7 @@ This repository is based on the following fixed upstream baseline:
 - **Upstream project**: Transformer Engine
 - **Upstream repository**: https://github.com/NVIDIA/TransformerEngine.git
 - **Upstream branch**: `main`
-- **Upstream commit**: `868d8d9216da361c666519652115e23688db5211`
+- **Upstream commit**: `172bd93773ad6ee4ba44b460b7f10ef42fc89d57`
 - **Upstream license**: Apache-2.0
 
 HCU adaptations, modifications, and original contributions by Hygon Information

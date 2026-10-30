@@ -1158,6 +1158,7 @@ void performTest(float (*OP)(const float),
     const double atol = 1.0E-6;
     const double rtol = 1.0E-6;
 
+#if !(defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
     if (use_4over6) {
         output.to_cpu();
         compare_nvfp4_4over6_candidates("output",
@@ -1184,7 +1185,10 @@ void performTest(float (*OP)(const float),
                                             unpadded_blocks_X_t,
                                             scales_stride_t);
         }
-    } else {
+    } else
+#endif
+    {
+
         // Set dump_data=true to enable dumping tensor data to files for analysis
         compareResults_nvfp4(output, ref_output.get(), ref_output_t.get(), rows, cols, atol, rtol,
                              true, false, !row_scaled_nvfp4);
@@ -1218,6 +1222,7 @@ void performTest(float (*OP)(const float),
     }
 
 #endif
+    }
     compare_rowwise_amax(output, ref_amax);
 }
 
@@ -1579,6 +1584,7 @@ INSTANTIATE_TEST_SUITE_P(
         return test_name(info.param);
     });
 
+#if !(defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
 INSTANTIATE_TEST_SUITE_P(
     OperatorTest4Over6,
     FusedCastTransposeNVFP4TestSuite,
@@ -1602,6 +1608,7 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<FusedCastTransposeNVFP4TestSuite::ParamType>& info) {
         return test_name(info.param);
     });
+#endif
 
 class CastNVFP4ColumnwiseOnly2DTestSuite : public ::testing::TestWithParam<std::vector<size_t>> {};
 

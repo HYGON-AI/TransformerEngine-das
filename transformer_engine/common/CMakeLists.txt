@@ -756,15 +756,10 @@ option(NVTE_WITH_CUSOLVERMP "Use cuSolverMp for distributed Newton-Schulz" OFF)
 if (NVTE_WITH_CUSOLVERMP)
     target_compile_definitions(transformer_engine PRIVATE NVTE_WITH_CUSOLVERMP)
     if (USE_ROCM)
-        target_include_directories(transformer_engine PRIVATE ${HIPSOLVERMP_DIR}/include)
-        find_package(MPI REQUIRED)
-        target_include_directories(transformer_engine PRIVATE ${MPI_CXX_INCLUDES})
-        find_library(HIPSOLVERMP_LIB
-                     NAMES hipsolvermp libhipsolvermp
-                     PATHS ${HIPSOLVERMP_DIR}
-                     PATH_SUFFIXES lib lib64
-                     REQUIRED)
-        target_link_libraries(transformer_engine PRIVATE MPI::MPI_CXX ${HIPSOLVERMP_LIB})
+        find_package(hipsolvermp 1.0 CONFIG REQUIRED
+                     PATHS ${HIPSOLVERMP_DIR}/lib/cmake/hipsolvermp
+                     NO_DEFAULT_PATH)
+        target_link_libraries(transformer_engine PRIVATE roc::hipsolvermp)
         message(STATUS "Using hipSolverMP at: ${HIPSOLVERMP_DIR}")
     else()
         target_include_directories(transformer_engine PRIVATE ${CUSOLVERMP_DIR}/include)
@@ -1131,7 +1126,7 @@ else()
   endif()
   set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -O3")
   set(HIP_HCC_FLAGS "${CMAKE_HIP_FLAGS} -mavx2 -mf16c -mfma -std=c++17")
-  set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -freciprocal-math -fassociative-math -ffp-contract=fast -fno-rounding-math -fno-signed-zeros -fno-trapping-math -fno-math-errno")
+  set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -ffp-contract=fast -fno-rounding-math -fno-signed-zeros -fno-trapping-math -fno-math-errno")
 
   # Ask hcc to generate device code during compilation so we can use
   # host linker to link.

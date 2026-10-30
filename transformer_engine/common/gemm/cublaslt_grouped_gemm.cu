@@ -34,21 +34,6 @@
 #include "../util/vectorized_pointwise.h"
 #include "./config.h"
 
-#ifdef __HIP_PLATFORM_AMD__
-namespace transformer_engine {
-void hipblaslt_groupedgemm(std::vector<const Tensor *> &inputA,
-                           std::vector<const Tensor *> &inputB,
-                           std::vector<Tensor *> &outputD,
-                           std::vector<const Tensor *> &bias, bool use_bias, bool grad,
-                           std::vector<int64_t> &m, std::vector<int64_t> &n,
-                           std::vector<int64_t> &k, std::vector<int64_t> &b,
-                           hipblasOperation_t transa, hipblasOperation_t transb,
-                           void *workspace, size_t workspaceSize, bool accumulate,
-                           bool use_split_accumulator, int math_sm_count,
-                           hipStream_t stream, int compute_stream_offset = 0);
-}  // namespace transformer_engine
-#endif
-
 namespace {
 #ifndef __HIP_PLATFORM_AMD__
 inline void CreateCublasHandle(cublasLtHandle_t *handle) {

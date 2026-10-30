@@ -150,7 +150,7 @@ __device__ __forceinline__ uint8_t graph_safe_group_pack_fp4(float first, float 
         (graph_safe_group_float_to_e2m1_stochastic(second, second_random_bits) << 4) |
         graph_safe_group_float_to_e2m1_stochastic(first, first_random_bits));
   } else {
-    return fp4e2m1x2(make_float2(first, second)).data;
+    return fp4e2m1x2_storage(fp4e2m1x2(make_float2(first, second)));
   }
 }
 
