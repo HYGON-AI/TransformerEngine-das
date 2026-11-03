@@ -6,17 +6,21 @@
  * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifdef __HIP_PLATFORM_AMD__
+#include "common/common.h"
+#include "common/util/cuda_runtime.h"
+#include "common/util/curanddx.hpp"
+#include "common/utils.cuh"
+#include "hadamard_transform_utils.cuh"
 #include <transformer_engine/hadamard_transform.h>
-
-#include "../util/logging.h"
-
-#ifndef __HIP_PLATFORM_AMD__
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 #include <cutlass/arch/barrier.h>
+#include <transformer_engine/hadamard_transform.h>
 
 #include <cuda/barrier>
 #include <cute/tensor.hpp>
@@ -46,12 +50,169 @@
 #endif
 
 // clang-format off
-
-#ifndef __HIP_PLATFORM_AMD__
 namespace transformer_engine {
 namespace detail {
 namespace {
 
+#ifdef __HIP_PLATFORM_AMD__
+template <class ElementA, class ElementB>
+struct SharedStorage {
+  alignas(16) ElementA input[16][16];
+  alignas(16) ElementB hadamard[16][16];
+  alignas(16) float rht_output[16][16];
+  alignas(16) float rowwise_scale_reciprocal[16];
+  alignas(16) float columnwise_scale_reciprocal[16];
+};
+
+template <bool kEnableStochasticRounding, bool kEnableRHTColQuant, bool kEnableRowQuant,
+          bool kEnableSwizzleSFOutput, class TA, class TB, class TD, class TSFD,
+          class TQA, class TSFA, bool kUseFastMath>
+__launch_bounds__(512) __global__ void row_col_rht_gemm_device(
+    size_t rows, size_t cols, const TA *A, const TB *B, TD *D, TSFD *SFD,
+    TQA *QA, TSFA *SFA, const float *a_global_amax, const float *d_global_amax,
+    const size_t *rng_state) {
+  constexpr int kTileSize = 16;
+  constexpr int kThreadsPerTile = kTileSize * kTileSize;
+  // Match the grouped HIP implementation: two independent 16x16 tiles per CTA.
+  constexpr int kTilesPerBlock = 512 / kThreadsPerTile;
+  static_assert(sizeof(TD) == 1 && sizeof(TQA) == 1, "FP4 storage must use one-byte containers.");
+  static_assert(sizeof(TSFD) == 1 && sizeof(TSFA) == 1, "NVFP4 scales must use one byte.");
+
+  const int tile_id = threadIdx.x / kThreadsPerTile;
+  const size_t tile_x = static_cast<size_t>(blockIdx.x) * kTilesPerBlock + tile_id;
+  const size_t tile_row = static_cast<size_t>(blockIdx.y) * kTileSize;
+  const size_t tile_col = tile_x * kTileSize;
+  const int x = threadIdx.x % kTileSize;
+  const int y = (threadIdx.x % kThreadsPerTile) / kTileSize;
+  const size_t row = tile_row + y;
+  const size_t col = tile_col + x;
+
+  extern __shared__ __align__(16) unsigned char shared_storage_bytes[];
+  auto &storage = reinterpret_cast<SharedStorage<TA, TB> *>(shared_storage_bytes)[tile_id];
+  storage.input[y][x] = row < rows && col < cols ? A[row * cols + col] : static_cast<TA>(0.0f);
+  if constexpr (kEnableRHTColQuant) {
+    storage.hadamard[y][x] = B[y * kTileSize + x];
+  }
+  __syncthreads();
+
+  if constexpr (kEnableRHTColQuant) {
+    double sum = 0.0;
+#pragma unroll
+    for (int k = 0; k < kTileSize; ++k) {
+      sum += static_cast<double>(static_cast<float>(storage.input[k][x])) *
+             static_cast<double>(static_cast<float>(storage.hadamard[k][y]));
+    }
+    const float transformed = static_cast<float>(sum);
+    if constexpr (kUseFastMath) {
+      storage.rht_output[y][x] = transformed;
+    } else {
+      storage.rht_output[y][x] = static_cast<float>(hadamard::float_to_bf16_rne(transformed));
+    }
+  }
+  __syncthreads();
+
+  if constexpr (kEnableRowQuant) {
+    if (x == 0 && row < rows && tile_col < cols) {
+      float block_amax = 0.0f;
+#pragma unroll
+      for (int k = 0; k < kTileSize; ++k) {
+        block_amax = fmaxf(block_amax, fabsf(static_cast<float>(storage.input[y][k])));
+      }
+      const auto block_scale = hadamard::compute_nvfp4_block_scale_hip(block_amax, a_global_amax);
+      storage.rowwise_scale_reciprocal[y] = block_scale.scale_reciprocal;
+      const size_t scale_index = hadamard::nvfp4_scale_index_hip<kEnableSwizzleSFOutput>(
+          row, tile_x, cols / kTileSize);
+      SFA[scale_index] = block_scale.decode_scale;
+    }
+  }
+  if constexpr (kEnableRHTColQuant) {
+    if (y == 0 && col < cols && tile_row < rows) {
+      float block_amax = 0.0f;
+#pragma unroll
+      for (int k = 0; k < kTileSize; ++k) {
+        block_amax = fmaxf(block_amax, fabsf(storage.rht_output[k][x]));
+      }
+      const auto block_scale = hadamard::compute_nvfp4_block_scale_hip(block_amax, d_global_amax);
+      storage.columnwise_scale_reciprocal[x] = block_scale.scale_reciprocal;
+      const size_t scale_index = hadamard::nvfp4_scale_index_hip<kEnableSwizzleSFOutput>(
+          col, tile_row / kTileSize, rows / kTileSize);
+      SFD[scale_index] = block_scale.decode_scale;
+    }
+  }
+  __syncthreads();
+
+  // Use disjoint Philox subsequences for rowwise and columnwise outputs.
+  const size_t tiles_in_x = DIVUP(cols, static_cast<size_t>(kTileSize));
+  const size_t thread_sequence =
+      (static_cast<size_t>(blockIdx.y) * tiles_in_x + tile_x) * kThreadsPerTile +
+      y * kTileSize + x;
+  if constexpr (kEnableRowQuant) {
+    if (x < kTileSize / 2 && row < rows && tile_col < cols) {
+      uint4 random = {0, 0, 0, 0};
+      if constexpr (kEnableStochasticRounding) {
+        curanddx::detail::philox4x32_native_state<NVTE_BUILD_NUM_PHILOX_ROUNDS> rng;
+        rng.init(rng_state != nullptr ? rng_state[0] : 0, thread_sequence,
+                 rng_state != nullptr ? rng_state[1] : 0);
+        random = rng.generate4();
+      }
+      const float scale = storage.rowwise_scale_reciprocal[y];
+      const auto packed = hadamard::pack_fp4e2m1x2_hip<kEnableStochasticRounding>(
+          static_cast<float>(storage.input[y][2 * x]) * scale,
+          static_cast<float>(storage.input[y][2 * x + 1]) * scale, random.x, random.y);
+      reinterpret_cast<uint8_t *>(QA)[(row * cols + tile_col + 2 * x) / 2] =
+          fp4e2m1x2_storage(packed);
+    }
+  }
+  if constexpr (kEnableRHTColQuant) {
+    if (y < kTileSize / 2 && col < cols && tile_row < rows) {
+      uint4 random = {0, 0, 0, 0};
+      if constexpr (kEnableStochasticRounding) {
+        const size_t columnwise_sequence =
+            thread_sequence + tiles_in_x * gridDim.y * kThreadsPerTile;
+        curanddx::detail::philox4x32_native_state<NVTE_BUILD_NUM_PHILOX_ROUNDS> rng;
+        rng.init(rng_state != nullptr ? rng_state[0] : 0, columnwise_sequence,
+                 rng_state != nullptr ? rng_state[1] : 0);
+        random = rng.generate4();
+      }
+      const float scale = storage.columnwise_scale_reciprocal[x];
+      const auto packed = hadamard::pack_fp4e2m1x2_hip<kEnableStochasticRounding>(
+          storage.rht_output[2 * y][x] * scale, storage.rht_output[2 * y + 1][x] * scale,
+          random.x, random.y);
+      reinterpret_cast<uint8_t *>(D)[(col * rows + tile_row + 2 * y) / 2] =
+          fp4e2m1x2_storage(packed);
+    }
+  }
+}
+
+template <bool kEnableStochasticRounding, bool kEnableRHTColQuant, bool kEnableRowQuant,
+          bool kEnableSwizzleSFOutput, class TA, class TB, class TD, class TSFD,
+          class TQA, class TSFA, bool kUseFastMath = true>
+void row_col_rht_gemm_ntt_w_sfc(
+    int sequence_length, int hidden_size, const TA *A, const TB *B, TD *D, TSFD *SFD,
+    TQA *QA, TSFA *SFA, const float *a_global_amax, const float *d_global_amax,
+    const size_t *rng_state, uint32_t /*sm_count*/, cudaStream_t stream,
+    int /*k_tile_size*/ = 1024) {
+  // Preserve the NV launcher's alignment requirements. Both compact scale strides
+  // (hidden_size/16 and sequence_length/16) are then already multiples of four.
+  NVTE_CHECK(sequence_length % 64 == 0, "N must be a multiple of 64, but got ", sequence_length);
+  NVTE_CHECK(hidden_size % 64 == 0, "M must be a multiple of 64, but got ", hidden_size);
+  if (sequence_length == 0 || hidden_size == 0) {
+    return;
+  }
+  constexpr int kThreadsPerBlock = 512;
+  constexpr int kTileSize = 16;
+  constexpr int kTilesPerBlock = kThreadsPerBlock / (kTileSize * kTileSize);
+  const dim3 block(kThreadsPerBlock);
+  const dim3 grid(DIVUP(hidden_size, kTilesPerBlock * kTileSize),
+                  DIVUP(sequence_length, kTileSize));
+  constexpr size_t smem_size = kTilesPerBlock * sizeof(SharedStorage<TA, TB>);
+  row_col_rht_gemm_device<kEnableStochasticRounding, kEnableRHTColQuant, kEnableRowQuant,
+                         kEnableSwizzleSFOutput, TA, TB, TD, TSFD, TQA, TSFA, kUseFastMath>
+      <<<grid, block, smem_size, stream>>>(sequence_length, hidden_size, A, B, D, SFD, QA, SFA,
+                                         a_global_amax, d_global_amax, rng_state);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+}
+#else
 using namespace cute;
 
 using cute::Tensor;  // Avoid conflict with transformer_engine::Tensor
@@ -1224,6 +1385,8 @@ void row_col_rht_gemm_ntt_w_sfc(
 
 }
 
+#endif  // __HIP_PLATFORM_AMD__
+
 }  // namespace
 }  // namespace detail
 
@@ -1232,6 +1395,9 @@ void row_col_rht_gemm_ntt_w_sfc(
 void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
                                     const Tensor &hadamard_matrix_, QuantizationConfig quant_config,
                                     cudaStream_t stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
+  NVTE_ERROR("nvte_quantize_with_hadamard_transform requires TE_USE_FP4_FALLBACK on HIP.");
+#else
   NVTE_API_CALL(hadamard_transform_cast_fusion);
 
   // Check input and output tensors
@@ -1284,10 +1450,17 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
   }
 
   // Template arguments
+#ifdef __HIP_PLATFORM_AMD__
+  using TA = bf16;
+  using TB = bf16;
+  using TD = fp4e2m1x2;
+  using TSFD = fp8e4m3;
+#else
   using TA = cute::bfloat16_t;
   using TB = cute::bfloat16_t;
   using TD = cutlass::float_e2m1_t;
   using TSFD = cutlass::float_ue4m3_t;
+#endif
   using TQA = TD;
   using TSFA = TSFD;
 
@@ -1360,18 +1533,17 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
                       }
 
                   );););););
+#endif
 }
 
 }  // namespace transformer_engine
-
-#endif  // !__HIP_PLATFORM_AMD__
 
 void nvte_quantize_with_hadamard_transform(const NVTETensor input, NVTETensor output,
                                            const NVTETensor hadamard_matrix,
                                            const NVTEQuantizationConfig quant_config,
                                            cudaStream_t stream) {
-#ifdef __HIP_PLATFORM_AMD__
-  NVTE_ERROR("nvte_quantize_with_hadamard_transform is not supported on ROCm.");
+#if defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
+  NVTE_ERROR("nvte_quantize_with_hadamard_transform is only supported on TE_USE_FP4_FALLBACK.");
 #else
   NVTE_API_CALL(nvte_quantize_with_hadamard_transform);
   using namespace transformer_engine;
