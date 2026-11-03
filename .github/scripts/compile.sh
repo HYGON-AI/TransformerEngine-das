@@ -41,22 +41,23 @@ check_aicc() {
 }
 
 install_dependencies() {
-   pip install wheel pydantic \
-                importlib-metadata \
-                packaging \
-                pybind11 \
-                pandas \
-                nvdlfw_inspect==0.2.2 \
-                psutil \
-                einops \
-                expecttest \
-                pyyaml \
-                pytest==8.2.1 \
-                setuptools==79.0.1 \
-                onnxruntime_extensions \
-                onnxscript \
-                transformers \
-                tensorrt
+    echo "Installing dependencies..."
+    pip3 install wheel   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip3 install pydantic   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip3 install importlib-metadata   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip3 install packaging   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip3 install pybind11   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip3 install pandas -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip3 install nvdlfw_inspect==0.2.2 -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip3 install psutil -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    ## test
+    pip install einops   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip install expecttest    -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip install pyyaml    -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip install pytest==8.2.1    -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip install setuptools==79.0.1 -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip install onnxruntime_extensions onnxscript transformers tensorrt -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    pip install transformers -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
 }
 download_blas(){
     BASE_URL="http://42.228.13.241:18000/dtk-archived/nightly/${1}/latest/"
