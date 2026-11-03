@@ -70,6 +70,17 @@ void ensure_context_exists();
 
 }  // namespace transformer_engine
 
+#ifdef __HIP_PLATFORM_AMD__
+#define NVTE_CHECK_CUDA_DRIVER(expr)                                                             \
+  do {                                                                                           \
+    const hipError_t status_NVTE_CHECK_CUDA_DRIVER = (expr);                                     \
+    if (status_NVTE_CHECK_CUDA_DRIVER != hipSuccess) {                                           \
+      const char *desc_NVTE_CHECK_CUDA_DRIVER =                                                  \
+          hipGetErrorString(status_NVTE_CHECK_CUDA_DRIVER);                                      \
+      NVTE_ERROR("HIP Error: ", desc_NVTE_CHECK_CUDA_DRIVER);                                    \
+    }                                                                                            \
+  } while (false)
+#else
 #define NVTE_CHECK_CUDA_DRIVER(expr)                                                             \
   do {                                                                                           \
     const CUresult status_NVTE_CHECK_CUDA_DRIVER = (expr);                                       \
@@ -80,6 +91,7 @@ void ensure_context_exists();
       NVTE_ERROR("CUDA Error: ", desc_NVTE_CHECK_CUDA_DRIVER);                                   \
     }                                                                                            \
   } while (false)
+#endif
 
 #define NVTE_CALL_CHECK_CUDA_DRIVER(symbol, ...)                                           \
   do {                                                                                     \

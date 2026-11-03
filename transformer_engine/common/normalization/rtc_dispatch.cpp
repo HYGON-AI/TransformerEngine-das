@@ -46,11 +46,20 @@ namespace {
 const std::vector<rtc::Header>& norm_headers() {
   static const std::vector<rtc::Header> headers = {
       {string_code_normalization_kernel_params_h, "kernel_params.h"},
+#ifdef __HIP_PLATFORM_AMD__
+      // Match the include names emitted by hipify in the RTC kernel sources.
+      {string_code_normalization_kernel_traits_h, "kernel_traits_hip.h"},
+      {string_code_normalization_layernorm_ln_fwd_kernels_cuh, "ln_fwd_kernels_hip.cuh"},
+      {string_code_normalization_layernorm_ln_bwd_kernels_cuh, "ln_bwd_kernels_hip.cuh"},
+      {string_code_normalization_rmsnorm_rmsnorm_fwd_kernels_cuh, "rmsnorm_fwd_kernels_hip.cuh"},
+      {string_code_normalization_rmsnorm_rmsnorm_bwd_kernels_cuh, "rmsnorm_bwd_kernels_hip.cuh"},
+#else
       {string_code_normalization_kernel_traits_h, "kernel_traits.h"},
       {string_code_normalization_layernorm_ln_fwd_kernels_cuh, "ln_fwd_kernels.cuh"},
       {string_code_normalization_layernorm_ln_bwd_kernels_cuh, "ln_bwd_kernels.cuh"},
       {string_code_normalization_rmsnorm_rmsnorm_fwd_kernels_cuh, "rmsnorm_fwd_kernels.cuh"},
       {string_code_normalization_rmsnorm_rmsnorm_bwd_kernels_cuh, "rmsnorm_bwd_kernels.cuh"},
+#endif
   };
   return headers;
 }
@@ -200,8 +209,13 @@ void register_launcher(const std::string& label, const std::string& kernel_expr,
 
     // Real launch.
     if (dynamic_smem_bytes >= 48 * 1024) {
+#ifdef __HIP_PLATFORM_AMD__
+      mgr.set_function_attribute(label, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                 dynamic_smem_bytes);
+#else
       mgr.set_function_attribute(label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                  dynamic_smem_bytes);
+#endif
     }
     const auto stream = launch_params.stream;
     const auto ctas_per_col = launch_params.params.ctas_per_col;
@@ -465,8 +479,13 @@ void register_ln_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidden, i
       return;
     }
     if (smem_bytes >= 48 * 1024) {
+#ifdef __HIP_PLATFORM_AMD__
+      mgr.set_function_attribute(main_label, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                 smem_bytes);
+#else
       mgr.set_function_attribute(main_label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                  smem_bytes);
+#endif
     }
     const auto stream = launch_params.stream;
     const auto ctas_per_col = launch_params.params.ctas_per_col;
@@ -636,8 +655,13 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
       return;
     }
     if (smem_bytes >= 48 * 1024) {
+#ifdef __HIP_PLATFORM_AMD__
+      mgr.set_function_attribute(main_label, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                 smem_bytes);
+#else
       mgr.set_function_attribute(main_label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                  smem_bytes);
+#endif
     }
     const auto stream = launch_params.stream;
     const auto ctas_per_col = launch_params.params.ctas_per_col;

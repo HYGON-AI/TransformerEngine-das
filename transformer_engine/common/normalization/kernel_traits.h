@@ -7,7 +7,7 @@
 #ifndef TRANSFORMER_ENGINE_COMMON_NORM_KERNEL_TRAITS_H_
 #define TRANSFORMER_ENGINE_COMMON_NORM_KERNEL_TRAITS_H_
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 #include "utils.cuh"
 #else
 #include "../common.h"
@@ -17,7 +17,7 @@
 namespace transformer_engine {
 namespace normalization {
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 // Under NVRTC the kernel sources do not include common.h (it pulls in cuDNN and
 // other host-only headers), so the dtype aliases that the RTC name expressions
 // reference are nototherwise visible (e.g. ::transformer_engine::normalization::fp16).
@@ -28,7 +28,7 @@ using fp16 = half;
 using bf16 = nv_bfloat16;
 using fp8e4m3 = __nv_fp8_e4m3;
 using fp8e5m2 = __nv_fp8_e5m2;
-#endif  // __CUDACC_RTC__
+#endif  // __CUDACC_RTC__ || __HIPCC_RTC__
 
 template <uint32_t HIDDEN_SIZE_, typename weight_t_, typename input_t_, typename output_t_,
           typename compute_t_, typename index_t_, uint32_t THREADS_PER_CTA_>
