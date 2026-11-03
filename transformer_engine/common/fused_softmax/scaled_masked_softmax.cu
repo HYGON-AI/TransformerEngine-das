@@ -6,7 +6,7 @@
  * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 #include "utils.cuh"
 #else
 #include <assert.h>
@@ -29,7 +29,7 @@
 
 namespace transformer_engine {
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 using bf16 = nv_bfloat16;
 #endif
 
@@ -441,7 +441,7 @@ __global__ void scaled_masked_softmax_warp_backward(output_t *gradInput, const i
   }
 }
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 
 #else
 
@@ -927,11 +927,11 @@ void scaled_masked_softmax_backward(Tensor output_grads, const Tensor incoming_g
           query_seq_len, key_seq_len, batches, attn_heads, stream););
 }
 
-#endif  // __CUDACC_RTC__
+#endif  // __CUDACC_RTC__ || __HIPCC_RTC__
 
 }  // end namespace transformer_engine
 
-#ifndef __CUDACC_RTC__
+#if !defined(__CUDACC_RTC__) && !defined(__HIPCC_RTC__)
 
 void nvte_scaled_softmax_forward(const NVTETensor input, NVTETensor softmax_results,
                                  float scale_factor, cudaStream_t stream) {
@@ -970,4 +970,4 @@ void nvte_scaled_masked_softmax_backward(const NVTETensor incoming_grads,
                                  *convertNVTETensorCheck(softmax_results), scale_factor, stream);
 }
 
-#endif  // __CUDACC_RTC__
+#endif  // !__CUDACC_RTC__ && !__HIPCC_RTC__

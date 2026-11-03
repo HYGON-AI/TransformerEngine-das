@@ -29,6 +29,12 @@ namespace transformer_engine {
 
 namespace rtc {
 
+#ifdef USE_ROCM
+using FunctionAttribute = hipFunction_attribute;
+#else
+using FunctionAttribute = CUfunction_attribute;
+#endif
+
 /*! \brief Whether NVRTC support is enabled
  *
  * NVRTC support can be disabled by setting NVTE_DISABLE_NVRTC=1 in
@@ -88,12 +94,10 @@ class Kernel {
    */
   void set_function_cache_config(int device_id, CUfunc_cache cache_config);
 
-  /*! \brief Set a kernel function attribute (driver-API wrapper of
-   *  cuFuncSetAttribute, e.g. for dynamic shared memory size).
+  /*! \brief Set a kernel function attribute via the CUDA/HIP driver API,
+   *  e.g. the maximum dynamic shared memory size.
    */
-#ifndef USE_ROCM
-  void set_function_attribute(int device_id, CUfunction_attribute attr, int value);
-#endif
+  void set_function_attribute(int device_id, FunctionAttribute attr, int value);
 
   /*! \brief Wrapper of cuOccupancyMaxActiveBlocksPerMultiprocessor for a
    *  runtime-compiled function.
@@ -196,11 +200,9 @@ class KernelManager {
    */
   void set_cache_config(const std::string &kernel_label, CUfunc_cache cache_config);
 
-  /*! \brief Set a function attribute (e.g. cuFuncAttributeMaxDynamicSharedMemorySize). */
-#ifndef USE_ROCM
-  void set_function_attribute(const std::string &kernel_label, CUfunction_attribute attr,
+  /*! \brief Set a CUDA/HIP driver function attribute for a compiled kernel. */
+  void set_function_attribute(const std::string &kernel_label, FunctionAttribute attr,
                               int value);
-#endif
 
   /*! \brief Query cuOccupancyMaxActiveBlocksPerMultiprocessor for a compiled kernel. */
   int occupancy_max_active_blocks_per_sm(const std::string &kernel_label, int block_size,
