@@ -120,9 +120,9 @@ install_latest_blas() {
     rm -rf "${PKG_DIR}" && mkdir -p "${PKG_DIR}"
     # 清理此前误下载到仓库根目录的残留包
     rm -f "${WORK_SPACE}"/[Dd][Tt][Kk]-*blas-nightly-*.tar.gz
-    DTK_VERSION="${1:-dtk-26.10}"
-    echo "下载最新 nightly blas 包 (版本: ${DTK_VERSION})..."
-    DEST_DIR="${PKG_DIR}" download_blas "${DTK_VERSION}"
+    local blas_version="${1:-dtk-26.10}"
+    echo "下载最新 nightly blas 包 (版本: ${blas_version})..."
+    DEST_DIR="${PKG_DIR}" download_blas "${blas_version}"
 
     # 包名形如 DTK-26.10-blas-nightly-1028-cut-centos8-x86_64.tar.gz，前缀大小写不定
     local TARBALL
@@ -174,8 +174,9 @@ git clone https://github.com/NVIDIA/cudnn-frontend.git
 git clone https://github.com/ROCm/hipify_torch.git
 cd "${WORK_SPACE}"
 
-export DTK_VERSION=${DTK_VERSION:-dtk-26.10}
-install_latest_blas ${DTK_VERSION}
+# 不复用 DTK_VERSION：env.sh 会把它设成 dtk2610 这类格式，与 nightly 目录名不一致
+BLAS_DTK_VERSION="${BLAS_DTK_VERSION:-dtk-26.10}"
+install_latest_blas "${BLAS_DTK_VERSION}"
 
 export NVTE_FRAMEWORK=pytorch
 export NVTE_BUILD_SUPPRESS_UNUSED_WARNING=1

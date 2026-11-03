@@ -136,7 +136,11 @@ jobs:
                 new_whl=$(ls -t|head -n 1)
                 LOCAL_VER="$(git rev-parse --short=6 HEAD)"
                 CIUpload REPAIR --dtk_version 2610 --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} -f ${new_whl}
-
+            - name: install test deps
+              shell: bash
+              run: |
+                 bash .github/scripts/install_with_torch.sh triton ${TORCH_VERSION}
+                 bash .github/scripts/install_with_torch.sh flash_attn ${TORCH_VERSION}
             - name: run full tests
               if: github.event_name != 'pull_request_target'
               shell: bash
