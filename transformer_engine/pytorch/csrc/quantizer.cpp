@@ -1946,8 +1946,12 @@ bool NVFP4Quantizer::is_eligible_for_rht_cast_fusion(const std::vector<size_t>& 
                                                      bool for_grouped_kernel) {
   const auto [rows, cols] = get_2d_dims(shape);
   const size_t row_align = for_grouped_kernel ? 128 : 64;
+#ifdef __HIP_PLATFORM_AMD__
+  return rows % row_align == 0 && cols % 128 == 0;
+#else
   return rows % row_align == 0 && cols % 128 == 0 && transformer_engine::cuda::sm_arch() >= 100 &&
          transformer_engine::cuda::sm_arch() <= 110;
+#endif
 }
 
 bool NVFP4Quantizer::is_eligible_for_2d_swizzle_fusion(const std::vector<size_t>& shape) {
@@ -2608,8 +2612,6 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   const bool eligible_for_rht_cast_fusion =
       input.dtype() == DType::kBFloat16 && rows % 32 == 0 && cols % 16 == 0 &&
       !this->stochastic_rounding && !this->with_2d_quantization;
-#elif defined(__HIP_PLATFORM_AMD__)
-  const bool eligible_for_rht_cast_fusion = false;
 #else
   const bool eligible_for_rht_cast_fusion =
       input.dtype() == DType::kBFloat16 &&

@@ -21,6 +21,7 @@
 
 #include "common/common.h"
 #include "common/utils.cuh"
+#include "hadamard_transform_utils.cuh"
 #else
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -76,29 +77,10 @@ __device__ __forceinline__ size_t get_current_tensor_id(
 
 #if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
 
-constexpr float kGraphSafeGroupHadamardScale = 0.25f;
+using detail::hadamard::float_to_bf16_rne;
+using detail::hadamard::hadamard_value;
 constexpr int kGraphSafeGroupHadamardDimension = 16;
 constexpr int kGraphSafeGroupThreadsPerBlock = 256;
-
-__device__ __forceinline__ float group_hadamard_value(int row, int col, uint16_t sign_mask) {
-  const int base_sign = __popc(static_cast<unsigned>(row & col)) & 1;
-  const int sign = ((sign_mask >> row) ^ base_sign) & 1;
-  return sign ? -kGraphSafeGroupHadamardScale : kGraphSafeGroupHadamardScale;
-}
-
-__device__ __forceinline__ bf16 group_float_to_bf16_rne(float value) {
-  union {
-    float f;
-    uint32_t u32;
-  } input = {value};
-  const uint32_t lsb = (input.u32 >> 16) & 1u;
-  const uint32_t rounded = input.u32 + 0x7fffu + lsb;
-  union {
-    uint16_t u16;
-    bf16 value;
-  } output = {static_cast<uint16_t>(rounded >> 16)};
-  return output.value;
-}
 
 __device__ __forceinline__ void graph_safe_group_tensor_range(
     const ShapeRepresentation shape_rep, const size_t tensor_id, const size_t num_tensors,
@@ -181,9 +163,9 @@ __global__ void GraphSafeGroupHadamardTransposeAmaxKernel(
       const float input_value =
           __shfl(owned_input, k, kGraphSafeGroupHadamardDimension);
       sum += static_cast<double>(input_value) *
-             static_cast<double>(group_hadamard_value(k, hadamard_col, random_sign_mask_t));
+             static_cast<double>(hadamard_value(k, hadamard_col, random_sign_mask_t));
     }
-    const bf16 rounded_value = group_float_to_bf16_rne(static_cast<float>(sum));
+    const bf16 rounded_value = float_to_bf16_rne(static_cast<float>(sum));
     local_amax = fmaxf(local_amax, fabsf(static_cast<float>(rounded_value)));
   }
   atomicMaxFloat(amax_colwise_ptr + tensor_id, local_amax);
@@ -543,11 +525,9 @@ void group_hadamard_transform_amax_graph_safe(const GroupedTensor* input, Groupe
                                               uint16_t random_sign_mask_t,
                                               bool broadcast_pre_rht_amax, cudaStream_t stream) {
   NVTE_API_CALL(group_hadamard_transform_amax_graph_safe);
-#ifdef __HIP_PLATFORM_AMD__
-#if !TE_USE_FP4_FALLBACK
+#if defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
   NVTE_ERROR("NVFP4 fallback support is disabled on HIP.");
-#endif  // !TE_USE_FP4_FALLBACK
-#endif  // __HIP_PLATFORM_AMD__
+#endif  // __HIP_PLATFORM_AMD__ && !TE_USE_FP4_FALLBACK
 #if defined(__HIP_PLATFORM_AMD__) || CUDA_VERSION >= 12080
 
   NVTE_CHECK(input->num_tensors == output->num_tensors,
