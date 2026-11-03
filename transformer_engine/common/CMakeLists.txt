@@ -553,7 +553,6 @@ else()
       fused_attn/utils.cu
       gemm/cublaslt_gemm.cu
       gemm/cublaslt_grouped_gemm.cu
-      gemm/cutlass_grouped_gemm.cu
       normalization/layernorm/ln_bwd_semi_cuda_kernel.cu
       normalization/layernorm/ln_fwd_cuda_kernel.cu
       normalization/rmsnorm/rmsnorm_bwd_semi_cuda_kernel.cu
@@ -589,6 +588,9 @@ else()
       activation/relu_dbias.cu
       activation/relu_grouped.cu
       activation/relu_grouped_dbias.cu
+      activation/scaled_activation.cu
+      activation/scaled_srelu.cu
+      activation/scaled_swiglu.cu
       activation/swiglu.cu
       activation/swiglu_dbias.cu
       activation/swiglu_grouped.cu
