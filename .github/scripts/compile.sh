@@ -42,6 +42,7 @@ check_aicc() {
 
 install_dependencies() {
     echo "Installing dependencies..."
+    pip3 install numpy==2.1.0
     pip3 install wheel   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
     pip3 install pydantic   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
     pip3 install importlib-metadata   -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
