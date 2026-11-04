@@ -170,9 +170,9 @@ cd "${WORK_SPACE}"
 mkdir -p 3rdparty
 rm -rf 3rdparty/*
 cd 3rdparty
-git clone https://github.com/google/googletest.git
-git clone https://github.com/NVIDIA/cudnn-frontend.git
-git clone https://github.com/ROCm/hipify_torch.git
+git clone https://gh-proxy.org/https://github.com/google/googletest.git
+git clone https://gh-proxy.org/https://github.com/NVIDIA/cudnn-frontend.git
+git clone https://gh-proxy.org/https://github.com/ROCm/hipify_torch.git
 cd "${WORK_SPACE}"
 
 # 不复用 DTK_VERSION：env.sh 会把它设成 dtk2610 这类格式，与 nightly 目录名不一致
