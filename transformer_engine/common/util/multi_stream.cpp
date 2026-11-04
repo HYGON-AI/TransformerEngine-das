@@ -22,6 +22,7 @@
 #include "cuda_runtime.h"
 #include "logging.h"
 
+#ifdef __HIP_PLATFORM_AMD__
 static inline int getIntEnv(const char *name, int defval, int minval)
 {
   int val = defval;
@@ -36,6 +37,7 @@ static inline int getIntEnv(const char *name, int defval, int minval)
   }
   return val;
 }
+#endif
 
 namespace transformer_engine::detail {
 
@@ -46,6 +48,7 @@ cudaStream_t get_compute_stream(int idx) {
   static std::vector<cudaStream_t> streams(num_streams);
   static std::once_flag stream_init_flag;
   auto init = [&]() {
+#ifdef __HIP_PLATFORM_AMD__
     int comm_cu_nums = getIntEnv("TORCH_COMM_CU_NUMS", 8, 4);
     unsigned int cuMask[4];
     unsigned int cuMaskSize = 4;
@@ -73,6 +76,7 @@ cudaStream_t get_compute_stream(int idx) {
       NVTE_CHECK(false, "comm_cu_nums must be 4,8,16,32");
     }
     const char *TORCH_COMM_CU_NUMS = std::getenv("TORCH_COMM_CU_NUMS");
+#endif
     for (size_t i = 0; i < num_streams; i++) {
 #ifdef __HIP_PLATFORM_AMD__    
       if (TORCH_COMM_CU_NUMS != nullptr && TORCH_COMM_CU_NUMS[0] != '\0') {

@@ -608,10 +608,10 @@ def get_ub(name: str, use_fp8: bool):
     key = (name, UserBufferQuantizationMode.FP8 if use_fp8 else UserBufferQuantizationMode.NONE)
     if not _ub_initialized or _ub_communicators is None:
         raise RuntimeError("UB manager is not initialized.")
-    if key not in _ub_communicators:
-        raise KeyError(f"UB for {name} with use_fp8={use_fp8} is not registered.")
     if name in remove_ag_gemm_dgrad:
         return None
+    if key not in _ub_communicators:
+        raise KeyError(f"UB for {name} with use_fp8={use_fp8} is not registered.")
     return _ub_communicators[key]
 
 

@@ -89,7 +89,6 @@ int main(int argc, char* argv[]) {
 
   // 清理资源
   delete[] h_recv;
-  delete[] h_send;
   CUDACHECK(hipFree(sendbuff));
   CUDACHECK(hipFree(recvbuff));
   CUDACHECK(hipStreamDestroy(stream));

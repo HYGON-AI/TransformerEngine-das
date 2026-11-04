@@ -10,6 +10,10 @@ if [ -z "${NVTE_ROCM_ARCH}" ]; then
   # 与 CMakeLists.txt 保持一致的 gfx92a 探测, 用于决定是否启用 MXFP4
   if [ -e "${ROCM_PATH:-/opt/dtk}/amdgcn/bitcode/oclc_isa_version_92a.bc" ]; then
     ARCH_FOR_MXFP4="gfx92a"
+  elif [ -e "${ROCM_PATH:-/opt/dtk}/amdgcn/bitcode/oclc_isa_version_946.bc" ]; then
+    ARCH_FOR_MXFP4="gfx946"
+  else
+    ARCH_FOR_MXFP4=""
   fi
 else
   export NVTE_ROCM_ARCH

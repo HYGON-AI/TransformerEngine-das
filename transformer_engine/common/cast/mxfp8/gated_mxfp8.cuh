@@ -709,7 +709,7 @@ template <bool IS_BWD, typename ParamOP, float (*ActOP)(float, const ParamOP &),
 void quantize_gated(const Tensor &gated_input, const Tensor &grad, Tensor *output, ParamOP &p,
                     cudaStream_t stream) {
 #ifdef __HIP_PLATFORM_AMD__
-  assert(false);
+  NVTE_ERROR("gated MXFP8 quantization is not supported on HCU platform.");
 #else
   using namespace gated_kernel;
   checkCuDriverContext(stream);

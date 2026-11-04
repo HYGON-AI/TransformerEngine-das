@@ -854,10 +854,10 @@ class NVFP4QuantizerRef(Quantizer):
         """
         global_amax_col = None
         if self.pow_2_scales:
-            assert self.quant_tile_shape in (
-                (1, 32),
-                (32, 32),
-            ), "MXFP4 only supports 1x32 or 32x32 tile shape, got {self.quant_tile_shape}"
+            if self.quant_tile_shape not in ((1, 32), (32, 32)):
+                raise ValueError(
+                    f"MXFP4 only supports 1x32 or 32x32 tile shape, got {self.quant_tile_shape}"
+                )
             row_input = tensor
             col_input = (
                 self._apply_rht(tensor.t().contiguous())

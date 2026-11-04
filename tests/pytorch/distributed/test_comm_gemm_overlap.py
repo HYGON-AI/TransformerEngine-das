@@ -46,7 +46,11 @@ TEST_ROOT = Path(__file__).parent.resolve()
 NUM_PROCS: int = min(torch.cuda.device_count(), MAX_GPUS_TO_USE)
 LAUNCH_CMD = ["torchrun", f"--nproc_per_node={NUM_PROCS}"]
 if tex.ubuf_built_with_mpi():
-    LAUNCH_CMD = ["mpirun", "-np", str(NUM_PROCS), "-x", "NVTE_FUSED_ATTN=0", "-x", "NVTE_FLASH_ATTN=1", "-x", "UB_SKIPMC=1", "--allow-run-as-root", "--oversubscribe", "--quiet", "python3"]
+    ub_skipmc_args = ["-x", "UB_SKIPMC=1"] if not tex.device_supports_multicast() else []
+    if IS_HIP_EXTENSION:
+        LAUNCH_CMD = ["mpirun", "-np", str(NUM_PROCS), "-x", "NVTE_FUSED_ATTN=0", "-x", "NVTE_FLASH_ATTN=1", *ub_skipmc_args, "--allow-run-as-root", "--oversubscribe", "--quiet", "python3"]
+    else:
+        LAUNCH_CMD = ["mpirun", "-np", str(NUM_PROCS), *ub_skipmc_args, "--allow-run-as-root", "--oversubscribe", "--quiet", "python3"]
 
 # Fall back on CUDA IPC if the platform does not support CUDA multicast
 if not tex.device_supports_multicast():

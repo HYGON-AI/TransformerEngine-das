@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
 
 inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream) {
 #ifdef __HIP_PLATFORM_AMD__
-  assert(false);
+  NVTE_ERROR("MXFP8 dequantization is not supported on HCU platform.");
 #else
   using namespace dequantize_kernel;
   bool use_rowwise_scaling = input.has_data();

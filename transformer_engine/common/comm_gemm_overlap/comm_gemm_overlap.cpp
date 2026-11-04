@@ -148,44 +148,51 @@ void CommOverlapCore::initialize(int tp_size, int num_splits, int num_max_stream
     _comm_priority = comm_priority;
   }
   
-  int comm_cu_nums = getIntEnv("NVTE_UB_COMM_CU_NUMS", 8, 4);
+#ifdef __HIP_PLATFORM_AMD__
+  const char *NVTE_UB_COMM_CU_NUMS = std::getenv("NVTE_UB_COMM_CU_NUMS");
+  const bool use_cu_mask = NVTE_UB_COMM_CU_NUMS != nullptr && NVTE_UB_COMM_CU_NUMS[0] != '\0';
   unsigned int cuMask[4];
   unsigned int cuMaskSize = 4;
-  if (comm_cu_nums == 4) {
-    cuMask[0] = 0xfffffff0;  
-    cuMask[1] = 0xffffffff;
-    cuMask[2] = 0xffffffff;
-    cuMask[3] = 0xffffffff;
-  } else if (comm_cu_nums == 8) {
-    cuMask[0] = 0xffffff00;  
-    cuMask[1] = 0xffffffff;
-    cuMask[2] = 0xffffffff;
-    cuMask[3] = 0xffffffff;
-  } else if (comm_cu_nums == 16) {
-    cuMask[0] = 0xffff0000;  
-    cuMask[1] = 0xffffffff;
-    cuMask[2] = 0xffffffff;
-    cuMask[3] = 0xffffffff;
-  } else if (comm_cu_nums == 32) {
-    cuMask[0] = 0x00000000;  
-    cuMask[1] = 0xffffffff;
-    cuMask[2] = 0xffffffff;
-    cuMask[3] = 0xffffffff;
-  } else {
-    NVTE_CHECK(false, "comm_cu_nums must be 4,8,16,32");
+  if (use_cu_mask) {
+    int comm_cu_nums = getIntEnv("NVTE_UB_COMM_CU_NUMS", 8, 4);
+    if (comm_cu_nums == 4) {
+      cuMask[0] = 0xfffffff0;
+      cuMask[1] = 0xffffffff;
+      cuMask[2] = 0xffffffff;
+      cuMask[3] = 0xffffffff;
+    } else if (comm_cu_nums == 8) {
+      cuMask[0] = 0xffffff00;
+      cuMask[1] = 0xffffffff;
+      cuMask[2] = 0xffffffff;
+      cuMask[3] = 0xffffffff;
+    } else if (comm_cu_nums == 16) {
+      cuMask[0] = 0xffff0000;
+      cuMask[1] = 0xffffffff;
+      cuMask[2] = 0xffffffff;
+      cuMask[3] = 0xffffffff;
+    } else if (comm_cu_nums == 32) {
+      cuMask[0] = 0x00000000;
+      cuMask[1] = 0xffffffff;
+      cuMask[2] = 0xffffffff;
+      cuMask[3] = 0xffffffff;
+    } else {
+      NVTE_CHECK(false, "comm_cu_nums must be 4,8,16,32");
+    }
   }
+#endif
 
-  const char *NVTE_UB_COMM_CU_NUMS = std::getenv("NVTE_UB_COMM_CU_NUMS");
   static cudaStream_t compute_streams[NVTE_COMM_OVERLAP_MAX_STREAMS];
   for (int i = 0; i < std::min(num_max_streams, num_splits); i++) {
     if (compute_streams[i] == nullptr) {
-      if (NVTE_UB_COMM_CU_NUMS != nullptr && NVTE_UB_COMM_CU_NUMS[0] != '\0') {
 #ifdef __HIP_PLATFORM_AMD__
+      if (use_cu_mask) {
         NVTE_CHECK_CUDA(hipExtStreamCreateWithCUMask(&compute_streams[i], cuMaskSize, cuMask));
-#endif
       } else {
+#endif
         NVTE_CHECK_CUDA(cudaStreamCreateWithPriority(&compute_streams[i], cudaStreamNonBlocking, _gemm_priority));
+#ifdef __HIP_PLATFORM_AMD__
       }
+#endif
     }
     _stream_compute.push_back(compute_streams[i]);
   }
@@ -490,45 +497,51 @@ void CommOverlapBase::initialize(const std::vector<size_t> &buffer_shape, DType 
   }
   _ubuf = TensorWrapper(buffer_ptr, buffer_shape, buffer_dtype);
 
-  int comm_cu_nums = getIntEnv("NVTE_UB_COMM_CU_NUMS", 8, 4);
+#ifdef __HIP_PLATFORM_AMD__
+  const char *NVTE_UB_COMM_CU_NUMS = std::getenv("NVTE_UB_COMM_CU_NUMS");
+  const bool use_cu_mask = NVTE_UB_COMM_CU_NUMS != nullptr && NVTE_UB_COMM_CU_NUMS[0] != '\0';
   unsigned int cuMask[4];
   unsigned int cuMaskSize = 4;
-  if (comm_cu_nums == 4) {
-    cuMask[0] = 0x0000000f;
-    cuMask[1] = 0x00000000;
-    cuMask[2] = 0x00000000;
-    cuMask[3] = 0x00000000;
-  } else if (comm_cu_nums == 8) {
-    cuMask[0] = 0x000000ff;
-    cuMask[1] = 0x00000000;
-    cuMask[2] = 0x00000000;
-    cuMask[3] = 0x00000000;
-  } else if (comm_cu_nums == 16) {
-    cuMask[0] = 0x0000ffff;
-    cuMask[1] = 0x00000000;
-    cuMask[2] = 0x00000000;
-    cuMask[3] = 0x00000000;
-  } else if (comm_cu_nums == 32) {
-    cuMask[0] = 0xffffffff;
-    cuMask[1] = 0x00000000;
-    cuMask[2] = 0x00000000;
-    cuMask[3] = 0x00000000;
-  } else {
-    NVTE_CHECK(false, "comm_cu_nums must be 4,8,16,32");
+  if (use_cu_mask) {
+    int comm_cu_nums = getIntEnv("NVTE_UB_COMM_CU_NUMS", 8, 4);
+    if (comm_cu_nums == 4) {
+      cuMask[0] = 0x0000000f;
+      cuMask[1] = 0x00000000;
+      cuMask[2] = 0x00000000;
+      cuMask[3] = 0x00000000;
+    } else if (comm_cu_nums == 8) {
+      cuMask[0] = 0x000000ff;
+      cuMask[1] = 0x00000000;
+      cuMask[2] = 0x00000000;
+      cuMask[3] = 0x00000000;
+    } else if (comm_cu_nums == 16) {
+      cuMask[0] = 0x0000ffff;
+      cuMask[1] = 0x00000000;
+      cuMask[2] = 0x00000000;
+      cuMask[3] = 0x00000000;
+    } else if (comm_cu_nums == 32) {
+      cuMask[0] = 0xffffffff;
+      cuMask[1] = 0x00000000;
+      cuMask[2] = 0x00000000;
+      cuMask[3] = 0x00000000;
+    } else {
+      NVTE_CHECK(false, "comm_cu_nums must be 4,8,16,32");
+    }
   }
-  
-  const char *NVTE_UB_COMM_CU_NUMS = std::getenv("NVTE_UB_COMM_CU_NUMS");
+#endif
+
   static cudaStream_t comm_stream;
   if (comm_stream == nullptr) {
-    if (NVTE_UB_COMM_CU_NUMS != nullptr && NVTE_UB_COMM_CU_NUMS[0] != '\0') {
 #ifdef __HIP_PLATFORM_AMD__
-      NVTE_CHECK_CUDA(
-        hipExtStreamCreateWithCUMask(&comm_stream, cuMaskSize, cuMask));
-#endif
+    if (use_cu_mask) {
+      NVTE_CHECK_CUDA(hipExtStreamCreateWithCUMask(&comm_stream, cuMaskSize, cuMask));
     } else {
+#endif
       NVTE_CHECK_CUDA(
         cudaStreamCreateWithPriority(&comm_stream, cudaStreamNonBlocking, _comm_priority));
+#ifdef __HIP_PLATFORM_AMD__
     }
+#endif
   }
   _stream_comm = comm_stream;
   NVTE_CHECK_CUDA(cudaEventCreateWithFlags(&_start_d2dcopy, 0));

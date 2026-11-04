@@ -909,7 +909,11 @@ def get_attention_backend(
 
     if head_dim_qk != head_dim_v:
         qkv_layout_group = qkv_layout.replace("b", "").replace("s", "").replace("t", "")
-        if use_fused_attention and qkv_layout_group != "hd_hd_hd":
+        if IS_HIP_EXTENSION:
+            if use_fused_attention:
+                logger.debug("Disabling FusedAttention as it does not support MLA in rocm backend.")
+            use_fused_attention = False
+        elif use_fused_attention and qkv_layout_group != "hd_hd_hd":
             logger.debug(
                 "Disabling FusedAttention as MLA is not supported with qkv_layout = %s.",
                 qkv_layout,
@@ -927,10 +931,6 @@ def get_attention_backend(
                     " head_dim_qk = %s",
                     head_dim_qk,
                 )
-            use_fused_attention = False
-    else:
-        if use_fused_attention and head_dim_qk != head_dim_v:
-            logger.debug("Disabling FusedAttention as it does not support MLA in rocm backend.")
             use_fused_attention = False
 
     fa2_padded_head_dim = max(head_dim_qk, head_dim_v)

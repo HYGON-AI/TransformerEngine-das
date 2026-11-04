@@ -685,6 +685,7 @@ __device__ __forceinline__ float stochastic_round_fp4_e2m1(const float x, const 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_stochastic_rounding(
     const uint64_t in_4x, const float2 scale, const uint32_t rbits) {
 #if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  // Stochastic rounding is not implemented in the HCU fallback; use deterministic conversion.
   (void)rbits;
   const bf16 *in = reinterpret_cast<const bf16 *>(&in_4x);
   return fp4e2m1x4(
@@ -1014,6 +1015,7 @@ __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_stochastic_rounding(
     const uint64_t in03, const uint64_t in47, const SCALING_COEFFICIENT_TYPE scaling_coefficient,
     const uint32_t rbits03, const uint32_t rbits47) {
 #if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  // Stochastic rounding is not implemented in the HCU fallback; use deterministic conversion.
   (void)rbits03;
   (void)rbits47;
   return mul_cvt_bf16_to_fp4_8x_round_to_nearest(in03, in47, scaling_coefficient);

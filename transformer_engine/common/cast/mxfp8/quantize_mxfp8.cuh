@@ -611,7 +611,7 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
               Tensor *output, Tensor *dbias, Tensor *workspace, const bool use_2d_quantization,
               cudaStream_t stream) {
 #ifdef __HIP_PLATFORM_AMD__
-  assert(false);
+  NVTE_ERROR("MXFP8 quantization is not supported on HCU platform.");
 #else
   using namespace quantize_kernel;
   checkCuDriverContext(stream);

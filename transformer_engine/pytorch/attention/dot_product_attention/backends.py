@@ -1192,8 +1192,6 @@ class FlashAttention(torch.nn.Module):
                         func = flash_attn_with_kvcache_v3  # pylint: disable=possibly-used-before-assignment
                     if not use_flash_attn_4 and (not use_flash_attn_3 or inference_params is None):
                         if IS_HIP_EXTENSION and inference_params is not None:
-                            # Affected wheel: 2.8.3+das.opt1.dtk2604.torch2100.2607281735.gb92198
-                            # Package: http://10.16.1.201:9929/das_nightly/dtk2604-dcc2602-0317/+f/9b4/477bb762808cb/
                             if inference_params.is_paged:
                                 key_layer, value_layer = inference_params.convert_paged_to_nonpaged(
                                     self.layer_number

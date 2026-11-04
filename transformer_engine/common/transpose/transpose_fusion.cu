@@ -480,17 +480,21 @@ void fp8_transpose_dbias(const Tensor &input, Tensor *transposed_output, Tensor 
           param.workspace = reinterpret_cast<ComputeType *>(workspace->data.dptr);
 #ifdef __HIP_PLATFORM_AMD__
           if (full_tile) {
-            cudaFuncSetAttribute((const void *)transpose_dbias_kernel<nvec_in, nvec_out, Param>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+                (const void *)transpose_dbias_kernel<nvec_in, nvec_out, Param>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 100));
             transpose_dbias_kernel<nvec_in, nvec_out, Param>
                 <<<n_blocks, cast_transpose_num_threads, shared_size_transpose, stream>>>(
                     param, row_length, num_rows, n_tiles);
+            NVTE_CHECK_CUDA(hipGetLastError());
           } else {
-            cudaFuncSetAttribute((const void *)transpose_dbias_kernel_notaligned<nvec_in, nvec_out, Param>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+                (const void *)transpose_dbias_kernel_notaligned<nvec_in, nvec_out, Param>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 100));
             transpose_dbias_kernel_notaligned<nvec_in, nvec_out, Param>
                 <<<n_blocks, cast_transpose_num_threads, shared_size_transpose, stream>>>(
                     param, row_length, num_rows, n_tiles);
+            NVTE_CHECK_CUDA(hipGetLastError());
           }
 #else
           if (full_tile) {

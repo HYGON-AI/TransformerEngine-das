@@ -72,9 +72,10 @@ def run_benchmark(te_dtype, num_tokens, num_expert, hidden_size, topK, num_out_t
     pfwd_bytes = num_tokens * hidden_size * elem_bytes + num_out * hidden_size * elem_bytes
 
     # Benchmark permute bwd (via autograd)
+    perm_bwd_out, _ = te_permute(fwd_in_clone, indices, num_out, map_type="index")
+
     def permute_bwd():
-        pout, _ = te_permute(fwd_in_clone, indices, num_out, map_type="index")
-        pout.backward(bwd_grad, retain_graph=True)
+        perm_bwd_out.backward(bwd_grad, retain_graph=True)
         fwd_in_clone.grad = None
 
     t_pbwd = perf_test(permute_bwd)
@@ -90,8 +91,7 @@ def run_benchmark(te_dtype, num_tokens, num_expert, hidden_size, topK, num_out_t
 
     # Benchmark unpermute bwd
     def unpermute_bwd():
-        uout = te_unpermute(unperm_fwd_input, row_id_map, probs2, map_type="index")
-        uout.backward(unperm_bwd_grad, retain_graph=True)
+        unperm_out.backward(unperm_bwd_grad, retain_graph=True)
         unperm_fwd_input.grad = None
         probs2.grad = None
 

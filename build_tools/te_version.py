@@ -22,7 +22,7 @@ def abi_value():
             .strip()[-1]
         )
     except Exception:
-        return abiUNKNOWN
+        return "abiUNKNOWN"
 
 def dtk_version_value():
     try:
@@ -33,7 +33,7 @@ def dtk_version_value():
        dtk_version="dtk"+lines[0][:].replace(".", "")
        return dtk_version
     except Exception:
-       return UNKNOWN
+       return "UNKNOWN"
 
 def te_version() -> str:
     """Transformer Engine version string

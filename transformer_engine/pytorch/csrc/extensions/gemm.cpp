@@ -48,10 +48,8 @@ std::vector<size_t> getGemmOutputShape(const NVTEShape& A_shape, const bool tran
   const auto [B0, B1] = get_2d_dims(B_shape);
 
   // Check matrix dims
-  if (transa || transb) {
-    NVTE_CHECK((transa ? A1 : A0) == (transb ? B0 : B1), "Invalid matrix dimensions for GEMM (A=(",
-               A0, ",", A1, "), transa=", transa, ", B=(", B0, ",", B1, "), transb=", transb, ")");
-  }
+  NVTE_CHECK((transa ? A1 : A0) == (transb ? B0 : B1), "Invalid matrix dimensions for GEMM (A=(",
+             A0, ",", A1, "), transa=", transa, ", B=(", B0, ",", B1, "), transb=", transb, ")");
 
   // Construct output dims
   std::vector<size_t> ret;

@@ -1159,22 +1159,25 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
       switch (vec_load_size) {
 #ifdef __HIP_PLATFORM_AMD__
 	case 4:
-	  cudaFuncSetAttribute((const void *)swizzle_row_scaling_kernel<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>,
-				cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size);
+	  NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+	      (const void *)swizzle_row_scaling_kernel<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>,
+	      cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
 	  swizzle_row_scaling_kernel<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>
 	      <<<num_blocks, block_size, slm_size, stream>>>(
 		  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K);
 	  break;
 	case 2:
-	  cudaFuncSetAttribute((const void *)swizzle_row_scaling_kernel<int2, SF_TILE_DIM_M, SF_TILE_DIM_K>,
-				cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size);
+	  NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+	      (const void *)swizzle_row_scaling_kernel<int2, SF_TILE_DIM_M, SF_TILE_DIM_K>,
+	      cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
 	  swizzle_row_scaling_kernel<int2, SF_TILE_DIM_M, SF_TILE_DIM_K>
 	      <<<num_blocks, block_size, slm_size, stream>>>(
 		  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K);
 	  break;
 	case 1:
-	  cudaFuncSetAttribute((const void *)swizzle_row_scaling_kernel<int, SF_TILE_DIM_M, SF_TILE_DIM_K>,
-				cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size);
+	  NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+	      (const void *)swizzle_row_scaling_kernel<int, SF_TILE_DIM_M, SF_TILE_DIM_K>,
+	      cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
 	  swizzle_row_scaling_kernel<int, SF_TILE_DIM_M, SF_TILE_DIM_K>
 	      <<<num_blocks, block_size, slm_size, stream>>>(
 		  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K);
@@ -1246,24 +1249,27 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
       switch (vec_load_size) {
 #ifdef __HIP_PLATFORM_AMD__
 	case 4:
-	  cudaFuncSetAttribute((const void *)swizzle_col_scaling_kernel<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>,
-				cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size);
+	  NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+	      (const void *)swizzle_col_scaling_kernel<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>,
+	      cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
 	  swizzle_col_scaling_kernel<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>
 	      <<<num_blocks, block_size, slm_size, stream>>>(input->columnwise_scale_inv.dptr,
 							      output->columnwise_scale_inv.dptr, m,
 							      k, original_M, original_K);
 	  break;
 	case 2:
-	  cudaFuncSetAttribute((const void *)swizzle_col_scaling_kernel<int2, SF_TILE_DIM_M, SF_TILE_DIM_K>,
-				cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size);
+	  NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+	      (const void *)swizzle_col_scaling_kernel<int2, SF_TILE_DIM_M, SF_TILE_DIM_K>,
+	      cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
 	  swizzle_col_scaling_kernel<int2, SF_TILE_DIM_M, SF_TILE_DIM_K>
 	      <<<num_blocks, block_size, slm_size, stream>>>(input->columnwise_scale_inv.dptr,
 							      output->columnwise_scale_inv.dptr, m,
 							      k, original_M, original_K);
 	  break;
 	case 1:
-	  cudaFuncSetAttribute((const void *)swizzle_col_scaling_kernel<int, SF_TILE_DIM_M, SF_TILE_DIM_K>,
-				cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size);
+	  NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+	      (const void *)swizzle_col_scaling_kernel<int, SF_TILE_DIM_M, SF_TILE_DIM_K>,
+	      cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
 	  swizzle_col_scaling_kernel<int, SF_TILE_DIM_M, SF_TILE_DIM_K>
 	      <<<num_blocks, block_size, slm_size, stream>>>(input->columnwise_scale_inv.dptr,
 							      output->columnwise_scale_inv.dptr, m,
