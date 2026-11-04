@@ -99,17 +99,7 @@ jobs:
                 set -eu
                 yum install -y libaio-devel
                 yum install -y libaio
-                src_dir="/ArchivedFile/ai_cc/Nightly"
-                latest_run=$(cd "${src_dir}" && find . -maxdepth 1 -type f -name 'dtk_llvm_aicc-2.0.0*.run' -printf '%f\n' | sed 's/\.run$//' | sort -t '_' -k4 -nr | head -n1)
-                if [[ -n "${latest_run}" ]]; then
-                    cp "${src_dir}/${latest_run}.run" "${GITHUB_WORKSPACE}/"
-                    cd "${GITHUB_WORKSPACE}"
-                    chmod +x "${latest_run}.run"
-                    printf 'y\n' | bash "${latest_run}.run"
-                    echo "AICC installation completed"
-                else
-                    echo "No AICC installer found; skipping installation"
-                fi
+                bash .github/scripts/hcu_llvm_installer.sh
 
             - name: install torch
               shell: bash
