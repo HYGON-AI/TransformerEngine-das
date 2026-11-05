@@ -172,7 +172,7 @@ cd "${WORK_SPACE}"
 # 不复用 DTK_VERSION：env.sh 会把它设成 dtk2610 这类格式，与 nightly 目录名不一致
 BLAS_DTK_VERSION="${BLAS_DTK_VERSION:-dtk-26.10}"
 install_latest_blas "${BLAS_DTK_VERSION}"
-
+install_dependencies
 export NVTE_FRAMEWORK=pytorch
 export NVTE_BUILD_SUPPRESS_UNUSED_WARNING=1
 export NVTE_BUILD_SUPPRESS_RETURN_TYPE_WARNING=1
