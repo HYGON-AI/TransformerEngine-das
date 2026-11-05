@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+pip install auditwheel
 export WORK_SPACE=${GITHUB_WORKSPACE}
 # 生成 manylinux 版本标识
 PLATFORM="manylinux_$(ldd --version | awk '{print $NF}' | head -n1 | tr '.' '_')_x86_64"
