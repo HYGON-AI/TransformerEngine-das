@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_UTIL_RTC_H_
@@ -89,7 +91,9 @@ class Kernel {
   /*! \brief Set a kernel function attribute (driver-API wrapper of
    *  cuFuncSetAttribute, e.g. for dynamic shared memory size).
    */
+#ifndef USE_ROCM
   void set_function_attribute(int device_id, CUfunction_attribute attr, int value);
+#endif
 
   /*! \brief Wrapper of cuOccupancyMaxActiveBlocksPerMultiprocessor for a
    *  runtime-compiled function.
@@ -193,8 +197,10 @@ class KernelManager {
   void set_cache_config(const std::string &kernel_label, CUfunc_cache cache_config);
 
   /*! \brief Set a function attribute (e.g. cuFuncAttributeMaxDynamicSharedMemorySize). */
+#ifndef USE_ROCM
   void set_function_attribute(const std::string &kernel_label, CUfunction_attribute attr,
                               int value);
+#endif
 
   /*! \brief Query cuOccupancyMaxActiveBlocksPerMultiprocessor for a compiled kernel. */
   int occupancy_max_active_blocks_per_sm(const std::string &kernel_label, int block_size,

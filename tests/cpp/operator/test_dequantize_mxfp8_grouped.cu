@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <cstdint>
@@ -9,6 +14,12 @@
 #include <memory>
 #include <random>
 #include <vector>
+
+#ifdef __HIP_PLATFORM_AMD__
+#ifndef __clz
+#define __clz(x) __builtin_clz(x)
+#endif
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -313,7 +324,8 @@ void performTest(const ShapeRepresentation shape_rep, const size_t num_tensors,
     if (result != 0) {
       // Find first mismatch for error reporting
       for (size_t i = 0; i < tensor_elts; ++i) {
-        if (out_grouped_h[data_offset + i] != out_ref_h[data_offset + i]) {
+        if (std::memcmp(out_grouped_h.data() + data_offset + i, out_ref_h.data() + data_offset + i,
+                        sizeof(OutputType)) != 0) {
           GTEST_FAIL() << "Bitwise mismatch at tensor " << t << " element " << i
                        << " (global offset " << (data_offset + i) << "): grouped="
                        << static_cast<float>(out_grouped_h[data_offset + i])

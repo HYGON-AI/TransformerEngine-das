@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <transformer_engine/recipe.h>
@@ -52,7 +57,11 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 
 #pragma unroll
     for (int delta = 16; delta > 0; delta /= 2) {
-      float other_row_amax = __shfl_down_sync(0xFFFFFFFF, row_amax, delta);
+#ifdef __HIP_PLATFORM_AMD__
+      float other_row_amax = __shfl_down_sync((unsigned long long)(0xFFFFFFFF), row_amax, delta);
+#else
+      float other_row_amax = __shfl_down_sync(NVTE_WARP_FULL_MASK, row_amax, delta);
+#endif
       row_amax = fmaxf(row_amax, other_row_amax);
     }
 
@@ -227,8 +236,6 @@ void mxfp8_scaling_partial_cast(const Tensor input, Tensor output_rowwise, Tenso
           start_offset, input.data.shape[0]);)
 }
 
-}  // namespace mxfp8_scaling_recipe
-}  // namespace transformer_engine
 
 void nvte_mxfp8_scaling_compute_partial_amax(const NVTETensor input, NVTETensor amax_rowwise,
                                              NVTETensor amax_colwise, int rows, int cols,
@@ -251,3 +258,6 @@ void nvte_mxfp8_scaling_partial_cast(const NVTETensor input, NVTETensor output_r
       *convertNVTETensorCheck(output_colwise), *convertNVTETensorCheck(scale_inv_rowwise),
       *convertNVTETensorCheck(scale_inv_colwise), rows, cols, start_offset, stream);
 }
+
+}  // namespace mxfp8_scaling_recipe
+}  // namespace transformer_engine

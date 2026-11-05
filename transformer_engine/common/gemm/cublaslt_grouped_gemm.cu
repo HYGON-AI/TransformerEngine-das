@@ -2,11 +2,22 @@
 * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 *
 * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
 ************************************************************************/
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda.h>
+#else
+#include <hipblaslt/hipblaslt.h>
+#include <hipblaslt/hipblaslt-ext.hpp>
+#include <hip/hip_runtime.h>
+#endif
 #include <transformer_engine/gemm.h>
 #include <transformer_engine/transformer_engine.h>
 
@@ -24,10 +35,11 @@
 #include "./config.h"
 
 namespace {
-
+#ifndef __HIP_PLATFORM_AMD__
 inline void CreateCublasHandle(cublasLtHandle_t *handle) {
   NVTE_CHECK_CUBLAS(cublasLtCreate(handle));
 }
+#endif
 
 }  // namespace
 
@@ -50,7 +62,7 @@ inline void CreateCublasHandle(cublasLtHandle_t *handle) {
 // BF16 support for grouped GEMM requires cuBLAS 13.3+
 #define CUBLAS_GROUPED_GEMM_VERSION 130300
 
-#if CUBLAS_VERSION >= CUBLAS_GROUPED_GEMM_VERSION
+#if CUBLAS_VERSION >= CUBLAS_GROUPED_GEMM_VERSION || defined(__HIP_PLATFORM_AMD__)
 
 namespace {
 
@@ -814,11 +826,15 @@ inline void *validate_and_get_workspace_ptr(transformer_engine::Tensor *ws, size
   return ws->data.dptr;
 }
 
-inline void init_matrix_layouts(
-    cublasLtMatrixLayoutOpaque_t &descA, cublasLtMatrixLayoutOpaque_t &descB,
-    cublasLtMatrixLayoutOpaque_t &descC, cublasLtMatrixLayoutOpaque_t &descD,
-    const GroupedGemmSetupWorkspace &ws, const GroupedOperandSelection &A_sel,
-    const GroupedOperandSelection &B_sel, transformer_engine::DType d_dtype, size_t num_tensors) {
+#ifndef __HIP_PLATFORM_AMD__
+inline void init_matrix_layouts(cublasLtMatrixLayoutOpaque_t &descA,
+                                cublasLtMatrixLayoutOpaque_t &descB,
+                                cublasLtMatrixLayoutOpaque_t &descC,
+                                cublasLtMatrixLayoutOpaque_t &descD,
+                                const GroupedGemmSetupWorkspace &ws,
+                                const GroupedOperandSelection &A_sel,
+                                const GroupedOperandSelection &B_sel,
+                                transformer_engine::DType d_dtype, size_t num_tensors) {
   const cudaDataType_t A_type = get_cuda_dtype(A_sel.dtype);
   const cudaDataType_t B_type = get_cuda_dtype(B_sel.dtype);
   const cudaDataType_t D_type = get_cuda_dtype(d_dtype);
@@ -888,7 +904,10 @@ inline void set_mxfp8_scale_pointers(cublasLtMatmulDescOpaque_t &matmulDesc,
              "+, but compile-time cuBLAS version is ", CUBLAS_VERSION);
 #endif  // CUBLAS_VERSION >= CUBLAS_MXFP8_GROUPED_GEMM_VERSION
 }
+#endif
 
+
+#ifndef __HIP_PLATFORM_AMD__
 // Configures cuBLAS for NVFP4 grouped GEMM: sets VEC16_UE4M3 scale mode and scale pointers
 // for both A and B. Requires cuBLAS 13.4+.
 inline void set_nvfp4_scale_pointers(cublasLtMatmulDescOpaque_t &matmulDesc,
@@ -973,6 +992,7 @@ inline void set_fp8_scale_pointers(cublasLtMatmulDescOpaque_t &matmulDesc, void 
                                                    CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
                                                    &b_scale_inv_ptrs, sizeof(b_scale_inv_ptrs)));
 }
+
 inline cublasLtMatmulAlgo_t select_grouped_gemm_algo(cublasLtHandle_t handle,
                                                      cublasLtMatmulDescOpaque_t &matmulDesc,
                                                      cublasLtMatrixLayoutOpaque_t &descA,
@@ -1002,6 +1022,7 @@ inline cublasLtMatmulAlgo_t select_grouped_gemm_algo(cublasLtHandle_t handle,
   NVTE_CHECK(returnedResults > 0, "No suitable algorithm found for grouped GEMM");
   return heuristicResult.algo;
 }
+#endif
 
 struct GroupedGemmWorkspace {
   GroupedGemmSetupWorkspace setup_workspace;
@@ -1027,6 +1048,7 @@ inline GroupedGemmWorkspace setup_grouped_gemm_workspace(transformer_engine::Ten
   return {std::move(setup_workspace), cublas_workspace_ptr, num_tensors};
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 inline void execute_grouped_gemm(const GroupedGemmSetupWorkspace &setup_workspace,
                                  const GroupedOperandSelection &A_sel,
                                  const GroupedOperandSelection &B_sel,
@@ -1090,6 +1112,7 @@ inline void execute_grouped_gemm(const GroupedGemmSetupWorkspace &setup_workspac
                                    &descC, setup_workspace.D_ptrs, &descD, &algo,
                                    cublas_workspace_ptr, kGroupedGemmCublasWorkspaceSize, stream));
 }
+#endif  // !__HIP_PLATFORM_AMD__
 
 // Device helper: compute the element offset for tensor `idx` given shape metadata.
 // Three cases:
@@ -1242,7 +1265,7 @@ __global__ void grouped_bias_add_kernel(char *__restrict__ d_base,
                                      : static_cast<int>(d_meta.uniform_first);
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
-      local_sum += __shfl_down_sync(0xffffffff, local_sum, offset);
+      local_sum += __shfl_down_sync((unsigned long long)0xffffffff, local_sum, offset);
     }
     if (tid == 0) s_valid_rows = local_sum;
   }
@@ -1567,6 +1590,339 @@ inline void launch_grouped_gemm_setup(
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+
+inline void CreateHipblasltHandle(hipblasLtHandle_t *handle) {
+  NVTE_CHECK_HIPBLASLT(hipblasLtCreate(handle));
+}
+
+inline void DestroyHipblasltHandle(hipblasLtHandle_t handle) {
+  if (handle != nullptr) NVTE_CHECK_HIPBLASLT(hipblasLtDestroy(handle));
+}
+
+using HipblasltGroupedGemmHandleManager =
+    transformer_engine::detail::HandleManager<hipblasLtHandle_t, CreateHipblasltHandle,
+                                              DestroyHipblasltHandle>;
+
+inline hipDataType get_hipblaslt_grouped_gemm_dtype(transformer_engine::DType dtype) {
+  using transformer_engine::DType;
+  switch (dtype) {
+    case DType::kFloat16:
+      return HIP_R_16F;
+    case DType::kFloat32:
+      return HIP_R_32F;
+    case DType::kBFloat16:
+      return HIP_R_16BF;
+    case DType::kFloat8E4M3:
+      return HIP_R_8F_E4M3;
+    case DType::kFloat8E5M2:
+      return HIP_R_8F_E5M2;
+    default:
+      NVTE_ERROR("Unsupported dtype for ROCm hipBLASLt grouped GEMM: ",
+                 transformer_engine::to_string(dtype));
+  }
+}
+
+inline bool validate_rocm_grouped_fp8_types(transformer_engine::DType a_dtype,
+                                            transformer_engine::DType b_dtype,
+                                            NVTEScalingMode a_scaling_mode,
+                                            NVTEScalingMode b_scaling_mode) {
+  using namespace transformer_engine;
+  NVTE_CHECK(!is_mxfp_scaling(a_scaling_mode) && !is_mxfp_scaling(b_scaling_mode),
+             "ROCm hipBLASLt grouped GEMM does not support MXFP8 scaling yet.");
+  const bool a_is_fp8 = is_fp8_dtype(a_dtype);
+  const bool b_is_fp8 = is_fp8_dtype(b_dtype);
+  NVTE_CHECK(a_is_fp8 == b_is_fp8,
+             "ROCm hipBLASLt grouped GEMM requires A and B to both be FP8 or both be non-FP8.");
+  if (a_is_fp8) {
+    NVTE_CHECK(a_dtype == b_dtype,
+               "ROCm hipBLASLt grouped GEMM requires matching FP8 types for A and B.");
+    NVTE_CHECK(a_scaling_mode == NVTE_DELAYED_TENSOR_SCALING &&
+                   b_scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
+               "ROCm hipBLASLt grouped GEMM supports only FP8 tensor scaling.");
+  }
+  return a_is_fp8;
+}
+
+inline const float *get_rocm_grouped_scale_inv(
+    const transformer_engine::GroupedTensor *tensor,
+    const GroupedOperandSelection &selection, size_t groups, const char *name) {
+  using namespace transformer_engine;
+  NVTE_CHECK(selection.scale_inv != nullptr,
+             "ROCm hipBLASLt grouped GEMM requires ", name, " scale_inv for FP8.");
+  const SimpleTensor *scale_inv = nullptr;
+  if (selection.scale_inv == tensor->scale_inv.dptr) {
+    scale_inv = &tensor->scale_inv;
+  } else if (selection.scale_inv == tensor->columnwise_scale_inv.dptr) {
+    scale_inv = &tensor->columnwise_scale_inv;
+  }
+  NVTE_CHECK(scale_inv != nullptr && scale_inv->dtype == DType::kFloat32 &&
+                 scale_inv->numel() == groups,
+             "ROCm hipBLASLt grouped GEMM requires one FP32 ", name,
+             " scale_inv per group in the selected layout.");
+  return static_cast<const float *>(selection.scale_inv);
+}
+
+struct RocmOperandShapeHint {
+  int64_t first;
+  int64_t last;
+};
+
+inline RocmOperandShapeHint rocm_operand_shape_hint(
+    const transformer_engine::GroupedTensor *tensor, bool columnwise) {
+  // When both dimensions vary, the logical shape only records total elements.
+  const int64_t first = tensor->varying_both_dims() ? 1 : compute_avg_first_dim(tensor);
+  const int64_t last = tensor->varying_both_dims() ? 1 : compute_avg_last_dim(tensor);
+  return columnwise ? RocmOperandShapeHint{last, first}
+                    : RocmOperandShapeHint{first, last};
+}
+
+__device__ __forceinline__ int64_t grouped_first_dim(const TensorShapeInfo &shape, size_t id) {
+  return shape.first_dims ? shape.first_dims[id] : shape.uniform_first;
+}
+
+__device__ __forceinline__ int64_t grouped_last_dim(const TensorShapeInfo &shape, size_t id) {
+  return shape.last_dims ? shape.last_dims[id] : shape.uniform_last;
+}
+
+// A null A/C/D base selects the corresponding per-tensor pointer from the list.
+// TensorShapeInfo describes the selected physical storage, including column-wise A/B.
+__global__ void build_user_args(
+    size_t num_tensors, hipblaslt_ext::UserArguments *args, TensorShapeInfo a_shape,
+    TensorShapeInfo b_shape, TensorShapeInfo c_shape, TensorShapeInfo d_shape,
+    const char *a_base, const char *b_base, const char *c_base, char *d_base,
+    const float *alpha, const float *beta, const float *a_scale_inv,
+    const float *b_scale_inv, bool transa, bool transb,
+    size_t a_size, size_t b_size, size_t c_size, size_t d_size,
+    MultiTensorGroupGemmInputArgs a_multi_tensor_args,
+    MultiTensorGroupGemmOutputArgs c_multi_tensor_args,
+    MultiTensorGroupGemmOutputArgs d_multi_tensor_args) {
+  const size_t id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (id >= num_tensors) return;
+
+  const bool discrete_a = a_base == nullptr;
+  const bool discrete_c = c_base == nullptr;
+  const bool discrete_d = d_base == nullptr;
+
+  const int64_t a_first = discrete_a ? a_multi_tensor_args.cols[id] : grouped_first_dim(a_shape, id);
+  const int64_t a_last = discrete_a ? a_multi_tensor_args.rows[id] : grouped_last_dim(a_shape, id);
+  const int64_t b_first = grouped_first_dim(b_shape, id);
+  const int64_t b_last = grouped_last_dim(b_shape, id);
+  const int64_t c_first = discrete_c ? c_multi_tensor_args.cols[id] : grouped_first_dim(c_shape, id);
+  const int64_t c_last = discrete_c ? c_multi_tensor_args.rows[id] : grouped_last_dim(c_shape, id);
+  const int64_t d_first = discrete_d ? d_multi_tensor_args.cols[id] : grouped_first_dim(d_shape, id);
+  const int64_t d_last = discrete_d ? d_multi_tensor_args.rows[id] : grouped_last_dim(d_shape, id);
+
+  // Row-major [first, last] is viewed as column-major [last, first] by hipBLASLt.
+  const int64_t blas_m = transa ? a_first : a_last;
+  const int64_t blas_n = transb ? b_last : b_first;
+  const int64_t blas_k = transa ? a_last : a_first;
+
+  const int64_t a_offset = discrete_a ? 0 : compute_grouped_tensor_offset(a_shape, id);
+  const int64_t b_offset = compute_grouped_tensor_offset(b_shape, id);
+  const int64_t c_offset = discrete_c ? 0 : compute_grouped_tensor_offset(c_shape, id);
+  const int64_t d_offset = discrete_d ? 0 : compute_grouped_tensor_offset(d_shape, id);
+
+  auto *raw = reinterpret_cast<uint8_t *>(&args[id]);
+  for (uint32_t byte = 0; byte < sizeof(hipblaslt_ext::UserArguments); ++byte) {
+    raw[byte] = 0;
+  }
+
+  args[id].m = static_cast<uint32_t>(blas_m);
+  args[id].n = static_cast<uint32_t>(blas_n);
+  args[id].k = static_cast<uint32_t>(blas_k);
+  args[id].batch = 1;
+  args[id].a = discrete_a ? a_multi_tensor_args.data_ptrs[id]
+                          : const_cast<char *>(a_base) + a_offset * a_size;
+  args[id].b = const_cast<char *>(b_base) + b_offset * b_size;
+  args[id].c = discrete_c ? c_multi_tensor_args.data_ptrs[id]
+                          : const_cast<char *>(c_base) + c_offset * c_size;
+  args[id].d = discrete_d ? d_multi_tensor_args.data_ptrs[id]
+                          : d_base + d_offset * d_size;
+  args[id].strideA1 = static_cast<uint32_t>(a_last);
+  args[id].strideA2 = static_cast<uint32_t>(a_first * a_last);
+  args[id].strideB1 = static_cast<uint32_t>(b_last);
+  args[id].strideB2 = static_cast<uint32_t>(b_first * b_last);
+  args[id].strideC1 = static_cast<uint32_t>(c_last);
+  args[id].strideC2 = static_cast<uint32_t>(c_first * c_last);
+  args[id].strideD1 = static_cast<uint32_t>(d_last);
+  args[id].strideD2 = static_cast<uint32_t>(d_first * d_last);
+  if (b_scale_inv != nullptr) {
+    args[id].scaleA = discrete_a ? a_multi_tensor_args.scale_inv_ptrs[id]
+                                 : const_cast<float *>(a_scale_inv + id);
+    args[id].scaleB = const_cast<float *>(b_scale_inv + id);
+  }
+
+  union FloatBits {
+    float value;
+    uint32_t bits;
+  } alpha_bits = {alpha[id]}, beta_bits = {beta[id]};
+  for (uint32_t byte = 0; byte < sizeof(float); ++byte) {
+    args[id].alpha[byte] = static_cast<int8_t>((alpha_bits.bits >> (byte * 8)) & 0xffu);
+    args[id].beta[byte] = static_cast<int8_t>((beta_bits.bits >> (byte * 8)) & 0xffu);
+  }
+}
+
+struct RocmGroupedGemmProblem {
+  size_t groups = 0;
+  bool transa = false;
+  bool transb = false;
+  bool varying_k = false;
+  int64_t total_tokens = 0;
+  int64_t heuristic_m = 1;
+  int64_t heuristic_n = 1;
+  int64_t heuristic_k = 1;
+
+  TensorShapeInfo a_shape{};
+  TensorShapeInfo b_shape{};
+  TensorShapeInfo c_shape{};
+  TensorShapeInfo d_shape{};
+
+  const char *a_base = nullptr;
+  const char *b_base = nullptr;
+  const char *c_base = nullptr;
+  char *d_base = nullptr;
+  const float *a_scale_inv = nullptr;
+  const float *b_scale_inv = nullptr;
+
+  transformer_engine::DType a_dtype = transformer_engine::DType::kNumTypes;
+  transformer_engine::DType b_dtype = transformer_engine::DType::kNumTypes;
+  transformer_engine::DType c_dtype = transformer_engine::DType::kNumTypes;
+  transformer_engine::DType d_dtype = transformer_engine::DType::kNumTypes;
+
+  MultiTensorGroupGemmInputArgs a_multi_tensor_args{};
+  MultiTensorGroupGemmOutputArgs c_multi_tensor_args{};
+  MultiTensorGroupGemmOutputArgs d_multi_tensor_args{};
+};
+
+inline void set_rocm_grouped_gemm_token_shape(
+    RocmGroupedGemmProblem *problem, const transformer_engine::GroupedTensor *inputB,
+    bool transb) {
+  const bool n_uniform = transb ? inputB->all_same_last_dim() : inputB->all_same_first_dim();
+  const bool k_uniform = transb ? inputB->all_same_first_dim() : inputB->all_same_last_dim();
+  NVTE_CHECK(n_uniform || k_uniform,
+             "ROCm hipBLASLt grouped GEMM requires either N or K to be uniform across groups.");
+  NVTE_CHECK(transb || k_uniform,
+             "ROCm hipBLASLt grouped GEMM supports varying K only when transb=true.");
+
+  problem->varying_k = !k_uniform;
+  const bool tokens_on_first_dim = !transb || problem->varying_k;
+  const size_t token_dim = tokens_on_first_dim ? 0 : 1;
+  problem->total_tokens = static_cast<int64_t>(inputB->logical_shape.data[token_dim]);
+  if (!tokens_on_first_dim && inputB->all_same_last_dim()) {
+    // A uniform last dimension is stored per group, not as a sum.
+    problem->total_tokens *= static_cast<int64_t>(problem->groups);
+  }
+}
+
+inline void execute_rocm_grouped_gemm(
+    const RocmGroupedGemmProblem &problem,
+    const transformer_engine::Tensor *alpha_tensor,
+    const transformer_engine::Tensor *beta_tensor,
+    transformer_engine::Tensor *wspace_cublas, hipStream_t stream) {
+  using namespace transformer_engine;
+
+  const size_t user_args_size =
+      DIVUP(problem.groups * sizeof(hipblaslt_ext::UserArguments), kGroupedGemmAlignment) *
+      kGroupedGemmAlignment;
+  NVTE_CHECK(wspace_cublas != nullptr && wspace_cublas->data.dptr != nullptr,
+             "ROCm hipBLASLt grouped GEMM requires a non-null workspace.");
+  const size_t workspace_size = wspace_cublas->data.shape[0];
+  NVTE_CHECK(workspace_size >= user_args_size,
+             "ROCm hipBLASLt grouped GEMM workspace is too small: expected at least ",
+             user_args_size, " bytes, got ", workspace_size, " bytes.");
+
+  auto *workspace_base = static_cast<char *>(wspace_cublas->data.dptr);
+  auto *device_args = reinterpret_cast<hipblaslt_ext::UserArguments *>(workspace_base);
+  const size_t algo_workspace_size = workspace_size - user_args_size;
+  void *algo_workspace =
+      algo_workspace_size == 0 ? nullptr : workspace_base + user_args_size;
+
+  auto handle = HipblasltGroupedGemmHandleManager::Instance().GetHandle();
+  const hipDataType a_type = get_hipblaslt_grouped_gemm_dtype(problem.a_dtype);
+  const hipDataType b_type = get_hipblaslt_grouped_gemm_dtype(problem.b_dtype);
+  const hipDataType c_type = get_hipblaslt_grouped_gemm_dtype(problem.c_dtype);
+  const hipDataType d_type = get_hipblaslt_grouped_gemm_dtype(problem.d_dtype);
+  hipblaslt_ext::GroupedGemm grouped_gemm(
+      handle, problem.transa ? HIPBLAS_OP_T : HIPBLAS_OP_N,
+      problem.transb ? HIPBLAS_OP_T : HIPBLAS_OP_N, a_type, b_type, c_type, d_type,
+      HIPBLAS_COMPUTE_32F);
+
+  // setProblem reserves the total token extent; UserArguments supplies each group's actual size.
+  std::vector<int64_t> m_vec(problem.groups, problem.heuristic_m);
+  std::vector<int64_t> n_vec(problem.groups, problem.varying_k ? problem.heuristic_n : 1);
+  std::vector<int64_t> k_vec(problem.groups, problem.varying_k ? 1 : problem.heuristic_k);
+  if (problem.varying_k) {
+    k_vec[0] = problem.total_tokens;
+  } else {
+    n_vec[0] = problem.total_tokens;
+  }
+  std::vector<int64_t> batch(problem.groups, 1);
+  std::vector<float> alpha_host(problem.groups, 1.0f);
+  std::vector<float> beta_host(problem.groups, 0.0f);
+  std::vector<hipblaslt_ext::GemmInputs> inputs(problem.groups);
+  std::vector<hipblaslt_ext::GemmEpilogue> epilogues(problem.groups);
+  const bool use_fp8 = is_fp8_dtype(problem.a_dtype);
+  for (size_t i = 0; i < problem.groups; ++i) {
+    void *a_ptr = problem.a_base != nullptr
+                      ? const_cast<char *>(problem.a_base)
+                      : problem.a_multi_tensor_args.data_ptrs[i];
+    void *c_ptr = problem.c_base != nullptr
+                      ? const_cast<char *>(problem.c_base)
+                      : problem.c_multi_tensor_args.data_ptrs[i];
+    void *d_ptr = problem.d_base != nullptr ? problem.d_base
+                                            : problem.d_multi_tensor_args.data_ptrs[i];
+    inputs[i].setA(a_ptr);
+    inputs[i].setB(const_cast<char *>(problem.b_base));
+    inputs[i].setC(c_ptr);
+    inputs[i].setD(d_ptr);
+    inputs[i].setAlpha(&alpha_host[i]);
+    inputs[i].setBeta(&beta_host[i]);
+    if (use_fp8) {
+      const void *a_scale_inv = problem.a_base != nullptr
+                                    ? static_cast<const void *>(problem.a_scale_inv)
+                                    : problem.a_multi_tensor_args.scale_inv_ptrs[i];
+      const void *b_scale_inv = problem.b_scale_inv;
+      epilogues[i].setScalingAType(HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
+      epilogues[i].setScalingBType(HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
+      inputs[i].setScaleA(a_scale_inv);
+      inputs[i].setScaleB(b_scale_inv);
+    }
+  }
+  NVTE_CHECK_HIPBLASLT(
+      grouped_gemm.setProblem(m_vec, n_vec, k_vec, batch, epilogues, inputs));
+
+  hipblaslt_ext::GemmPreference preference;
+  preference.setMaxWorkspaceBytes(algo_workspace_size);
+  const int request_solutions = 1;
+  std::vector<hipblasLtMatmulHeuristicResult_t> heuristicResult;
+  NVTE_CHECK_HIPBLASLT(grouped_gemm.algoGetHeuristic(request_solutions, preference, heuristicResult));
+  NVTE_CHECK(!heuristicResult.empty(),
+             "ROCm hipBLASLt grouped GEMM found no suitable algorithm.");
+  NVTE_CHECK(heuristicResult[0].workspaceSize <= algo_workspace_size,
+             "ROCm grouped GEMM algorithm workspace exceeds provided workspace.");
+
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>((problem.groups + threads - 1) / threads);
+  hipLaunchKernelGGL(
+      build_user_args, dim3(blocks), dim3(threads), 0, stream, problem.groups,
+      device_args, problem.a_shape, problem.b_shape, problem.c_shape,
+      problem.d_shape, problem.a_base, problem.b_base, problem.c_base, problem.d_base,
+      static_cast<const float *>(alpha_tensor->data.dptr),
+      static_cast<const float *>(beta_tensor->data.dptr), problem.a_scale_inv,
+      problem.b_scale_inv, problem.transa, problem.transb,
+      typeToSize(problem.a_dtype), typeToSize(problem.b_dtype),
+      typeToSize(problem.c_dtype), typeToSize(problem.d_dtype), problem.a_multi_tensor_args,
+      problem.c_multi_tensor_args, problem.d_multi_tensor_args);
+  NVTE_CHECK_CUDA(hipGetLastError());
+
+  NVTE_CHECK_HIPBLASLT(
+      grouped_gemm.initialize(heuristicResult[0].algo, algo_workspace, true, stream));
+  NVTE_CHECK_HIPBLASLT(grouped_gemm.run(device_args, stream));
+}
+
+#endif  // __HIP_PLATFORM_AMD__
+
 }  // namespace
 
 size_t nvte_get_grouped_gemm_setup_workspace_size(size_t num_tensors) {
@@ -1581,7 +1937,66 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
                        cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_gemm);
   using namespace transformer_engine;
+#ifdef __HIP_PLATFORM_AMD__
+  // Convert to internal types
+  const GroupedTensor *inputA = convertNVTEGroupedTensorCheck(A);
+  const GroupedTensor *inputB = convertNVTEGroupedTensorCheck(B);
+  const GroupedTensor *inputC_raw = convertNVTEGroupedTensor(C);  // Can be NULL
+  GroupedTensor *outputD = convertNVTEGroupedTensorCheck(D);
+  const Tensor *alpha_tensor = convertNVTETensorCheck(alpha);
+  const Tensor *beta_tensor = convertNVTETensorCheck(beta);
+  Tensor *wspace_cublas = convertNVTETensor(workspace_cublas);
 
+  // Validate
+  const size_t num_tensors =
+      validate_grouped_gemm_inputs(inputA->num_tensors, {inputA, inputB}, alpha_tensor, beta_tensor,
+                                   /*supports_per_group_alpha_beta=*/true);
+  validate_grouped_gemm_outputs(num_tensors, inputA->dtype(), inputB->dtype(),
+                                {inputC_raw, outputD});
+
+  // If C is NULL, use D as C
+  const GroupedTensor *inputC = (inputC_raw != nullptr) ? inputC_raw : outputD;
+
+  static_cast<void>(workspace_setup);
+  static_cast<void>(config);
+
+  const auto A_sel = select_grouped_operand(inputA, static_cast<bool>(transa), /*is_A=*/true);
+  const auto B_sel = select_grouped_operand(inputB, static_cast<bool>(transb), /*is_A=*/false);
+  NVTE_CHECK(A_sel.dptr != nullptr && B_sel.dptr != nullptr,
+             "ROCm hipBLASLt grouped GEMM requires row-wise or column-wise data for A and B.");
+  NVTE_CHECK(inputC->has_data() && outputD->has_data(),
+             "ROCm hipBLASLt grouped GEMM requires row-wise data for C and D.");
+  const bool use_fp8 = validate_rocm_grouped_fp8_types(
+      A_sel.dtype, B_sel.dtype, A_sel.scaling_mode, B_sel.scaling_mode);
+  const auto a_hint = rocm_operand_shape_hint(inputA, A_sel.trans != static_cast<bool>(transa));
+  const auto b_hint = rocm_operand_shape_hint(inputB, B_sel.trans != static_cast<bool>(transb));
+
+  RocmGroupedGemmProblem problem;
+  problem.groups = num_tensors;
+  problem.transa = A_sel.trans;
+  problem.transb = B_sel.trans;
+  problem.heuristic_m = std::max<int64_t>(1, problem.transa ? a_hint.first : a_hint.last);
+  problem.heuristic_n = std::max<int64_t>(1, problem.transb ? b_hint.last : b_hint.first);
+  problem.heuristic_k = std::max<int64_t>(1, problem.transa ? a_hint.last : a_hint.first);
+  set_rocm_grouped_gemm_token_shape(&problem, inputB, static_cast<bool>(transb));
+  problem.a_shape = A_sel.logical_tensor_shape;
+  problem.b_shape = B_sel.logical_tensor_shape;
+  problem.c_shape = TensorShapeInfo::create_shape_info_for_C(inputC, outputD);
+  problem.d_shape = TensorShapeInfo::from_tensor(outputD);
+  problem.a_base = A_sel.dptr;
+  problem.b_base = B_sel.dptr;
+  problem.c_base = static_cast<const char *>(inputC->data.dptr);
+  problem.d_base = static_cast<char *>(outputD->data.dptr);
+  problem.a_dtype = A_sel.dtype;
+  problem.b_dtype = B_sel.dtype;
+  problem.c_dtype = inputC->dtype();
+  problem.d_dtype = outputD->dtype();
+  if (use_fp8) {
+    problem.a_scale_inv = get_rocm_grouped_scale_inv(inputA, A_sel, num_tensors, "A");
+    problem.b_scale_inv = get_rocm_grouped_scale_inv(inputB, B_sel, num_tensors, "B");
+  }
+  execute_rocm_grouped_gemm(problem, alpha_tensor, beta_tensor, wspace_cublas, stream);
+#else
   // Grouped GEMM requires Blackwell (SM10x and SM110) with cuBLAS 13.3+,
   // or Hopper (SM90) with cuBLAS 13.4+.
   check_grouped_gemm_requirements("nvte_grouped_gemm");
@@ -1656,6 +2071,7 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
   gemm_config.sm_count = config_.sm_count;
   execute_grouped_gemm(workspace.setup_workspace, A_sel, B_sel, outputD->dtype(), num_tensors,
                        gemm_config, workspace.cublas_workspace_ptr, stream);
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num_a_tensors,
@@ -1666,6 +2082,88 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
                                             NVTEGroupedMatmulConfig config, cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_gemm_with_discrete_inputA);
   using namespace transformer_engine;
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_CHECK(A_list != nullptr, "Grouped GEMM: A_list is null.");
+  NVTE_CHECK(num_a_tensors > 0, "Grouped GEMM: num_a_tensors must be > 0.");
+
+  const GroupedTensor *inputB = convertNVTEGroupedTensorCheck(B);
+  const GroupedTensor *inputC_raw = convertNVTEGroupedTensor(C);  // Can be NULL
+  GroupedTensor *outputD = convertNVTEGroupedTensorCheck(D);
+  const Tensor *alpha_tensor = convertNVTETensorCheck(alpha);
+  const Tensor *beta_tensor = convertNVTETensorCheck(beta);
+  Tensor *wspace_cublas = convertNVTETensor(workspace_cublas);
+
+  const size_t num_tensors =
+      validate_grouped_gemm_inputs(num_a_tensors, {inputB}, alpha_tensor, beta_tensor,
+                                   /*supports_per_group_alpha_beta=*/true);
+  const GroupedTensor *inputC = inputC_raw != nullptr ? inputC_raw : outputD;
+
+  static_cast<void>(workspace_setup);
+  static_cast<void>(config);
+
+  const auto A_list_info =
+      validate_grouped_gemm_multi_inputA_list(A_list, num_a_tensors, num_tensors, "A");
+  NVTE_CHECK(inputC->has_data() && outputD->has_data(),
+             "ROCm hipBLASLt grouped GEMM requires row-wise data for C and D.");
+  const auto B_sel = select_grouped_operand(inputB, static_cast<bool>(transb), /*is_A=*/false);
+  const DType a_rep_dtype = A_list_info.all_row ? A_list_info.row_dtype : A_list_info.col_dtype;
+  const bool a_is_fp8 = is_fp8_dtype(a_rep_dtype);
+  const auto choice = choose_grouped_operand_storage(
+      static_cast<bool>(transa), /*is_A=*/true, /*mxfp8=*/false, a_is_fp8,
+      /*nvfp4=*/false, /*fp8_block=*/is_fp8_block_scaling(A_list_info.scaling_mode),
+      /*non_tn_fp8_ok=*/true, A_list_info.all_row, A_list_info.all_col, "A");
+  const DType a_dtype = choice.use_rowwise ? A_list_info.row_dtype : A_list_info.col_dtype;
+  NVTE_CHECK(a_dtype == DType::kBFloat16 || a_dtype == DType::kFloat16 ||
+                 is_fp8_dtype(a_dtype),
+             "ROCm hipBLASLt grouped GEMM A_list must be BF16, FP16, or FP8.");
+  validate_grouped_gemm_outputs(num_tensors, a_dtype, inputB->dtype(),
+                                {inputC_raw, outputD});
+  const bool use_fp8 = validate_rocm_grouped_fp8_types(
+      a_dtype, B_sel.dtype, A_list_info.scaling_mode, B_sel.scaling_mode);
+  if (use_fp8) {
+    for (size_t i = 0; i < num_tensors; ++i) {
+      const Tensor *a_tensor = convertNVTETensorCheck(A_list[i]);
+      const SimpleTensor &scale_inv =
+          choice.use_rowwise ? a_tensor->scale_inv : a_tensor->columnwise_scale_inv;
+      NVTE_CHECK(scale_inv.dptr != nullptr && scale_inv.dtype == DType::kFloat32 &&
+                     scale_inv.numel() == 1,
+                 "ROCm hipBLASLt grouped GEMM requires one FP32 scale_inv for A_list tensor ",
+                 i, " in the selected layout.");
+    }
+  }
+
+  int64_t avg_a_first = 0;
+  int64_t avg_a_last = 0;
+  const MultiTensorGroupGemmInputArgs a_multi_tensor_args =
+      build_grouped_gemm_multi_inputA_args(A_list, num_a_tensors, choice.use_rowwise,
+                                           choice.storage_transposed, &avg_a_first,
+                                           &avg_a_last, "A");
+  const auto b_hint = rocm_operand_shape_hint(inputB, B_sel.trans != static_cast<bool>(transb));
+
+  RocmGroupedGemmProblem problem;
+  problem.groups = num_tensors;
+  problem.transa = choice.trans;
+  problem.transb = B_sel.trans;
+  problem.heuristic_m = std::max<int64_t>(1, problem.transa ? avg_a_first : avg_a_last);
+  problem.heuristic_n = std::max<int64_t>(1, problem.transb ? b_hint.last : b_hint.first);
+  problem.heuristic_k = std::max<int64_t>(1, problem.transa ? avg_a_last : avg_a_first);
+  set_rocm_grouped_gemm_token_shape(&problem, inputB, static_cast<bool>(transb));
+  problem.b_shape = B_sel.logical_tensor_shape;
+  problem.c_shape = TensorShapeInfo::create_shape_info_for_C(inputC, outputD);
+  problem.d_shape = TensorShapeInfo::from_tensor(outputD);
+  problem.b_base = B_sel.dptr;
+  problem.c_base = static_cast<const char *>(inputC->data.dptr);
+  problem.d_base = static_cast<char *>(outputD->data.dptr);
+  problem.a_dtype = a_dtype;
+  problem.b_dtype = B_sel.dtype;
+  problem.c_dtype = inputC->dtype();
+  problem.d_dtype = outputD->dtype();
+  problem.a_multi_tensor_args = a_multi_tensor_args;
+  if (use_fp8) {
+    problem.b_scale_inv = get_rocm_grouped_scale_inv(inputB, B_sel, num_tensors, "B");
+  }
+  execute_rocm_grouped_gemm(problem, alpha_tensor, beta_tensor, wspace_cublas, stream);
+#else
 
   // Grouped GEMM requires Blackwell (SM10x and SM110) with cuBLAS 13.3+,
   // or Hopper (SM90) with cuBLAS 13.4+.
@@ -1805,6 +2303,7 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
   gemm_config.sm_count = config_.sm_count;
   execute_grouped_gemm(workspace.setup_workspace, A_sel, B_sel, outputD->dtype(), num_tensors,
                        gemm_config, workspace.cublas_workspace_ptr, stream);
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
@@ -1816,6 +2315,80 @@ void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
                                          NVTEGroupedMatmulConfig config, cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_gemm_with_discrete_out);
   using namespace transformer_engine;
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_CHECK(D_list != nullptr, "Grouped GEMM: D_list is null.");
+  NVTE_CHECK(num_d_tensors > 0, "Grouped GEMM: num_d_tensors must be > 0.");
+  if (num_c_tensors > 0) {
+    NVTE_CHECK(C_list != nullptr, "Grouped GEMM: C_list is null but num_c_tensors > 0.");
+  }
+
+  const GroupedTensor *inputA = convertNVTEGroupedTensorCheck(A);
+  const GroupedTensor *inputB = convertNVTEGroupedTensorCheck(B);
+  const Tensor *alpha_tensor = convertNVTETensorCheck(alpha);
+  const Tensor *beta_tensor = convertNVTETensorCheck(beta);
+  Tensor *wspace_cublas = convertNVTETensor(workspace_cublas);
+
+  const Tensor *d0 = convertNVTETensorCheck(D_list[0]);
+  const DType d_dtype = d0->dtype();
+  const size_t num_tensors = validate_grouped_gemm_inputs(
+      inputA->num_tensors, {inputA, inputB}, alpha_tensor, beta_tensor,
+      /*supports_per_group_alpha_beta=*/true);
+
+  NVTE_CHECK(num_d_tensors == num_tensors, "Grouped GEMM: D_list must have num_tensors (",
+             num_tensors, ") entries, got ", num_d_tensors);
+  if (num_c_tensors > 0) {
+    NVTE_CHECK(num_c_tensors == num_tensors, "Grouped GEMM: C_list must have num_tensors (",
+               num_tensors, ") entries, got ", num_c_tensors);
+  }
+
+  validate_grouped_gemm_output_dtype(inputA->dtype(), inputB->dtype(), d_dtype, "D");
+  const MultiTensorGroupGemmOutputArgs d_multi_tensor_args =
+      build_grouped_gemm_multi_out_args(D_list, num_d_tensors, num_tensors, d_dtype, "D");
+  MultiTensorGroupGemmOutputArgs c_multi_tensor_args =
+      build_grouped_gemm_multi_out_args(C_list, num_c_tensors, num_tensors, d_dtype, "C");
+  if (num_c_tensors == 0) c_multi_tensor_args = d_multi_tensor_args;
+
+  static_cast<void>(workspace_setup);
+  static_cast<void>(config);
+
+  const auto A_sel = select_grouped_operand(inputA, static_cast<bool>(transa), /*is_A=*/true);
+  const auto B_sel = select_grouped_operand(inputB, static_cast<bool>(transb), /*is_A=*/false);
+  NVTE_CHECK(A_sel.dptr != nullptr && B_sel.dptr != nullptr,
+             "ROCm hipBLASLt grouped GEMM requires row-wise or column-wise data for A and B.");
+  const bool use_fp8 = validate_rocm_grouped_fp8_types(
+      A_sel.dtype, B_sel.dtype, A_sel.scaling_mode, B_sel.scaling_mode);
+  for (size_t i = 0; i < num_tensors; ++i) {
+    NVTE_CHECK(c_multi_tensor_args.cols[i] == d_multi_tensor_args.cols[i] &&
+                   c_multi_tensor_args.rows[i] == d_multi_tensor_args.rows[i],
+               "Grouped GEMM: C_list and D_list tensor ", i, " shapes must match.");
+  }
+  const auto a_hint = rocm_operand_shape_hint(inputA, A_sel.trans != static_cast<bool>(transa));
+  const auto b_hint = rocm_operand_shape_hint(inputB, B_sel.trans != static_cast<bool>(transb));
+
+  RocmGroupedGemmProblem problem;
+  problem.groups = num_tensors;
+  problem.transa = A_sel.trans;
+  problem.transb = B_sel.trans;
+  problem.heuristic_m = std::max<int64_t>(1, problem.transa ? a_hint.first : a_hint.last);
+  problem.heuristic_n = std::max<int64_t>(1, problem.transb ? b_hint.last : b_hint.first);
+  problem.heuristic_k = std::max<int64_t>(1, problem.transa ? a_hint.last : a_hint.first);
+  set_rocm_grouped_gemm_token_shape(&problem, inputB, static_cast<bool>(transb));
+  problem.a_shape = A_sel.logical_tensor_shape;
+  problem.b_shape = B_sel.logical_tensor_shape;
+  problem.a_base = A_sel.dptr;
+  problem.b_base = B_sel.dptr;
+  problem.a_dtype = A_sel.dtype;
+  problem.b_dtype = B_sel.dtype;
+  problem.c_dtype = d_dtype;
+  problem.d_dtype = d_dtype;
+  if (use_fp8) {
+    problem.a_scale_inv = get_rocm_grouped_scale_inv(inputA, A_sel, num_tensors, "A");
+    problem.b_scale_inv = get_rocm_grouped_scale_inv(inputB, B_sel, num_tensors, "B");
+  }
+  problem.c_multi_tensor_args = c_multi_tensor_args;
+  problem.d_multi_tensor_args = d_multi_tensor_args;
+  execute_rocm_grouped_gemm(problem, alpha_tensor, beta_tensor, wspace_cublas, stream);
+#else
 
   // Grouped GEMM requires Blackwell (SM10x and SM110) with cuBLAS 13.3+,
   // or Hopper (SM90) with cuBLAS 13.4+.
@@ -1897,6 +2470,7 @@ void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
   gemm_config.sm_count = config_.sm_count;
   execute_grouped_gemm(workspace.setup_workspace, A_sel, B_sel, d_dtype, num_tensors, gemm_config,
                        workspace.cublas_workspace_ptr, stream);
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 namespace {

@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Enums for e2e transformer"""
 import enum
@@ -175,3 +180,25 @@ dist_group_type = torch.distributed.ProcessGroup
 MXFP8_BLOCK_SCALING_SIZE = 32
 
 NVFP4_BLOCK_SCALING_SIZE = 16
+MXFP4_BLOCK_SCALING_SIZE = 32
+
+
+def fp4_block_scaling_size() -> int:
+    """Return FP4 block scaling size: MXFP4 (32) on supported ROCm arch, NVFP4 (16) on CUDA."""
+    import torch
+
+    if hasattr(torch.version, "hip") and torch.version.hip is not None:
+        from .utils import is_gfx92a, is_gfx946
+
+        if is_gfx92a() or is_gfx946():
+            return MXFP4_BLOCK_SCALING_SIZE
+    return NVFP4_BLOCK_SCALING_SIZE
+
+
+def uses_standard_mxfp4() -> bool:
+    """Return whether the current platform uses standard MXFP4 (E8M0, block=32).
+
+    On gfx92a/gfx946 HIP builds with ``MXFP4_TYPE_SUPPORTED``, the NVFP4BlockScaling
+    recipe dispatches to the native MXFP4 pass instead of the NVFP4 E4M3/block=16 path.
+    """
+    return fp4_block_scaling_size() == MXFP4_BLOCK_SCALING_SIZE

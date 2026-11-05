@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import random
 import contextlib
@@ -8,6 +10,7 @@ import pytest
 import os
 import copy
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from typing import Optional, List
 from transformer_engine.pytorch.cpu_offload import (
     get_cpu_offload_context,
@@ -774,6 +777,12 @@ class TestTELayers:
             pytest.skip(
                 "Fused attention + cuda graphs is temporarily broken, not because of cpu offloading"
             )
+        if (
+            IS_HIP_EXTENSION
+            and backend == "FusedAttention"
+            and layer_type in ["multihead_attention", "transformer_layer"]
+        ):
+            pytest.skip("Fused attention backend is not available for this config on HIP")
 
         os.environ["NVTE_FLASH_ATTN"] = "0"
         os.environ["NVTE_FUSED_ATTN"] = "0"

@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <transformer_engine/transformer_engine.h>
@@ -34,7 +39,9 @@ size_t typeToNumBits(const DType type) {
 }
 
 size_t typeToSize(const DType type) {
+#if FP4_TYPE_SUPPORTED
   NVTE_CHECK(type != DType::kFloat4E2M1, "typeToSize() Does not support FP4 data type.");
+#endif
   return typeToNumBits(type) / 8;
 }
 
@@ -68,6 +75,7 @@ void CheckNoopTensor(const Tensor &t, std::string_view name) {
 void CheckScaleTensorShape(const Tensor &t, std::string_view name) {
   NVTE_CHECK(t.scaling_mode != NVTE_INVALID_SCALING, "Invalid scaling mode!");
   if (is_tensor_scaling(t.scaling_mode)) {
+#ifndef __HIP_PLATFORM_AMD__
     if (is_fp8_dtype(t.dtype())) {
       // FP8 tensor with tensor scaling
       if (t.has_data()) {
@@ -93,6 +101,34 @@ void CheckScaleTensorShape(const Tensor &t, std::string_view name) {
                    t.columnwise_scale_inv.shape, ")");
       }
     }
+#else
+    if (is_fp8_dtype(t.dtype())) {
+      // FP8 tensor with tensor scaling
+      if (t.has_data()) {
+        NVTE_CHECK(t.scale_inv.numel() == 1, "Tensor \"", name,
+                   "\" has invalid scale_inv shape (expected 1 entry, got ", t.scale_inv.shape,
+                   ")");
+      }
+      if (t.has_columnwise_data()) {
+        NVTE_CHECK(t.columnwise_scale_inv.numel() == 1, "Tensor \"", name,
+                   "\" has invalid columnwise_scale_inv shape (expected 1 entry, got ",
+                   t.columnwise_scale_inv.shape, ")");
+      }
+    } else {
+      // High-precision tensor
+      if (t.has_data()) {
+        NVTE_CHECK(t.scale_inv.numel() == 0, "Tensor \"", name,
+                   "\" has invalid scale_inv shape (expected 0 entries, got ", t.scale_inv.shape,
+                   ")");
+      }
+      if (t.has_columnwise_data()) {
+        NVTE_CHECK(t.columnwise_scale_inv.numel() == 0, "Tensor \"", name,
+                   "\" has invalid columnwise_scale_inv shape (expected 0 entries, got ",
+                   t.columnwise_scale_inv.shape, ")");
+      }
+    }
+#endif
+
   } else {
     if (t.scaling_mode == NVTE_MXFP8_1D_SCALING) {
       // Need (4, 128) alignment even for e8 scaling factor
@@ -118,6 +154,11 @@ void CheckScaleTensorShape(const Tensor &t, std::string_view name) {
                    t.columnwise_scale_inv.shape, ")");
       }
     } else if (t.scaling_mode == NVTE_NVFP4_1D_SCALING) {
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+      constexpr size_t fp4_block_size = 32;
+#else
+      constexpr size_t fp4_block_size = 16;
+#endif
       const auto [first_dim, last_dim] = t.flat_2d_dims();
 
       if (t.has_data()) {
@@ -170,21 +211,28 @@ void CheckInputTensor(const Tensor &t, std::string_view name, bool check_scale_i
   } else if (is_fp4_dtype(type)) {
     // TODO(ksivaman): Fix this to check for amaxes and other details.
     // For now only needed for swizzle.
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    const DType fp4_scale_dtype = DType::kFloat8E8M0;
+#else
+    const DType fp4_scale_dtype = DType::kFloat8E4M3;
+#endif
     if (t.has_data()) {
       NVTE_CHECK(t.scale_inv.has_data(), "FP4 scaling factor input ", name,
                  "_scale_inverse must be allocated");
-      NVTE_CHECK(t.scale_inv.dtype == DType::kFloat8E4M3, "FP4 scaling factor input ", name,
+      NVTE_CHECK(t.scale_inv.dtype == fp4_scale_dtype, "FP4 scaling factor input ", name,
                  "_scale_inverse has invalid dtype "
-                 "(expected DType::kFloat8E4M3, got ",
+                 "(expected ",
+                 to_string(fp4_scale_dtype), ", got ",
                  to_string(t.scale_inv.dtype), ")");
     }
     if (t.has_columnwise_data()) {
       NVTE_CHECK(t.columnwise_scale_inv.has_data(), "FP4 scaling factor input ", name,
                  "_columnwise_scale_inverse must be allocated");
-      NVTE_CHECK(t.columnwise_scale_inv.dtype == DType::kFloat8E4M3, "FP8 scaling factor input ",
+      NVTE_CHECK(t.columnwise_scale_inv.dtype == fp4_scale_dtype, "FP4 scaling factor input ",
                  name,
                  "_columnwise_scale_inverse has invalid dtype "
-                 "(expected DType::kFloat8E4M3, got ",
+                 "(expected ",
+                 to_string(fp4_scale_dtype), ", got ",
                  to_string(t.columnwise_scale_inv.dtype), ")");
     }
   } else {
@@ -231,21 +279,28 @@ void CheckOutputTensor(const Tensor &t, std::string_view name, bool allow_empty)
     }
   } else if (is_fp4_dtype(type)) {
     // FP4 output needs to have the scale_inv
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    const DType fp4_scale_dtype = DType::kFloat8E8M0;
+#else
+    const DType fp4_scale_dtype = DType::kFloat8E4M3;
+#endif
     if (t.has_data()) {
       NVTE_CHECK(t.scale_inv.has_data(), "FP4 scaling factor output ", name,
                  "_scale_inverse must be allocated");
-      NVTE_CHECK(t.scale_inv.dtype == DType::kFloat8E4M3, "FP4 scaling factor output ", name,
+      NVTE_CHECK(t.scale_inv.dtype == fp4_scale_dtype, "FP4 scaling factor output ", name,
                  "_scale_inverse has invalid dtype "
-                 "(expected Float8E4M3, got ",
+                 "(expected ",
+                 to_string(fp4_scale_dtype), ", got ",
                  to_string(t.scale_inv.dtype), ")");
     }
     if (t.has_columnwise_data()) {
       NVTE_CHECK(t.columnwise_scale_inv.has_data(), "FP4 scaling factor output ", name,
                  "_columnwise_scale_inverse must be allocated");
-      NVTE_CHECK(t.columnwise_scale_inv.dtype == DType::kFloat8E4M3, "FP4 scaling factor output ",
+      NVTE_CHECK(t.columnwise_scale_inv.dtype == fp4_scale_dtype, "FP4 scaling factor output ",
                  name,
                  "_columnwise_scale_inverse has invalid dtype "
-                 "(expected Float8E4M3, got ",
+                 "(expected ",
+                 to_string(fp4_scale_dtype), ", got ",
                  to_string(t.columnwise_scale_inv.dtype), ")");
     }
   } else {
@@ -659,6 +714,12 @@ NVTEDType nvte_tensor_type(const NVTETensor tensor) {
   return static_cast<NVTEDType>(t->dtype());
 }
 
+// Because of a HIP compiler bug, we need to disable optimizations here
+// when compiling for AMD GPUs while test_float8blockwisetensor.py.
+// Todo: remove this once the HIP compiler bug is fixed.
+#ifdef __HIP_PLATFORM_AMD__
+#pragma clang optimize off
+#endif
 NVTEShape nvte_make_shape(const size_t *data, size_t ndim) {
   NVTEShape ret;
   if (ndim == 0) {
@@ -676,6 +737,12 @@ NVTEShape nvte_make_shape(const size_t *data, size_t ndim) {
   ret.ndim = ndim;
   return ret;
 }
+// Because of a HIP compiler bug, we need to disable optimizations here
+// when compiling for AMD GPUs while test_float8blockwisetensor.py.
+// Todo: remove this once the HIP compiler bug is fixed.
+#ifdef __HIP_PLATFORM_AMD__
+#pragma clang optimize on
+#endif
 
 NVTEShape nvte_tensor_shape(const NVTETensor tensor) {
   auto *t = transformer_engine::convertNVTETensor(tensor);
@@ -1189,6 +1256,9 @@ void nvte_destroy_quantization_config(NVTEQuantizationConfig config) {
 }
 
 int nvte_is_non_tn_fp8_gemm_supported() {
+#if USE_ROCM
+  return true;
+#else
   int num_devices = transformer_engine::cuda::num_devices();
   static std::vector<int> cache(num_devices, -1);
   static std::vector<std::once_flag> flags(num_devices);
@@ -1201,6 +1271,7 @@ int nvte_is_non_tn_fp8_gemm_supported() {
                        deviceComputeCapability >= 130;
   });
   return cache[device_id];
+#endif
 }
 
 // Grouped Tensor C API implementations

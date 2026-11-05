@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Mixin class holding data specific for Float8BlockwiseQTensor"""
 
@@ -11,6 +13,7 @@ from typing import Annotated, Optional, Dict, Any, Tuple, Union
 import torch
 
 import transformer_engine_torch as tex
+from transformer_engine.pytorch.quantization import blockwise_fp8_block_len
 
 from ...quantized_tensor import InnerTensor, QuantizedTensorStorage, Quantizer
 from .._quantization_helpers import safe_quantized_repr
@@ -246,7 +249,7 @@ class Float8BlockwiseQTensorStorage(QuantizedTensorStorage):
     def _dequantize_vectorwise(self, *, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         if dtype is None:
             dtype = self._dtype
-        block_len = 128
+        block_len = blockwise_fp8_block_len
 
         q_M, q_K = 1, 1
         if self._rowwise_data is not None:

@@ -1,13 +1,15 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import dataclasses
 import math
 import torch
 from typing import Optional, Protocol, Tuple
 from references.quantize_scale_calc import scale_from_amax_tensor
-
+from transformer_engine.pytorch.fp8 import blockwise_fp8_block_len
 
 @dataclasses.dataclass()
 class QuantizeResult:
@@ -259,7 +261,7 @@ class BlockwiseQuantizerReference:
         return_transpose: bool = False,
         eps: float = 0.0,
         pow_2_scales: bool = False,
-        quant_tile_shape: Tuple[int, int] = (128, 128),
+        quant_tile_shape: Tuple[int, int] = (blockwise_fp8_block_len, blockwise_fp8_block_len),
         munge_scale_shapes: bool = True,
     ) -> QuantizeResult:
         # sanity checks
@@ -275,7 +277,7 @@ class BlockwiseQuantizerReference:
             torch.float8_e5m2,
         ), "Unsupported quant dtype."
 
-        assert quant_tile_shape in ((1, 128), (128, 128))
+        assert quant_tile_shape in ((1, blockwise_fp8_block_len), (blockwise_fp8_block_len, blockwise_fp8_block_len))
         if quant_tile_shape[0] == 1:
             # Quantize row-wise
             result = self._quantize_vector_tiling(

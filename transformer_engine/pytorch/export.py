@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Export utilities for TransformerEngine"""
 
@@ -55,8 +57,8 @@ def assert_warmed_up(module: torch.nn.Module) -> None:
         " same recipe before exporting."
     )
 
-
-if TORCH_MAJOR == 2 and TORCH_MINOR >= 4 or TORCH_MAJOR > 2:
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
+if (TORCH_MAJOR == 2 and TORCH_MINOR >= 4 or TORCH_MAJOR > 2) and not IS_HIP_EXTENSION:
     # pylint: disable=unused-import
     from .onnx_extensions import (
         torch_onnx_gemm_inf_op,

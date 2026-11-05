@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "cudnn_utils.h"
@@ -11,6 +13,7 @@
 
 namespace transformer_engine {
 
+#ifndef USE_ROCM
 // get cuDNN data type
 cudnnDataType_t get_cudnn_dtype(const transformer_engine::DType t) {
   using namespace transformer_engine;
@@ -64,6 +67,7 @@ namespace detail {
 void CreateCuDNNHandle(cudnnHandle_t* handle) { NVTE_CHECK_CUDNN(cudnnCreate(handle)); }
 
 }  // namespace detail
+#endif
 
 }  // namespace transformer_engine
 

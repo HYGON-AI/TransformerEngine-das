@@ -1,16 +1,23 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Tests for distributed Newton-Schulz matrix orthogonalization."""
 
 import mmap
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from transformer_engine.common import _get_shared_object_file
 
 if torch.cuda.device_count() < 2:
@@ -37,6 +44,15 @@ pytestmark = pytest.mark.skipif(
 TEST_ROOT = Path(__file__).parent.resolve()
 NUM_PROCS = torch.cuda.device_count()
 LAUNCH_CMD = ["torchrun", f"--nproc_per_node={NUM_PROCS}"]
+if IS_HIP_EXTENSION:
+    LAUNCH_CMD = [
+        "mpirun",
+        "-np",
+        str(NUM_PROCS),
+        "--oversubscribe",
+        "--allow-run-as-root",
+        str(Path(sys.executable).resolve()),
+    ]
 ORTHOGONALITY_SHAPES = [
     (NUM_PROCS * 64, NUM_PROCS * 64),
     (NUM_PROCS * 64, NUM_PROCS * 96),

@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """LayerNormMLP API"""
 import os
@@ -13,6 +18,7 @@ from operator import mul as multiply_op
 import torch
 from torch.nn.parameter import Parameter
 from torch.nn import init
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine_torch as tex
 
@@ -63,7 +69,7 @@ from ..distributed import (
     _get_cuda_rng_state,
     _set_cuda_rng_state,
 )
-from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, dist_group_type
+from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, dist_group_type, uses_standard_mxfp4
 from ..jit import no_torch_dynamo
 from ..graph import is_graph_capturing
 from ..tensor.float8_tensor import Float8Tensor
@@ -95,6 +101,14 @@ from ..cpp_extensions import (
 )
 from ..export import is_in_onnx_export_mode, assert_warmed_up
 from ...debug.pytorch.debug_state import TEDebugState
+
+enable_lightop = os.getenv("NVTE_USE_LIGHTOP", "false").strip().lower() in ["true", "1"]
+if enable_lightop:
+    try:
+        from lightop import rmsnorm_forward, rmsnorm_backward
+        enable_lightop = True
+    except ImportError:
+        enable_lightop = False
 
 __all__ = ["LayerNormMLP"]
 
@@ -1403,6 +1417,14 @@ class _LayerNormMLP(torch.autograd.Function):
                 # Choose whether to call wgrad GEMM now or delay
                 if ctx.wgrad_store is not None and ctx.wgrad_store.delay_wgrad_compute():
                     ctx.wgrad_store.put([act_out, grad_output], fc2_wgrad_gemm)
+                    # overlap_grad_reduce, dongcl
+                    if int(os.getenv("NVTE_OVERLAP_GRAD_REDUCE", "0")):
+                        fc2_wgrad = torch.empty(
+                            origin_fc2_weight.shape,
+                            dtype=origin_fc2_weight.dtype,
+                            device=torch.cuda.current_device(),
+                            requires_grad=False,
+                        )
                 else:
 
                     # Call wgrad GEMM now
@@ -1691,6 +1713,16 @@ class _LayerNormMLP(torch.autograd.Function):
                             "with Userbuffers (tensor-parallel communication overlapping)"
                         )
                     ctx.wgrad_store.put([ln_out_total, dact], fc1_wgrad_gemm)
+                    # overlap_grad_reduce, dongcl
+                    if int(os.getenv("NVTE_OVERLAP_GRAD_REDUCE", "0")):
+                        fc1_wgrad = torch.empty(
+                            origin_fc1_weight.shape,
+                            dtype=origin_fc1_weight.dtype,
+                            device=torch.cuda.current_device(),
+                            requires_grad=False,
+                        )
+                    else:
+                        fc1_wgrad = None
                     if fuse_gemm_and_bias_fc1_wgrad:
                         fc1_bias_grad = None
                 else:
@@ -1745,14 +1777,17 @@ class _LayerNormMLP(torch.autograd.Function):
                     ctx.zero_centered_gamma,
                 )
             elif ctx.normalization == "RMSNorm":
-                dgrad, dgamma = tex.rmsnorm_bwd(
-                    dgrad,
-                    inputmat,
-                    rsigma,
-                    ln_weight,
-                    ctx.bwd_ln_sm_margin,
-                    ctx.zero_centered_gamma,
-                )
+                if enable_lightop and (rsigma.dtype is torch.bfloat16 or rsigma.dtype is torch.float16):
+                    dgrad, dgamma = rmsnorm_backward(dgrad, inputmat, rsigma, ln_weight)
+                else:
+                    dgrad, dgamma = tex.rmsnorm_bwd(
+                        dgrad,
+                        inputmat,
+                        rsigma,
+                        ln_weight,
+                        ctx.bwd_ln_sm_margin,
+                        ctx.zero_centered_gamma,
+                    )
                 dbeta = None
         clear_tensor_data(mu, rsigma)
 
@@ -2358,7 +2393,8 @@ class LayerNormMLP(TransformerEngineBaseModule):
                     fc2_weight = fc2_weight.dequantize()
 
             # Disable bias_gelu_nvfusion for determinism checkpointing in non-reentrant mode
-            if self.bias_gelu_nvfusion and not use_reentrant_activation_recompute():
+            if ( not IS_HIP_EXTENSION
+                and self.bias_gelu_nvfusion and not use_reentrant_activation_recompute() ):
                 self.fast_setattr("bias_gelu_nvfusion", False)
 
             if is_grad_enabled:

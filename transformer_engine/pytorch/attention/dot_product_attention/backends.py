@@ -1,9 +1,14 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Attention Backends."""
-
+import ctypes
 from contextlib import nullcontext
 from importlib.metadata import version as get_pkg_version
 from importlib.metadata import PackageNotFoundError
@@ -15,6 +20,7 @@ from packaging.version import Version as PkgVersion
 
 import torch
 import torch.nn.functional as F
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.utils import (
     get_device_compute_capability,
@@ -106,7 +112,16 @@ else:
         fa_utils.is_installed = True
 
     if fa_utils.is_installed:
-        from flash_attn_2_cuda import varlen_bwd as flash_attn_cuda_bwd
+        if IS_HIP_EXTENSION:
+            # FlashAttention enables CPU FTZ/DAZ while loading; preserve the caller's FP state.
+            libc = ctypes.CDLL(None)
+            fenv = ctypes.create_string_buffer(128)
+            libc.fegetenv(ctypes.byref(fenv))
+        try:
+            from flash_attn_2_cuda import varlen_bwd as flash_attn_cuda_bwd
+        finally:
+            if IS_HIP_EXTENSION:
+                libc.fesetenv(ctypes.byref(fenv))
         from flash_attn.flash_attn_interface import flash_attn_func, flash_attn_varlen_func
         from flash_attn.flash_attn_interface import _flash_attn_forward as _flash_attn_fwd
         from flash_attn.flash_attn_interface import _flash_attn_backward as _flash_attn_bwd
@@ -121,7 +136,7 @@ else:
         fa_utils.set_flash_attention_version()
     elif (
         torch.cuda.is_available()
-        and get_device_compute_capability() >= (8, 0)
+        and (IS_HIP_EXTENSION or get_device_compute_capability() >= (8, 0))
         and dpa_utils._NVTE_FLASH_ATTN
     ):
         attn_log.fa_logger.warning(
@@ -136,29 +151,29 @@ else:
             ),
             fa_utils.version,
         )
-
+if not IS_HIP_EXTENSION:
 # Try to import Flash Attention v3
-try:
-    fa_utils.fa3_version = PkgVersion(PkgVersion(get_pkg_version("flash-attn-3")).public)
-except PackageNotFoundError:
-    flash_attn_func_v3 = None
-    flash_attn_varlen_func_v3 = None
-    flash_attn_with_kvcache_v3 = None
-    _flash_attn_fwd_v3 = None
-    _flash_attn_bwd_v3 = None
-    # pass  # only print warning if use_flash_attention_3 = True in get_attention_backend
-else:
-    from flash_attn_interface import flash_attn_func as flash_attn_func_v3
-    from flash_attn_interface import (
-        flash_attn_varlen_func as flash_attn_varlen_func_v3,
-    )
-    from flash_attn_interface import (
-        flash_attn_with_kvcache as flash_attn_with_kvcache_v3,
-    )
-    from flash_attn_interface import _flash_attn_forward as _flash_attn_fwd_v3
-    from flash_attn_interface import _flash_attn_backward as _flash_attn_bwd_v3
+    try:
+        fa_utils.fa3_version = PkgVersion(PkgVersion(get_pkg_version("flash-attn-3")).public)
+    except PackageNotFoundError:
+        flash_attn_func_v3 = None
+        flash_attn_varlen_func_v3 = None
+        flash_attn_with_kvcache_v3 = None
+        _flash_attn_fwd_v3 = None
+        _flash_attn_bwd_v3 = None
+        # pass  # only print warning if use_flash_attention_3 = True in get_attention_backend
+    else:
+        from flash_attn_interface import flash_attn_func as flash_attn_func_v3
+        from flash_attn_interface import (
+            flash_attn_varlen_func as flash_attn_varlen_func_v3,
+        )
+        from flash_attn_interface import (
+            flash_attn_with_kvcache as flash_attn_with_kvcache_v3,
+        )
+        from flash_attn_interface import _flash_attn_forward as _flash_attn_fwd_v3
+        from flash_attn_interface import _flash_attn_backward as _flash_attn_bwd_v3
 
-    fa_utils.set_flash_attention_3_params()
+        fa_utils.set_flash_attention_3_params()
 
 # Try to import Flash Attention v4
 try:
@@ -813,6 +828,28 @@ class _PrepareQKVForFA(torch.autograd.Function):
         return dq, dk, dv
 
 
+class _EnsureContiguousGradForFA(torch.autograd.Function):
+    """Ensure that FlashAttention receives a contiguous last dimension in backward."""
+
+    @staticmethod
+    def forward(
+        _ctx: torch.autograd.function.FunctionCtx,  # unused
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        # pylint: disable=missing-function-docstring
+        return output
+
+    @staticmethod
+    def backward(
+        _ctx: torch.autograd.function.FunctionCtx,  # unused
+        dout: torch.Tensor,
+    ) -> torch.Tensor:
+        # pylint: disable=missing-function-docstring
+        if dout.stride(-1) != 1:
+            dout = dout.contiguous()
+        return dout
+
+
 class FlashAttention(torch.nn.Module):
     """Dot product attention, using HazyResearch flash-attn package:
     https://github.com/Dao-AILab/flash-attention
@@ -1154,6 +1191,22 @@ class FlashAttention(torch.nn.Module):
                     else:
                         func = flash_attn_with_kvcache_v3  # pylint: disable=possibly-used-before-assignment
                     if not use_flash_attn_4 and (not use_flash_attn_3 or inference_params is None):
+                        if IS_HIP_EXTENSION and inference_params is not None:
+                            if inference_params.is_paged:
+                                key_layer, value_layer = inference_params.convert_paged_to_nonpaged(
+                                    self.layer_number
+                                )
+                            kv_tokens = key_layer.shape[0] * key_layer.shape[1]
+                            key_layer = tex.convert_bshd_to_thd(
+                                key_layer,
+                                cu_seqlens_kv,
+                                kv_tokens,
+                            )
+                            value_layer = tex.convert_bshd_to_thd(
+                                value_layer,
+                                cu_seqlens_kv,
+                                kv_tokens,
+                            )
                         fa_optional_forward_args_thd.append(
                             cu_seqlens_q_padded if pad_between_seqs else cu_seqlens_q
                         )
@@ -1192,7 +1245,7 @@ class FlashAttention(torch.nn.Module):
                         fa_optional_forward_kwargs["alibi_slopes"] = alibi_slopes
                     if fa_utils.v2_4_1_plus:
                         fa_optional_forward_kwargs["deterministic"] = self.deterministic
-                    if inference_params is not None:
+                    if inference_params is not None and not IS_HIP_EXTENSION:
                         # use block_table kwarg to support thd_2bshd for non-paged
                         fa_optional_forward_kwargs["block_table"] = (
                             inference_params.cache_manager.page_table[:batch_size]
@@ -1211,6 +1264,8 @@ class FlashAttention(torch.nn.Module):
                         causal="causal" in attn_mask_type,
                         **fa_optional_forward_kwargs,
                     )
+                    if IS_HIP_EXTENSION:
+                        output = _EnsureContiguousGradForFA.apply(output)
                 else:
                     fa_3_optional_forward_kwargs = {}
                     fa_3_optional_forward_kwargs["window_size"] = window_size

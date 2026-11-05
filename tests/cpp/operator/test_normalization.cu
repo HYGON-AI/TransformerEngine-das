@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <cmath>
@@ -12,6 +14,7 @@
 #include <random>
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -42,13 +45,22 @@ void performTest(const size_t N, const size_t H, const bool zero_centered_gamma,
                  << "in fused norm backward+add";
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+  if (use_cudnn) {
+    GTEST_SKIP() << "cuDNN normalizations not supported on pre-Hopper GPUs yet!";
+    return;
+  }
+#else
   if (getDeviceComputeCapability() < hopperComputeCapability && use_cudnn) {
     GTEST_SKIP() << "cuDNN normalizations not supported on pre-Hopper GPUs yet!";
   }
+#endif
 
+#ifndef __HIP_PLATFORM_AMD__
   if (fused_bwd_add && use_cudnn && (cudnnGetVersion() < 92100)) {
     GTEST_SKIP() << "cuDNN < 9.21 does not support fused RMSNorm backward+add";
   }
+#endif
 
   using WeightType = InputType;
   DType itype = TypeInfo<InputType>::dtype;

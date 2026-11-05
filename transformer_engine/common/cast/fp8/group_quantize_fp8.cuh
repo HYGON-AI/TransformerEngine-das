@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file group_quantize_fp8.cuh
@@ -133,6 +135,9 @@ __device__ __forceinline__ void scaled_fp8_cvt_vec_full(const Vec<IType, NUM_ELT
 template <typename OType, uint32_t NUM_ELTS>
 __device__ __forceinline__ void store_fp8_vec_streaming(OType *ptr,
                                                         const Vec<OType, NUM_ELTS> &vec) {
+#ifdef __HIP_PLATFORM_AMD__
+  vec.store_to(ptr);
+#else
   constexpr size_t bytes = Vec<OType, NUM_ELTS>::BYTES;
   if constexpr (bytes == 4) {
     const uint32_t value = vec.data.vec;
@@ -148,6 +153,7 @@ __device__ __forceinline__ void store_fp8_vec_streaming(OType *ptr,
   } else {
     vec.store_to(ptr);
   }
+#endif
 }
 
 // Copy a warp's contiguous SEG-byte column segment from shared to global using

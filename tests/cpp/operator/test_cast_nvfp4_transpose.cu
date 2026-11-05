@@ -2,8 +2,28 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <cmath>
+#include <cstdint>
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp8.h>
+#include <amd_detail/te_fp4.h>
+#else
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_fp4.h>
+#include <cuda_runtime.h>
+#endif
+#include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -12,12 +32,6 @@
 #include <string>
 #include <tuple>
 #include <vector>
-
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
-#include <cuda_fp4.h>
-#include <cuda_runtime.h>
-#include <gtest/gtest.h>
 
 #include <transformer_engine/cast.h>
 #include <transformer_engine/activation.h>
@@ -39,6 +53,26 @@ enum ActivationType {
 };
 
 double2 cvt_fp4x2_to_double2(fp4e2m1x2 fp4_pair) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    auto decode = [](uint8_t code) -> double {
+        const bool sign = (code & 0x8) != 0;
+        const uint8_t magnitude = code & 0x7;
+        double value = 0.0;
+        switch (magnitude) {
+            case 0: value = 0.0; break;
+            case 1: value = 0.5; break;
+            case 2: value = 1.0; break;
+            case 3: value = 1.5; break;
+            case 4: value = 2.0; break;
+            case 5: value = 3.0; break;
+            case 6: value = 4.0; break;
+            case 7: value = 6.0; break;
+        }
+        return sign ? -value : value;
+    };
+
+    return {decode(fp4_pair.data & 0x0f), decode((fp4_pair.data >> 4) & 0x0f)};
+#else
     const __half2_raw raw_truncated_to_fp4e2m1_pair =
         __nv_cvt_fp4x2_to_halfraw2(*reinterpret_cast<__nv_fp4x2_storage_t*>(&fp4_pair), __NV_E2M1);
 
@@ -46,6 +80,7 @@ double2 cvt_fp4x2_to_double2(fp4e2m1x2 fp4_pair) {
     const double truncated_to_fp4e2m1_x = static_cast<double>(truncated_to_fp4e2m1_pair.x);
     const double truncated_to_fp4e2m1_y = static_cast<double>(truncated_to_fp4e2m1_pair.y);
     return {truncated_to_fp4e2m1_x, truncated_to_fp4e2m1_y};
+#endif
 }
 
 template <typename InputType>
@@ -80,6 +115,94 @@ float compute_global_encode_scaling_factor_FP4(const float global_amax, const bo
   }
   return global_encode_scale;
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+uint8_t float_to_e8m0(const float val) {
+  if (std::isnan(val)) {
+    return 0xFF;
+  }
+  if (std::isinf(val)) {
+    return 0xFE;
+  }
+  if (val == 0.0f) {
+    return 0x00;
+  }
+  uint32_t val_u32 = *reinterpret_cast<const uint32_t*>(&val);
+  uint8_t exponent = static_cast<uint8_t>(val_u32 >> 23);
+  const uint32_t mantissa = val_u32 & 0x7FFFFF;
+  if ((mantissa > 0 && exponent != 0xFE) && !(exponent == 0 && mantissa <= 0x400000)) {
+    ++exponent;
+  }
+  return exponent;
+}
+
+template <typename InputType>
+void quantize_mxfp4_1d(float (*OP)(const float),
+                       const InputType* const input,
+                       fp4e2m1x2* const output,
+                       fp8e8m0* const scales,
+                       const size_t rows,
+                       const size_t cols,
+                       const size_t scales_stride) {
+    constexpr size_t block_size_X = 32;
+    const size_t blocks_X = divide_round_up(cols, block_size_X);
+
+    std::array<float, block_size_X> cache_buffer;
+    for (size_t i = 0; i < rows; ++i) {
+        for (size_t block_X = 0; block_X < blocks_X; ++block_X) {
+            const size_t j_min = block_X * block_size_X;
+            const size_t j_max = j_min + block_size_X;
+
+            float block_amax = 0.0f;
+            for (size_t j = j_min; j < j_max; ++j) {
+                const size_t idx = i * cols + j;
+                const size_t cache_idx = j - j_min;
+                const float input_elt = static_cast<float>(input[idx]);
+                const float act_elt = OP(input_elt);
+                const float elt = static_cast<float>(static_cast<InputType>(act_elt));
+                cache_buffer[cache_idx] = elt;
+                block_amax = fmaxf(block_amax, fabsf(elt));
+            }
+
+            float decode_scale_val = block_amax / 6.0f;
+            if (block_amax == 0.0f) {
+                decode_scale_val = 0.0f;
+            }
+            const fp8e8m0 decode_scale_e8m0 = float_to_e8m0(decode_scale_val);
+            const float decode_scale = std::exp2(static_cast<float>(decode_scale_e8m0) - 127.0f);
+            const float encode_scale = decode_scale == 0.0f ? 0.0f : 1.0f / decode_scale;
+
+            const size_t scale_idx = i * scales_stride + block_X;
+            scales[scale_idx] = decode_scale_e8m0;
+
+            for (size_t j = j_min; j < j_max; j += 2) {
+                const int idx_pair = static_cast<int>((i * cols + j) / 2);
+                const int cache_idx_x = static_cast<int>(j - j_min);
+                const int cache_idx_y = cache_idx_x + 1;
+                const float scaled_elt_x = cache_buffer[cache_idx_x] * encode_scale;
+                const float scaled_elt_y = cache_buffer[cache_idx_y] * encode_scale;
+                output[idx_pair] = fp4e2m1x2(float2{scaled_elt_x, scaled_elt_y});
+            }
+        }
+    }
+}
+
+template <typename InputType>
+void compute_ref_mxfp4(float (*OP)(const float),
+                       const InputType* input,
+                       fp4e2m1x2* output,
+                       fp4e2m1x2* output_t,
+                       fp8e8m0* scales,
+                       fp8e8m0* scales_t,
+                       const size_t rows,
+                       const size_t cols,
+                       const size_t scales_stride,
+                       const size_t scales_stride_t) {
+    std::vector<InputType> input_t = create_transpose(input, rows, cols);
+    quantize_mxfp4_1d(OP, input, output, scales, rows, cols, scales_stride);
+    quantize_mxfp4_1d(OP, input_t.data(), output_t, scales_t, cols, rows, scales_stride_t);
+}
+#endif
 
 struct NVFP4FourOverSixQuantization {
   fp8e4m3 scale_map4;
@@ -223,7 +346,11 @@ void quantize_nvfp4_1d(float (*OP)(const float),
                 // Numerical truncation: after downcast to InputType (BF16/FP16), upcast it back to FP32
                 const float elt = static_cast<float>(static_cast<InputType>(act_elt));
                 cache_buffer[cache_idx] = elt;
+                #ifdef __HIP_PLATFORM_AMD__
+                block_amax = fmaxf(block_amax, fabsf(elt));
+                #else
                 block_amax = std::max(block_amax, std::abs(elt));
+                #endif
             }
 
             const size_t scale_idx = i * scales_stride + block_X;
@@ -321,7 +448,11 @@ void compute_2d_mathematical_scales(float (*OP)(const float),
                     const float input_elt = static_cast<float>(input[idx]);
                     const float act_elt = OP(input_elt);
                     const float elt = static_cast<float>(static_cast<InputType>(act_elt));
+                    #ifdef __HIP_PLATFORM_AMD__
+                    block_amax = fmaxf(block_amax, fabsf(elt));
+                    #else
                     block_amax = std::max(block_amax, std::abs(elt));
+                    #endif
                 }
             }
 
@@ -799,11 +930,14 @@ void performTest(float (*OP)(const float),
 
     const size_t rows = first_dimension(shape);
     const size_t cols = last_dimension(shape);
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    constexpr size_t block_size = 32;
+#else
+    constexpr size_t block_size = 16;
+#endif
 
-    // Use get_scale_tensor_dims for NVFP4 scale tensor dimensions
-    // Now that CheckScaleTensorShape is fixed, this should work correctly
-    const std::array<size_t,4> scale_dims = get_scale_tensor_dims(rows, cols, 1, 16);
-    const std::array<size_t,4> scale_dims_t = get_scale_tensor_dims(cols, rows, 1, 16);
+    const std::array<size_t,4> scale_dims = get_scale_tensor_dims(rows, cols, 1, block_size);
+    const std::array<size_t,4> scale_dims_t = get_scale_tensor_dims(cols, rows, 1, block_size);
 
     const size_t unpadded_blocks_Y = scale_dims[0];
     const size_t unpadded_blocks_X = scale_dims[1];
@@ -823,8 +957,13 @@ void performTest(float (*OP)(const float),
 
     std::unique_ptr<fp4e2m1x2[]> ref_output   = std::make_unique<fp4e2m1x2[]>(rows * (cols / 2));
     std::unique_ptr<fp4e2m1x2[]> ref_output_t = std::make_unique<fp4e2m1x2[]>(cols * (rows / 2));
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    std::unique_ptr<fp8e8m0[]> ref_scales     = std::make_unique<fp8e8m0[]>(blocks_Y * blocks_X);
+    std::unique_ptr<fp8e8m0[]> ref_scales_t   = std::make_unique<fp8e8m0[]>(blocks_Y_t * blocks_X_t);
+#else
     std::unique_ptr<fp8e4m3[]> ref_scales     = std::make_unique<fp8e4m3[]>(blocks_Y * blocks_X);
     std::unique_ptr<fp8e4m3[]> ref_scales_t   = std::make_unique<fp8e4m3[]>(blocks_Y_t * blocks_X_t);
+#endif
     std::unique_ptr<fp4e2m1x2[]> ref_output_map6;
     std::unique_ptr<fp4e2m1x2[]> ref_output_t_map6;
     std::unique_ptr<fp8e4m3[]> ref_scales_map6;
@@ -899,7 +1038,20 @@ void performTest(float (*OP)(const float),
         }
         output.from_cpu();
     }
-
+    // Reference implementation
+    bool use_2d_quantization = false;
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    compute_ref_mxfp4<InputType>(OP,
+                                 input.rowwise_cpu_dptr<InputType>(),
+                                 ref_output.get(),
+                                 ref_output_t.get(),
+                                 ref_scales.get(),
+                                 ref_scales_t.get(),
+                                 rows,
+                                 cols,
+                                 scales_stride,
+                                 scales_stride_t);
+#else
     if (use_4over6) {
         ref_output_map6 = std::make_unique<fp4e2m1x2[]>(rows * (cols / 2));
         ref_output_t_map6 = std::make_unique<fp4e2m1x2[]>(cols * (rows / 2));
@@ -957,6 +1109,7 @@ void performTest(float (*OP)(const float),
                                row_scaled_nvfp4,
                                use_4over6);
     }
+#endif
 
     // Initialize stochastic rounding
     Tensor rng_state("rng_state", std::vector<size_t>{2}, DType::kInt64);
@@ -969,6 +1122,11 @@ void performTest(float (*OP)(const float),
     quant_config.set_use_fast_math(use_fast_math && !use_4over6);
     quant_config.set_stochastic_rounding(false);
     quant_config.set_rng_state(rng_state.data());
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    quant_config.set_force_pow_2_scales(true);
+#endif
+
+    // Set 2D quantization based on compile-time flag
     quant_config.set_nvfp4_2d_quantization(is_2d_quantization);
     quant_config.set_nvfp4_4over6_mode(mode);
     quant_config.set_nvfp4_4over6_err_use_fast_math(use_4over6 && use_4over6_err_use_fast_math);
@@ -1000,6 +1158,7 @@ void performTest(float (*OP)(const float),
     const double atol = 1.0E-6;
     const double rtol = 1.0E-6;
 
+#if !(defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
     if (use_4over6) {
         output.to_cpu();
         compare_nvfp4_4over6_candidates("output",
@@ -1026,26 +1185,44 @@ void performTest(float (*OP)(const float),
                                             unpadded_blocks_X_t,
                                             scales_stride_t);
         }
-    } else {
+    } else
+#endif
+    {
+
         // Set dump_data=true to enable dumping tensor data to files for analysis
         compareResults_nvfp4(output, ref_output.get(), ref_output_t.get(), rows, cols, atol, rtol,
                              true, false, !row_scaled_nvfp4);
 
-        size_t scale_mismatches_num = 0;
-        compare_scaling_factors<fp8e4m3>("scales", output.rowwise_cpu_scale_inv_ptr<fp8e4m3>(),
-                                          ref_scales.get(),
-                                          unpadded_blocks_Y, unpadded_blocks_X, scales_stride,
-                                          scale_mismatches_num);
+    size_t scale_mismatches_num = 0;
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    compare_scaling_factors<fp8e8m0>("scales", output.rowwise_cpu_scale_inv_ptr<fp8e8m0>(),
+                                     ref_scales.get(),
+                                     unpadded_blocks_Y, unpadded_blocks_X, scales_stride,
+                                     scale_mismatches_num);
 
-        if (!row_scaled_nvfp4) {
-            compare_scaling_factors<fp8e4m3>("scales_t",
-                                              output.columnwise_cpu_scale_inv_ptr<fp8e4m3>(),
-                                              ref_scales_t.get(),
-                                              unpadded_blocks_Y_t, unpadded_blocks_X_t,
-                                              scales_stride_t, scale_mismatches_num);
-        }
+    if (!row_scaled_nvfp4) {
+        compare_scaling_factors<fp8e8m0>("scales_t", output.columnwise_cpu_scale_inv_ptr<fp8e8m0>(),
+                                          ref_scales_t.get(),
+                                          unpadded_blocks_Y_t, unpadded_blocks_X_t, scales_stride_t,
+                                          scale_mismatches_num);
     }
 
+#else
+    compare_scaling_factors<fp8e4m3>("scales", output.rowwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                      ref_scales.get(),
+                                      unpadded_blocks_Y, unpadded_blocks_X, scales_stride,
+                                      scale_mismatches_num);
+
+    if (!row_scaled_nvfp4) {
+        compare_scaling_factors<fp8e4m3>("scales_t", output.columnwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                          ref_scales_t.get(),
+                                          unpadded_blocks_Y_t, unpadded_blocks_X_t, scales_stride_t,
+                                          scale_mismatches_num);
+
+    }
+
+#endif
+    }
     compare_rowwise_amax(output, ref_amax);
 }
 
@@ -1287,9 +1464,11 @@ class FusedCastTransposeNVFP4TestSuite : public ::testing::TestWithParam
 
 TEST_P(FusedCastTransposeNVFP4TestSuite, TestFusedCastTransposeNVFP4) {
     // Skip tests for pre-Blackwell architectures
+#ifndef __HIP_PLATFORM_AMD__
     if (getDeviceComputeCapability() < blackwellComputeCapability) {
         GTEST_SKIP();
     }
+#endif
 
     using namespace transformer_engine;
     using namespace test;
@@ -1405,6 +1584,7 @@ INSTANTIATE_TEST_SUITE_P(
         return test_name(info.param);
     });
 
+#if !(defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
 INSTANTIATE_TEST_SUITE_P(
     OperatorTest4Over6,
     FusedCastTransposeNVFP4TestSuite,
@@ -1428,6 +1608,7 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<FusedCastTransposeNVFP4TestSuite::ParamType>& info) {
         return test_name(info.param);
     });
+#endif
 
 class CastNVFP4ColumnwiseOnly2DTestSuite : public ::testing::TestWithParam<std::vector<size_t>> {};
 

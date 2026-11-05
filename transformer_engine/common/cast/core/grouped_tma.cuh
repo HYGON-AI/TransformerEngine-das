@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file grouped_tma.cuh
@@ -17,13 +19,17 @@
 #ifndef TRANSFORMER_ENGINE_QUANTIZE_CORE_GROUPED_TMA_CUH_
 #define TRANSFORMER_ENGINE_QUANTIZE_CORE_GROUPED_TMA_CUH_
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
 
 #include "../../common.h"
+#ifndef __HIP_PLATFORM_AMD__
 #include "../../util/ptx.cuh"
+#endif
 #include "../../utils.cuh"
 #include "grouped_layout.cuh"
 
@@ -31,6 +37,7 @@ namespace transformer_engine {
 namespace dispatch {
 namespace common {
 
+#ifndef __HIP_PLATFORM_AMD__
 constexpr int MAX_SUPPORTED_TENSOR_DESCRIPTORS = 64;
 
 struct alignas(128) TensorMapStorage {
@@ -42,6 +49,7 @@ struct alignas(128) TensorMapStorage {
 
 // Internal linkage avoids device-link ODR issues when this header is included by multiple .cu TUs.
 static __device__ TensorMapStorage g_tensor_maps;
+#endif
 
 inline bool dimensions_supported_by_TMA(const Tensor *const t) {
   const size_t cols = t->flat_last_dim();
@@ -50,6 +58,7 @@ inline bool dimensions_supported_by_TMA(const Tensor *const t) {
   return cols % alignment_requirement == 0;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 __device__ __forceinline__ unsigned char *align_smem_ptr_per_TMA_requirements(unsigned char *p) {
   size_t addr = reinterpret_cast<size_t>(p);
   addr = (addr + TMA_SHMEM_ALIGNMENT - 1) & ~(TMA_SHMEM_ALIGNMENT - 1);
@@ -209,6 +218,8 @@ __device__ __forceinline__ void store_output_stage(
     ptx::cp_async_bulk_commit_group();
   }
 }
+
+#endif  // __HIP_PLATFORM_AMD__
 
 }  // namespace common
 }  // namespace dispatch

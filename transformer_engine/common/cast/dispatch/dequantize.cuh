@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file dequantize.cuh
@@ -15,7 +20,9 @@
 
 #include "../../common.h"
 #include "../fp8/dequantize_fp8.cuh"
+#ifndef __HIP_PLATFORM_AMD__
 #include "../fp8_blockwise/group_dequantize_fp8_blockwise.cuh"
+#endif
 #include "../mxfp8/dequantize_mxfp8.cuh"
 #include "../mxfp8/group_dequantize_mxfp8.cuh"
 #include "../nvfp4/dequantize_nvfp4.cuh"
@@ -72,7 +79,11 @@ inline void group_dequantize_helper(const GroupedTensor &input, GroupedTensor *o
     }
     case NVTE_BLOCK_SCALING_1D:
     case NVTE_BLOCK_SCALING_2D: {
+#ifdef __HIP_PLATFORM_AMD__
+      NVTE_ERROR("Grouped FP8 block-scaling dequantization is not supported on ROCm.");
+#else
       fp8_blockwise::group_dequantize(&input, output, stream);
+#endif
       break;
     }
     default:

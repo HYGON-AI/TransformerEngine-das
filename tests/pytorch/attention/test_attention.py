@@ -1,6 +1,12 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 import logging
 import os
 import sys
@@ -54,6 +60,7 @@ from transformer_engine.pytorch.quantized_tensor import (
     prepare_for_saving,
     restore_from_func_ctx,
 )
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 _current_file = pathlib.Path(__file__).resolve()
 sys.path = [str(_current_file.parent.parent)] + sys.path
@@ -69,11 +76,12 @@ from utils import (
 fp8_available, reason_for_no_fp8 = is_fp8_available(return_reason=True)
 fp8_attn_available, reason_for_no_fp8_attn = fp8_available, reason_for_no_fp8
 device_compute_capability = get_device_compute_capability()
-if fp8_available and (device_compute_capability < (9, 0) or device_compute_capability >= (12, 0)):
-    fp8_attn_available = False
-    reason_for_no_fp8_attn = (
-        "FP8 attention is not supported for compute capability ="
-        f" sm{device_compute_capability[0] * 10 + device_compute_capability[1]}"
+if not IS_HIP_EXTENSION:
+    if fp8_available and (device_compute_capability < (9, 0) or device_compute_capability >= (12, 0)):
+        fp8_attn_available = False
+        reason_for_no_fp8_attn = (
+            "FP8 attention is not supported for compute capability ="
+            f" sm{device_compute_capability[0] * 10 + device_compute_capability[1]}"
     )
 
 
@@ -149,6 +157,7 @@ model_configs_base = {
     "base_5_1": ModelConfig(8, 128, 16, 512, max_seqlen_kv=2048),
     "base_6_0": ModelConfig(8, 1, 16, 1024, max_seqlen_kv=2048),
     "base_6_1": ModelConfig(8, 128, 16, 1024, max_seqlen_kv=2048),
+    "base_7_0": ModelConfig(4, 1226, 32, 256),
 }
 
 
@@ -646,23 +655,32 @@ def test_dpa_softmax_thd(dtype, model_configs, model):
 
 
 model_configs_mla = {
-    # test: ModelConfig(b, sq, hq, dqk)
-    "mla_1_0": ModelConfig(8, 128, 16, 64, head_dim_v=128),
-    "mla_1_1": ModelConfig(4, 128, 16, 64, max_seqlen_kv=256, head_dim_v=128),
-    "mla_1_2": ModelConfig(4, 128, 16, 192, max_seqlen_kv=256, head_dim_v=128),
-    "mla_2_0": ModelConfig(2, 2048, 24, 128, attn_mask_type="causal", head_dim_v=64),
+    # test:             b,  h, hg, dqk, sq, skv,   p,      mask,      bias   # attn , backend
+    "mla_1_0": ModelConfig(8, 128, 16, 64, head_dim_v=128),  # self , 0
+    "mla_1_1": ModelConfig(4, 128, 16, 64, max_seqlen_kv=256, head_dim_v=128),  # cross, 0
+    "mla_1_2": ModelConfig(4, 128, 16, 192, max_seqlen_kv=256, head_dim_v=128),  # cross, 0
+    "mla_2_0": ModelConfig(2, 2048, 24, 128, attn_mask_type="causal", head_dim_v=64),  # self , 1
     "mla_2_1": ModelConfig(
         1, 2048, 24, 128, max_seqlen_kv=4096, attn_mask_type="causal", head_dim_v=64
-    ),
+    ),  # cross, 1
     "mla_2_2": ModelConfig(
         1, 2048, 24, 192, max_seqlen_kv=4096, attn_mask_type="causal", head_dim_v=128
-    ),
-    "mla_3_0": ModelConfig(8, 1, 16, 128, max_seqlen_kv=2048, head_dim_v=64),
-    "mla_3_1": ModelConfig(8, 1, 16, 256, max_seqlen_kv=2048, head_dim_v=128),
-    "mla_3_2": ModelConfig(8, 1, 16, 192, max_seqlen_kv=2048, head_dim_v=128),
-    "mla_3_3": ModelConfig(8, 1, 16, 160, max_seqlen_kv=2048, head_dim_v=128),
-    "mla_3_4": ModelConfig(8, 1, 16, 160, max_seqlen_kv=2048, head_dim_v=160),
+    ),  # cross, 1
+    "mla_3_0": ModelConfig(8, 1, 16, 128, max_seqlen_kv=2048, head_dim_v=64),  # inference
+    "mla_3_1": ModelConfig(8, 1, 16, 256, max_seqlen_kv=2048, head_dim_v=128),  # inference
+    "mla_3_2": ModelConfig(8, 1, 16, 192, max_seqlen_kv=2048, head_dim_v=128),  # inference
+    "mla_3_3": ModelConfig(8, 1, 16, 160, max_seqlen_kv=2048, head_dim_v=128),  # inference
+    "mla_3_4": ModelConfig(8, 1, 16, 160, max_seqlen_kv=2048, head_dim_v=160),  # inference
+    "mla_4_0": ModelConfig(4, 1226, 32, 256),
 }
+
+if IS_HIP_EXTENSION:
+    # FlashAttention on ROCm only supports MLA when head_dim_qk == head_dim_v.
+    model_configs_mla = {
+        name: config
+        for name, config in model_configs_mla.items()
+        if config.head_dim_qk == config.head_dim_v
+    }
 
 
 @pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
@@ -717,6 +735,7 @@ model_configs_mask = {
     "mask_10_1": ModelConfig(
         2, 1, 16, 256, max_seqlen_kv=2048, attn_mask_type="padding_causal_bottom_right"
     ),
+    "mask_11_0": ModelConfig(4, 1226, 32, 256, attn_mask_type="padding_causal"),
 }
 
 

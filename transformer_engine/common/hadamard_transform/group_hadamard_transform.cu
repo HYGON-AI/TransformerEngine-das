@@ -2,14 +2,20 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#include <transformer_engine/hadamard_transform.h>
+
+#include "../util/logging.h"
+
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
-#include <transformer_engine/hadamard_transform.h>
 #include <transformer_engine/multi_tensor.h>
 
 #include <cuda/barrier>
@@ -18,7 +24,9 @@
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
 #include "hadamard_transform_utils.cuh"
+#endif
 
+#ifndef __HIP_PLATFORM_AMD__
 namespace transformer_engine {
 namespace {
 
@@ -550,6 +558,8 @@ void group_hadamard_transform_amax(const Tensor& input_, std::vector<Tensor*>& o
 
 }  // namespace transformer_engine
 
+#endif  // !__HIP_PLATFORM_AMD__
+
 // Naming convention: "Group" kernels here means contiguous input concatenated
 // While "Multi" kernels are processing a list of pointers, like the zero amax kernel
 
@@ -565,6 +575,9 @@ void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outp
                                         const size_t* split_sections, size_t num_tensors,
                                         int random_sign_mask, int random_sign_mask_t,
                                         cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("nvte_group_hadamard_transform_amax is not supported on ROCm.");
+#else
   NVTE_API_CALL(nvte_group_hadamard_transform_amax);
   using namespace transformer_engine;
   if (num_tensors == 0) {
@@ -580,11 +593,15 @@ void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outp
   group_hadamard_transform_amax(*input_tensor, output_list, split_sections, num_tensors,
                                 static_cast<uint16_t>(random_sign_mask),
                                 static_cast<uint16_t>(random_sign_mask_t), false, stream);
+#endif
 }
 
 // Grouped-tensor amax without doing hadamard transform
 void nvte_group_amax(const NVTETensor input, NVTETensor* outputs, const size_t* split_sections,
                      size_t num_tensors, cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("nvte_group_amax is not supported on ROCm.");
+#else
   NVTE_API_CALL(nvte_group_amax);
   using namespace transformer_engine;
   if (num_tensors == 0) {
@@ -599,4 +616,5 @@ void nvte_group_amax(const NVTETensor input, NVTETensor* outputs, const size_t* 
 
   group_hadamard_transform_amax(*input_tensor, output_list, split_sections, num_tensors, 0, 0, true,
                                 stream);
+#endif
 }

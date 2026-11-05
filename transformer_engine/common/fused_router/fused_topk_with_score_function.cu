@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <assert.h>
@@ -589,10 +594,21 @@ void fused_topk_with_score_function_forward_kernel_launcher(
 
   auto launch = [&](auto kernel) {
     check_shared_memory_capacity_num_experts(shared_memory_size, num_experts);
-    NVTE_CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         shared_memory_size));
+    NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+#ifdef __HIP_PLATFORM_AMD__
+        reinterpret_cast<const void *>(kernel),
+#else
+        kernel,
+#endif
+	cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_size));
     size_t grid_size =
-        compute_persistent_grid(kernel, kThreadsPerBlock, shared_memory_size, total_blocks);
+        compute_persistent_grid(
+#ifdef __HIP_PLATFORM_AMD__
+        reinterpret_cast<const void *>(kernel),
+#else
+        kernel,
+#endif
+	kThreadsPerBlock, shared_memory_size, total_blocks);
     kernel<<<grid_size, kThreadsPerBlock, shared_memory_size, stream>>>(
         logits, num_tokens, num_experts, topk, use_pre_softmax, num_groups, group_topk,
         scaling_factor, expert_bias, probs, routing_map, intermediate_output,
@@ -610,7 +626,13 @@ void fused_topk_with_score_function_forward_kernel_launcher(
 
     auto launch_simple = [&](auto kernel) {
       NVTE_CHECK_CUDA(
-          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, other_shmem));
+          cudaFuncSetAttribute(
+#ifdef __HIP_PLATFORM_AMD__
+        reinterpret_cast<const void *>(kernel),
+#else
+        kernel,
+#endif
+	cudaFuncAttributeMaxDynamicSharedMemorySize, other_shmem));
       kernel<<<total_blocks, kThreadsPerBlock, other_shmem, stream>>>(
           logits, num_tokens, num_experts, topk, use_pre_softmax, num_groups, group_topk,
           scaling_factor, score_function, expert_bias, probs, routing_map, intermediate_output,
@@ -693,8 +715,13 @@ void fused_topk_with_score_function_forward_with_indices_kernel_launcher(
 
   auto launch = [&](auto kernel) {
     check_shared_memory_capacity_num_experts(shared_memory_size, num_experts);
-    NVTE_CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         shared_memory_size));
+    NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+#ifdef __HIP_PLATFORM_AMD__
+        reinterpret_cast<const void *>(kernel),
+#else
+        kernel,
+#endif
+        cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_size));
     size_t grid_size =
         compute_persistent_grid(kernel, kThreadsPerBlock, shared_memory_size, total_blocks);
     kernel<<<grid_size, kThreadsPerBlock, shared_memory_size, stream>>>(
@@ -710,8 +737,13 @@ void fused_topk_with_score_function_forward_with_indices_kernel_launcher(
     check_shared_memory_capacity_num_experts(other_shmem, num_experts);
 
     auto launch_simple = [&](auto kernel) {
-      NVTE_CHECK_CUDA(
-          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, other_shmem));
+      NVTE_CHECK_CUDA(cudaFuncSetAttribute(
+#ifdef __HIP_PLATFORM_AMD__
+          reinterpret_cast<const void *>(kernel),
+#else
+          kernel,
+#endif
+          cudaFuncAttributeMaxDynamicSharedMemorySize, other_shmem));
       kernel<<<total_blocks, kThreadsPerBlock, other_shmem, stream>>>(
           logits, num_tokens, num_experts, topk, use_pre_softmax, num_groups, group_topk,
           scaling_factor, score_function, expert_bias, probs, static_cast<uint8_t *>(nullptr),
@@ -1130,8 +1162,20 @@ void fused_topk_with_score_function_backward_kernel_launcher(
 
   auto launch = [&](auto kernel) {
     NVTE_CHECK_CUDA(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_bytes));
-    size_t grid_size = compute_persistent_grid(kernel, kThreadsPerBlock, shmem_bytes, total_blocks);
+        cudaFuncSetAttribute(
+#ifdef __HIP_PLATFORM_AMD__
+      reinterpret_cast<const void *>(kernel),
+#else
+      kernel,
+#endif
+      cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_bytes));
+    size_t grid_size = compute_persistent_grid(
+#ifdef __HIP_PLATFORM_AMD__
+      reinterpret_cast<const void *>(kernel),
+#else
+      kernel,
+#endif
+      kThreadsPerBlock, shmem_bytes, total_blocks);
     kernel<<<grid_size, kThreadsPerBlock, shmem_bytes, stream>>>(
         routing_map, intermediate_output, grad_probs, num_tokens, num_experts, topk,
         use_pre_softmax, scaling_factor, grad_logits, num_buffers);

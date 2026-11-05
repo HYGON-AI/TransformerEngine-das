@@ -2,8 +2,26 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+
+#include <transformer_engine/hadamard_transform.h>
+#include <transformer_engine/multi_tensor.h>
+
+#include <algorithm>
+
+#include "common/common.h"
+#include "common/utils.cuh"
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
@@ -18,6 +36,7 @@
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
 #include "hadamard_transform_utils.cuh"
+#endif
 
 namespace transformer_engine {
 namespace {
@@ -54,6 +73,125 @@ __device__ __forceinline__ size_t get_current_tensor_id(
     return (low == 0) ? 0 : (low - 1);
   }
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+
+constexpr float kGraphSafeGroupHadamardScale = 0.25f;
+constexpr int kGraphSafeGroupHadamardDimension = 16;
+constexpr int kGraphSafeGroupThreadsPerBlock = 256;
+
+__device__ __forceinline__ float group_hadamard_value(int row, int col, uint16_t sign_mask) {
+  const int base_sign = __popc(static_cast<unsigned>(row & col)) & 1;
+  const int sign = ((sign_mask >> row) ^ base_sign) & 1;
+  return sign ? -kGraphSafeGroupHadamardScale : kGraphSafeGroupHadamardScale;
+}
+
+__device__ __forceinline__ bf16 group_float_to_bf16_rne(float value) {
+  union {
+    float f;
+    uint32_t u32;
+  } input = {value};
+  const uint32_t lsb = (input.u32 >> 16) & 1u;
+  const uint32_t rounded = input.u32 + 0x7fffu + lsb;
+  union {
+    uint16_t u16;
+    bf16 value;
+  } output = {static_cast<uint16_t>(rounded >> 16)};
+  return output.value;
+}
+
+__device__ __forceinline__ void graph_safe_group_tensor_range(
+    const ShapeRepresentation shape_rep, const size_t tensor_id, const size_t num_tensors,
+    const size_t first_logical_dim, const size_t last_logical_dim,
+    const int64_t* const __restrict__ offsets_ptr, size_t* tensor_begin, size_t* tensor_end) {
+  if (shape_rep == ShapeRepresentation::SAME_BOTH_DIMS) {
+    const size_t tensor_numel = first_logical_dim * last_logical_dim / num_tensors;
+    *tensor_begin = tensor_id * tensor_numel;
+    *tensor_end = *tensor_begin + tensor_numel;
+  } else {
+    *tensor_begin = static_cast<size_t>(offsets_ptr[tensor_id]);
+    *tensor_end = static_cast<size_t>(offsets_ptr[tensor_id + 1]);
+  }
+}
+
+__global__ void GraphSafeGroupInputAmaxKernel(
+    const bf16* const __restrict__ input, const ShapeRepresentation shape_rep,
+    const size_t num_tensors, const size_t first_logical_dim, const size_t last_logical_dim,
+    const int64_t* const __restrict__ offsets_ptr, float* const __restrict__ amax_rowwise_ptr) {
+  const size_t tensor_id = blockIdx.y;
+  if (tensor_id >= num_tensors || amax_rowwise_ptr == nullptr) {
+    return;
+  }
+
+  size_t tensor_begin;
+  size_t tensor_end;
+  graph_safe_group_tensor_range(shape_rep, tensor_id, num_tensors, first_logical_dim,
+                                last_logical_dim, offsets_ptr, &tensor_begin, &tensor_end);
+  float local_amax = 0.0f;
+  for (size_t index = tensor_begin + blockIdx.x * blockDim.x + threadIdx.x; index < tensor_end;
+       index += gridDim.x * blockDim.x) {
+    local_amax = fmaxf(local_amax, fabsf(static_cast<float>(input[index])));
+  }
+  constexpr int kNumLogicalWarps = kGraphSafeGroupThreadsPerBlock / THREADS_PER_WARP;
+  const int warp_id = threadIdx.x / THREADS_PER_WARP;
+  const float block_amax = reduce_max<kNumLogicalWarps>(local_amax, warp_id);
+  if (threadIdx.x == 0) {
+    atomicMaxFloat(amax_rowwise_ptr + tensor_id, block_amax);
+  }
+}
+
+__global__ void GraphSafeGroupHadamardTransposeAmaxKernel(
+    const bf16* const __restrict__ input, const ShapeRepresentation shape_rep,
+    const size_t num_tensors, const size_t first_logical_dim, const size_t last_logical_dim,
+    const int64_t* const __restrict__ offsets_ptr, const uint16_t random_sign_mask_t,
+    float* const __restrict__ amax_colwise_ptr) {
+  const size_t tensor_id = blockIdx.y;
+  if (tensor_id >= num_tensors || amax_colwise_ptr == nullptr) {
+    return;
+  }
+
+  size_t tensor_begin;
+  size_t tensor_end;
+  graph_safe_group_tensor_range(shape_rep, tensor_id, num_tensors, first_logical_dim,
+                                last_logical_dim, offsets_ptr, &tensor_begin, &tensor_end);
+  const size_t tensor_numel = tensor_end - tensor_begin;
+  const size_t tensor_rows = tensor_numel / last_logical_dim;
+  if (tensor_rows % kGraphSafeGroupHadamardDimension != 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      NVTE_DEVICE_ERROR(
+          "First dimension of each tensor must be divisible by the Hadamard dimension.");
+    }
+    return;
+  }
+  float local_amax = 0.0f;
+  for (size_t index = blockIdx.x * blockDim.x + threadIdx.x; index < tensor_numel;
+       index += gridDim.x * blockDim.x) {
+    const size_t output_row = index / tensor_rows;
+    const size_t output_col = index % tensor_rows;
+    const size_t input_block_row =
+        (output_col / kGraphSafeGroupHadamardDimension) * kGraphSafeGroupHadamardDimension;
+    const int hadamard_col =
+        static_cast<int>(output_col % kGraphSafeGroupHadamardDimension);
+    // The 16 Hadamard outputs consume the same inputs. Each lane loads one value and shares it
+    // within its 16-lane subgroup, where the lane index matches hadamard_col.
+    const float owned_input = static_cast<float>(
+        input[tensor_begin + (input_block_row + hadamard_col) * last_logical_dim + output_row]);
+    double sum = 0.0;
+    for (int k = 0; k < kGraphSafeGroupHadamardDimension; ++k) {
+      const float input_value =
+          __shfl(owned_input, k, kGraphSafeGroupHadamardDimension);
+      sum += static_cast<double>(input_value) *
+             static_cast<double>(group_hadamard_value(k, hadamard_col, random_sign_mask_t));
+    }
+    const bf16 rounded_value = group_float_to_bf16_rne(static_cast<float>(sum));
+    local_amax = fmaxf(local_amax, fabsf(static_cast<float>(rounded_value)));
+  }
+  atomicMaxFloat(amax_colwise_ptr + tensor_id, local_amax);
+}
+
+#endif  // defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+
+#ifndef __HIP_PLATFORM_AMD__
 
 template <typename IType, int kHadamardDimension, int BUFF_DIM_Y, int BUFF_DIM_X,
           bool kReturnPreRhtAmax, bool kReturnIdentityAmax, bool kReturnTransposedAmax>
@@ -186,6 +324,8 @@ __device__ __forceinline__ void ReduceMax(const float pre_rht_amax, const float 
   }
 }
 
+#endif  // __HIP_PLATFORM_AMD__
+
 __global__ void GraphSafeMultiZeroAmaxKernel(const size_t num_tensors, float* amax_rowwise_ptr,
                                              float* amax_colwise_ptr) {
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -218,6 +358,8 @@ __global__ void GraphSafeMultiAmaxMemcpyD2DKernelPreRHT(const size_t num_tensors
     }
   }
 }
+
+#ifndef __HIP_PLATFORM_AMD__
 
 template <typename IType, int kHadamardDimension, int CHUNK_DIM_Y, int CHUNK_DIM_X, int BUFF_DIM_Y,
           int BUFF_DIM_X, int THREADS_PER_CHUNK, int THREADS_PER_Y, bool kReturnPreRhtAmax,
@@ -389,6 +531,8 @@ __global__ void GraphSafeGroupHadamardAmaxTmaKernel(
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
 
+#endif  // __HIP_PLATFORM_AMD__
+
 }  // namespace
 
 // broadcast_pre_rht_amax: when it's true, hadamard transform will be disabled
@@ -399,7 +543,12 @@ void group_hadamard_transform_amax_graph_safe(const GroupedTensor* input, Groupe
                                               uint16_t random_sign_mask_t,
                                               bool broadcast_pre_rht_amax, cudaStream_t stream) {
   NVTE_API_CALL(group_hadamard_transform_amax_graph_safe);
-#if CUDA_VERSION >= 12080
+#ifdef __HIP_PLATFORM_AMD__
+#if !TE_USE_FP4_FALLBACK
+  NVTE_ERROR("NVFP4 fallback support is disabled on HIP.");
+#endif  // !TE_USE_FP4_FALLBACK
+#endif  // __HIP_PLATFORM_AMD__
+#if defined(__HIP_PLATFORM_AMD__) || CUDA_VERSION >= 12080
 
   NVTE_CHECK(input->num_tensors == output->num_tensors,
              "Number of input and output tensors must be same.");
@@ -453,6 +602,52 @@ void group_hadamard_transform_amax_graph_safe(const GroupedTensor* input, Groupe
       num_tensors, amax_rowwise_ptr, amax_colwise_ptr);
   NVTE_CHECK_CUDA(cudaGetLastError());
 
+#ifdef __HIP_PLATFORM_AMD__
+#if TE_USE_FP4_FALLBACK
+  ShapeRepresentation shape_rep = ShapeRepresentation::VARYING_FIRST_DIM;
+  if (output->all_same_shape()) {
+    shape_rep = ShapeRepresentation::SAME_BOTH_DIMS;
+  } else if (output->all_same_first_dim()) {
+    shape_rep = ShapeRepresentation::VARYING_LAST_DIM;
+  } else if (output->all_same_last_dim()) {
+    shape_rep = ShapeRepresentation::VARYING_FIRST_DIM;
+  } else if (output->varying_both_dims()) {
+    shape_rep = ShapeRepresentation::VARYING_BOTH_DIMS;
+  }
+
+  const bool is_const_last_dim = (shape_rep == ShapeRepresentation::SAME_BOTH_DIMS ||
+                                  shape_rep == ShapeRepresentation::VARYING_FIRST_DIM);
+  NVTE_CHECK(is_const_last_dim,
+             "Currently we only support const last dimension for graph safe hadamard transform.");
+
+  constexpr size_t kMaxBlocksPerTensor = 4096;
+  const size_t total_numel = first_logical_dim * last_logical_dim;
+  size_t blocks_per_tensor =
+      DIVUP(total_numel, num_tensors * kGraphSafeGroupThreadsPerBlock);
+  blocks_per_tensor = std::min(blocks_per_tensor, kMaxBlocksPerTensor);
+  blocks_per_tensor = std::max(blocks_per_tensor, static_cast<size_t>(1));
+  const dim3 block(kGraphSafeGroupThreadsPerBlock);
+  const dim3 grid(blocks_per_tensor, num_tensors);
+
+  if (all_return_pre_rht_amax) {
+    GraphSafeGroupInputAmaxKernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<const bf16*>(input->data.dptr), shape_rep, num_tensors,
+        first_logical_dim, last_logical_dim, offsets_ptr, amax_rowwise_ptr);
+  }
+
+  if (all_return_transposed_amax && !broadcast_pre_rht_amax) {
+    GraphSafeGroupHadamardTransposeAmaxKernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<const bf16*>(input->data.dptr), shape_rep, num_tensors,
+        first_logical_dim, last_logical_dim, offsets_ptr, random_sign_mask_t,
+        amax_colwise_ptr);
+  }
+
+  if (broadcast_pre_rht_amax) {
+    GraphSafeMultiAmaxMemcpyD2DKernelPreRHT<<<grid_setup_amax, block_setup_amax, 0, stream>>>(
+        num_tensors, amax_rowwise_ptr, amax_colwise_ptr);
+  }
+#endif  // TE_USE_FP4_FALLBACK
+#else
   using IType = bf16;
   constexpr int kHadamardDimension = 16;
 
@@ -535,11 +730,13 @@ void group_hadamard_transform_amax_graph_safe(const GroupedTensor* input, Groupe
                                                                     amax_colwise_ptr);
               })));
 
+#endif  // __HIP_PLATFORM_AMD__
+
   NVTE_CHECK_CUDA(cudaGetLastError());
 #else
   NVTE_ERROR("Hadamard transform requires CUDA 12.8+, but compile-time CUDA version is ",
              CUDA_VERSION);
-#endif  // CUDA_VERSION >= 12080
+#endif  // defined(__HIP_PLATFORM_AMD__) || CUDA_VERSION >= 12080
 }
 
 }  // namespace transformer_engine

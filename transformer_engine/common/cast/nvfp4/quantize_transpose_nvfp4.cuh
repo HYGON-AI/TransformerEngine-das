@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize_transpose_nvfp4.cuh
@@ -11,9 +16,14 @@
 #ifndef TRANSFORMER_ENGINE_QUANTIZE_TRANSPOSE_NVFP4_CUH_
 #define TRANSFORMER_ENGINE_QUANTIZE_TRANSPOSE_NVFP4_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
 
 #include <type_traits>
@@ -34,7 +44,7 @@ namespace rowwise_amax_kernel {
 
 using namespace ptx;
 
-#if FP4_TYPE_SUPPORTED
+#if FP4_TYPE_SUPPORTED || TE_USE_FP4_FALLBACK
 
 constexpr int ROWWISE_AMAX_BLOCK_SIZE = 256;
 constexpr int ROWWISE_AMAX_SF_VEC_SIZE = 16;
@@ -61,15 +71,15 @@ __device__ __forceinline__ float abs_max_2x_to_float(const ptx::FPx2<IType> &val
 
 template <typename IType, int BLOCK_SIZE>
 __global__ void
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)) || (defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK)
 __launch_bounds__(BLOCK_SIZE)
 #endif
     compute_rowwise_amax_kernel(const int num_rows, const int num_cols,
                                 const IType *__restrict__ input,
                                 float *__restrict__ output_rowwise_amax,
                                 const float *__restrict__ noop) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1000)
-  NVTE_DEVICE_ERROR("SM 10.0+ is required.");
+#if (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1000)) && !(defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK)
+  NVTE_DEVICE_ERROR("SM 10.0+ is required or HIP FP4 fallback support.");
 #else
   if (noop != nullptr && noop[0] == 1.0f) {
     return;
@@ -152,12 +162,15 @@ void launch_compute_columnwise_amax(const int num_rows, const int num_cols, cons
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-#endif  // FP4_TYPE_SUPPORTED
+#endif  // FP4_TYPE_SUPPORTED || TE_USE_FP4_FALLBACK
 
 }  // namespace rowwise_amax_kernel
 
 inline void compute_rowwise_amax(const Tensor &input, const Tensor *noop, Tensor *output,
                                  cudaStream_t stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
+  NVTE_ERROR("Row-scaled NVFP4 quantization is not supported on HIP.");
+#else
 #if FP4_TYPE_SUPPORTED
   using namespace rowwise_amax_kernel;
 
@@ -173,9 +186,15 @@ inline void compute_rowwise_amax(const Tensor &input, const Tensor *noop, Tensor
 
   const auto *noop_ptr = reinterpret_cast<const float *>(noop->data.dptr);
   if (input.dtype() == DType::kBFloat16) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    const auto *input_ptr = reinterpret_cast<const bf16 *>(input.data.dptr);
+    launch_compute_rowwise_amax<bf16>(static_cast<int>(rows), static_cast<int>(cols), input_ptr,
+                                      amax_ptr, stream, noop_ptr);
+#else
     const auto *input_ptr = reinterpret_cast<const __nv_bfloat16 *>(input.data.dptr);
     launch_compute_rowwise_amax<__nv_bfloat16>(static_cast<int>(rows), static_cast<int>(cols),
                                                input_ptr, amax_ptr, stream, noop_ptr);
+#endif
   } else if (input.dtype() == DType::kFloat16) {
     const auto *input_ptr = reinterpret_cast<const half *>(input.data.dptr);
     launch_compute_rowwise_amax<half>(static_cast<int>(rows), static_cast<int>(cols), input_ptr,
@@ -226,6 +245,7 @@ inline void compute_columnwise_amax(const Tensor &input, const Tensor *noop, Ten
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED
+#endif  // defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
 }
 
 namespace quantize_transpose_kernel {
@@ -234,7 +254,7 @@ using namespace quantization_and_transposition_SF;
 using namespace core;
 using namespace ptx;
 
-#if FP4_TYPE_SUPPORTED
+#if FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
 
 constexpr size_t SCALE_DIM = 16;  // NVFP4 block (x16 elts)
 
@@ -1404,7 +1424,7 @@ __global__ void __launch_bounds__(THREADS_NUM)
   destroy_barriers<STAGES>(mbar, is_master_thread);
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
-#endif  // FP4_TYPE_SUPPORTED
+#endif  // FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
 }  // namespace quantize_transpose_kernel
 
 template <bool use_2d_quantization>
@@ -1414,6 +1434,10 @@ void quantize_transpose(const Tensor &input, const Tensor *noop, Tensor *output,
   using namespace quantize_transpose_kernel;
   using namespace ptx;
 
+#ifdef __HIP_PLATFORM_AMD__
+  quantize_transpose_tuned_1D(input, noop, output, quant_config, stream);
+  return;
+#else
   bool use_stochastic_rounding = quant_config ? quant_config->stochastic_rounding : false;
   const bool row_scaled_nvfp4 = output->row_scaled_nvfp4;
   NVTE_CHECK(!row_scaled_nvfp4 || !use_2d_quantization,
@@ -1574,6 +1598,7 @@ void quantize_transpose(const Tensor &input, const Tensor *noop, Tensor *output,
           });
         });
       }););
+#endif
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED

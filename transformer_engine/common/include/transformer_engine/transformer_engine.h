@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file transformer_engine.h
@@ -11,7 +16,11 @@
 #ifndef TRANSFORMER_ENGINE_TRANSFORMER_ENGINE_H_
 #define TRANSFORMER_ENGINE_TRANSFORMER_ENGINE_H_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime_api.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -706,7 +715,9 @@ inline bool is_fp8_dtype(const DType t) {
  * Return true if TE datatype is FP4
  *  \param[in] t      TE Datatype of interest
  */
-inline bool is_fp4_dtype(const DType t) { return t == DType::kFloat4E2M1; }
+inline bool is_fp4_dtype(const DType t) {
+  return t == DType::kFloat4E2M1;
+}
 
 /*! \brief Check if TE datatype is high precision (FP32, FP16, BF16)
  *

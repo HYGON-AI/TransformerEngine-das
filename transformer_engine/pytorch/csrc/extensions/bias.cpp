@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <ATen/ATen.h>
@@ -59,8 +61,13 @@ std::vector<py::object> bgrad_quantize(const at::Tensor &grad_output, py::handle
   if (detail::IsFloat8Quantizers(quantizer.ptr())) {
     auto prop = at::cuda::getCurrentDeviceProperties();
     const size_t sm_arch = 10 * prop->major + prop->minor;
-    if (sm_arch >= 100) {
-      // Fused kernel for dbias + FP8 cast on SM arch 10.0+
+#ifdef __HIP_PLATFORM_AMD__
+    const bool supports_fp8_2d_kernel = sm_arch == 93;
+#else
+    const bool supports_fp8_2d_kernel = sm_arch >= 100;
+#endif
+    if (supports_fp8_2d_kernel) {
+      // Fused kernel for dbias + FP8 cast on a supported architecture
       with_fused_kernel = true;
     } else if (quantizer_cpp->rowwise_usage && quantizer_cpp->columnwise_usage) {
       // Fused kernel for dbias + FP8 cast + FP8 transpose
@@ -144,8 +151,9 @@ std::vector<py::object> dact_dbias(
     FUSED_DACT_AMAX_NVFP4
   };
   Impl impl = Impl::UNFUSED;
-  if (detail::IsFloat8Quantizers(quantizer_py.ptr()) ||
-      detail::IsMXFP8Quantizers(quantizer_py.ptr())) {
+  if (detail::IsFloat8Quantizers(quantizer_py.ptr())) {
+    impl = Impl::FUSED_DACT_DBIAS_QUANTIZE;
+  } else if (detail::IsMXFP8Quantizers(quantizer_py.ptr())) {
     impl = Impl::FUSED_DACT_DBIAS_QUANTIZE;
   } else if (detail::IsFloat8CurrentScalingQuantizers(quantizer_py.ptr())) {
     impl = Impl::FUSED_DACT_AMAX_FP8;

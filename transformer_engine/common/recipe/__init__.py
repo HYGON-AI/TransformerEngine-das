@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """This module provides predefined FP8 recipes."""
 from __future__ import annotations
@@ -10,7 +15,7 @@ from enum import Enum
 from typing import Any, Literal, Optional, Union, Callable, NamedTuple
 from dataclasses import field
 from pydantic.dataclasses import dataclass
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 _BACKWARD_OVERRIDES = (None, "high_precision", "dequantized")
 _NVFP4_4OVER6_SCOPES = ("none", "weights", "activations", "all")
@@ -488,48 +493,49 @@ class Float8BlockScaling(Recipe):
 @dataclass(repr=False)
 class NVFP4BlockScaling(Recipe):
     """
-    Use the NVFP4 scaling strategy.
+    Use the NVFP4/MXFP4 FP4 block scaling strategy.
 
+    CUDA (native NVFP4)
+    -------------------
     This is a 2-level block scaling strategy. In level 1, each group of
-    16 consecutive values is scaled together using their own scaling
-    factor. The type of the scaling factor is E4M3 (4 bits of exponent,
-    3 bits of mantissa). In level 2, a global per tensor FP32 scaling
-    factor is used to scale the entire tensor.
+    16 consecutive values is scaled together using an E4M3 scaling factor.
+    In level 2, a global per-tensor FP32 scaling factor is used to scale
+    the entire tensor.
 
-    Since the scaling happens in a particular direction (either rowwise
-    or columnwise), in this recipe the quantized tensor and its transpose
-    are not numerically equivalent. Due to this, when Transformer Engine
-    needs both the tensor and its transpose (e.g. to calculate both
-    forward and backward pass), during the quantization both versions are
-    computed from the high precision input to avoid double quantization
-    errors.
+    HIP standard MXFP4 (gfx92a/gfx946)
+    --------------------------------
+    Uses 32-wide blocks with E8M0 (power-of-two) block scale factors only.
+    There is no per-tensor FP32 amax alpha applied at GEMM time; block
+    scales are consumed directly by the MXFP4 kernels. Distributed global
+    amax reduction (used by CUDA NVFP4 sequence-parallel modules) is also
+    skipped on standard MXFP4.
 
-    The default NVFP4 training recipe implements 3 techniques for quantizing
-    to a narrow format (4-bit):
+    Since scaling happens in a particular direction (rowwise or columnwise),
+    the quantized tensor and its transpose are not numerically equivalent.
+    When both layouts are needed, both are computed from the high-precision
+    input during quantization to avoid double-quantization error.
 
-    - For weight tensors a variant of the NVFP4 quantization is used,
-      where a single scaling factor is shared by a 2D block of 16x16 elements.
-    - When quantizing gradients, stochastic rounding is applied to avoid the bias
-      introduced by quantization. With this, values are rounded probabilistically
-      to one of their two nearest representable numbers, with probabilities
-      inversely proportional to their distances.
-    - When quantizing inputs and gradients, random Hadamard transforms are applied
-      (16x16 Hadamard matrix) to smooth outliers in the tensor distributions
-      and make them easier to represent accurately in NVFP4.
+    The default training recipe applies three narrow-format techniques:
 
-    These techniques are described more comprehensively in the NVFP4 paper titled
-    'Pretraining Large Language Models with NVFP4' (https://arxiv.org/abs/2509.25149v1).
+    - Weight tensors may use 2D block scaling (16x16 blocks on CUDA NVFP4,
+      32x32 blocks on HIP standard MXFP4).
+    - Gradient quantization may use stochastic rounding.
+    - Input/gradient quantization may apply 16x16 random Hadamard transforms.
+
+    These techniques are described in 'Pretraining Large Language Models with
+    NVFP4' (https://arxiv.org/abs/2509.25149v1).
 
     Parameters
     ----------
     fp4_format : {Format.E2M1}, default = Format.E2M1
              FP4 data type.
     disable_rht : bool, default = False
-             If set to `True`, random Hadamard transforms are not applied to any tensor.
+             If set to ``True``, random Hadamard transforms are not applied to any tensor.
     disable_stochastic_rounding : bool, default = False
-             If set to `True`, stochastic rounding is disabled during quantization for all tensors.
+             If set to ``True``, stochastic rounding is disabled during quantization for all tensors.
     disable_2d_quantization : bool, default = False
-             If set to `True`, 1D block scaling with block size 16 is used for all tensors.
+             If set to `True`, 1D block scaling with block size 16 is used for all tensors (block size 16 on CUDA
+             NVFP4, block size 32 on HIP standard MXFP4).
     row_scaled_activation : bool, default = False
              If set to `True`, forward activation quantizers emit row-scaled
              NVFP4 tensors. In this mode, rowwise ``amax`` metadata is stored

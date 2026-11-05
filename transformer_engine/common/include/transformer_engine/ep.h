@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file ep.h
@@ -17,7 +22,11 @@
 #ifndef TRANSFORMER_ENGINE_EP_H_
 #define TRANSFORMER_ENGINE_EP_H_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime_api.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <transformer_engine/comm_window.h>

@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Linear API"""
 from dataclasses import dataclass
@@ -38,6 +40,7 @@ from ._common import (
     WeightGradStore,
 )
 from ..quantization import FP8GlobalStateManager, QuantizerRole
+from ..constants import uses_standard_mxfp4
 from ..utils import (
     cast_if_needed,
     clear_tensor_data,

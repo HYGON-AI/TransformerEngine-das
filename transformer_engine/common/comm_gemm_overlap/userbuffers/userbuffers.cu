@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <cuda.h>
@@ -9,8 +14,13 @@
 #include <cuda_runtime.h>
 
 #if __CUDA_ARCH__ >= 800
+#include <cuda_bf16.h>
 #define half_dtype nv_bfloat16
+#elif defined(__HIP_PLATFORM_AMD__)
+#include <cuda_bf16.h>
+#define half_dtype __hip_bfloat16
 #else
+#include <cuda_fp16.h>
 #define half_dtype half
 #endif
 
@@ -24,6 +34,18 @@
 
 #define MAX_THREADS 1024
 
+#ifdef __HIP_PLATFORM_AMD__
+#define ATOMIC_CONSUMER(chunk)                                             \
+  if (counters) {                                                          \
+    if (threadIdx.x == 0 && blockIdx.x == 0) {                             \
+      while (0 != (atomicCAS(((unsigned int *)counters) + chunk, 0, 0))) { \
+      }                                                                    \
+      ((unsigned int *)counters)[chunk] = 1;                               \
+      __threadfence_system();                                              \
+    }                                                                      \
+    if (blockIdx.x == 0) __syncthreads();                                  \
+  }
+#else
 #define ATOMIC_CONSUMER(chunk)                                             \
   if (counters) {                                                          \
     if (threadIdx.x == 0 && blockIdx.x == 0) {                             \
@@ -34,6 +56,7 @@
     }                                                                      \
     if (blockIdx.x == 0) __syncthreads();                                  \
   }
+#endif
 
 #define ATOMIC_PRODUCER(chunk)             \
   if (counters) {                          \
@@ -62,7 +85,7 @@
   printf("[%s:%s:%d] " message "\n", FILENAME(__FILE__), __FUNCTION__, __LINE__, __VA_ARGS__)
 
 // Report and error on timeout
-#define CHECK_TIMEOUT(t, timeout) ((clock64() - (t)) > timeout)
+#define CHECK_TIMEOUT(t, timeout) ((static_cast<int64_t>(clock64()) - static_cast<int64_t>(t)) > static_cast<int64_t>(timeout))
 
 template <int RANKS>
 __global__ void __launch_bounds__(MAX_THREADS)
@@ -98,8 +121,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
     reduce_id++;
   }
   __syncthreads();
-
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS];
 #pragma unroll
   for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -183,8 +209,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
     reduce_id++;
   }
   __syncthreads();
-
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS];
 #pragma unroll
   for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -294,8 +323,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
     int old_val = atomicAdd(myptr + (NVTE_MAX_NVLINK * 2), adder);
     if (old_val + adder == NVTE_MAX_SMS * reduce_id) lastSM = 1;
   }
-
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS];
 #pragma unroll
   for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -322,7 +354,6 @@ __global__ void __launch_bounds__(MAX_THREADS)
 
     userptr[myrank][mylineoffset + line] = sum;
   }
-
   if (threadIdx.x == 0 && lastSM) *reduceidptr = reduce_id;
 }  // fp16 inplace reduce-scatter kernel
 
@@ -361,8 +392,11 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
     int old_val = atomicAdd(myptr + (NVTE_MAX_NVLINK * 2), adder);
     if (old_val + adder == NVTE_MAX_SMS * reduce_id) lastSM = 1;
   }
-
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS];
 #pragma unroll
   for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -389,7 +423,6 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
 
     (reinterpret_cast<int4 *>(outbuf))[(line / rowlines) * skiplines + (line % rowlines)] = sum;
   }
-
   if (threadIdx.x == 0 && lastSM) *reduceidptr = reduce_id;
 }  // fp16 reduce-scatter kernel (out of place)
 
@@ -807,7 +840,11 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
     int old_val = atomicAdd(myptr + (NVTE_MAX_NVLINK * 2), adder);
     if (old_val + adder == NVTE_MAX_SMS * reduce_id) lastSM = 1;
   }
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS];
 #pragma unroll
   for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -891,8 +928,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
       int old_val = atomicAdd(myptr + (NVTE_MAX_NVLINK * 2), /*numchunks * */ adder);
       if (old_val + adder == NVTE_MAX_SMS * (reduce_id /* + numchunks*/)) lastSM = 1;
     }
-
+#ifdef __HIP_PLATFORM_AMD__
+    int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
     int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
     int dest[RANKS];
 #pragma unroll
     for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -972,7 +1012,11 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
     if (old_val + adder == NVTE_MAX_SMS * reduce_id) lastSM = 1;
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS];
 #pragma unroll
   for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -1025,7 +1069,13 @@ __global__ void __launch_bounds__(MAX_THREADS)
 
       // reset counter for next producer.
       ((unsigned int *)counters)[0] = 1;
+#ifdef __HIP_PLATFORM_AMD__
+      __threadfence_system();
+      // __threadfence();
+      // __syncthreads()
+#else
       asm volatile("fence.sc.gpu;\n");
+#endif
     }
   }
   __syncthreads();
@@ -1062,7 +1112,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
     if (old_val + adder == NVTE_MAX_SMS * reduce_id) lastSM = 1;
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS];
 #pragma unroll
   for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -1116,7 +1170,13 @@ __global__ void __launch_bounds__(MAX_THREADS)
 
         // reset counter for next producer.
         ((unsigned int *)counters)[chunk_i] = 1;
+#ifdef __HIP_PLATFORM_AMD__
+        __threadfence_system();
+        // __threadfence();
+        // __syncthreads()
+#else  
         asm volatile("fence.sc.gpu;\n");
+#endif
       }
     }
     __syncthreads();
@@ -1153,7 +1213,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
       if (old_val + adder == NVTE_MAX_SMS * reduce_id) lastSM = 1;
     }
 
+#ifdef __HIP_PLATFORM_AMD__
+    int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
     int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
     int dest[RANKS];
 #pragma unroll
     for (int i = 0; i < RANKS; i++) dest[i] = (i + myrank + warp) & (RANKS - 1);
@@ -1208,7 +1272,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
     clock_t s = clock64();
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS];
 
   int skipmy = 0;
@@ -1286,7 +1354,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
   __syncthreads();
   localptr = userptr[myrank];
 
+#ifdef __HIP_PLATFORM_AMD__
+  int warp = blockIdx.x + (threadIdx.x >> 6);
+#else
   int warp = blockIdx.x + (threadIdx.x >> 5);
+#endif
   int dest[RANKS - 1];
   int skipmy = 0;
 #pragma unroll
@@ -1357,6 +1429,33 @@ __global__ void __launch_bounds__(MAX_THREADS)
   }
 }  // fp16 inplace allgather kernel (Volta,Hopper)
 
+#ifdef __HIP_PLATFORM_AMD__
+#define SETUP_LAUNCH_CONFIG(sms, threads, stream)                                    \
+  cudaLaunchConfig_t cfg = {sms, threads, 0, stream, NULL, 0};                       \
+  cudaLaunchAttribute attribute_ub[2];                                               \
+  attribute_ub[1].id = cudaLaunchAttributeClusterDimension;                          \
+  attribute_ub[1].val.clusterDim.x = sms % comm->cga_size == 0 ? comm->cga_size : 1; \
+  attribute_ub[1].val.clusterDim.y = 1;                                              \
+  attribute_ub[1].val.clusterDim.z = 1;                                              \
+  attribute_ub[0].id = cudaLaunchAttributeCooperative;                               \
+  cfg.attrs = attribute_ub;                                                          \
+  cfg.numAttrs = 1;  // dtk unsupport hipLaunchAttributeClusterDimension
+
+#define ADD_LAUNCH_COMPLETION_EVENT(attribute_ub, comm_launch_event)
+#define NUM_LAUNCH_ATTRIBUTE_FOR_FDL_LAUNCH 2
+
+#define SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, threads, stream, comm_launch_event) \
+  cudaLaunchConfig_t cfg = {sms, threads, 0, stream, NULL, 0};                             \
+  cudaLaunchAttribute attribute_ub[NUM_LAUNCH_ATTRIBUTE_FOR_FDL_LAUNCH] = {};              \
+  ADD_LAUNCH_COMPLETION_EVENT(attribute_ub, comm_launch_event)                             \
+  attribute_ub[1].id = cudaLaunchAttributeClusterDimension;                                \
+  attribute_ub[1].val.clusterDim.x = sms % comm->cga_size == 0 ? comm->cga_size : 1;       \
+  attribute_ub[1].val.clusterDim.y = 1;                                                    \
+  attribute_ub[1].val.clusterDim.z = 1;                                                    \
+  attribute_ub[0].id = cudaLaunchAttributeCooperative;                                     \
+  cfg.attrs = attribute_ub;                                                                \
+  cfg.numAttrs = 1;  // dtk unsupport hipLaunchAttributeClusterDimension
+#else
 #define SETUP_LAUNCH_CONFIG(sms, threads, stream)                                    \
   cudaLaunchConfig_t cfg = {sms, threads, 0, stream, NULL, 0};                       \
   cudaLaunchAttribute attribute_ub[2];                                               \
@@ -1389,6 +1488,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
   attribute_ub[0].id = cudaLaunchAttributeCooperative;                                     \
   cfg.attrs = attribute_ub;                                                                \
   cfg.numAttrs = NUM_LAUNCH_ATTRIBUTE_FOR_FDL_LAUNCH;
+#endif
 
 #define callranks_ag(x)                                                                            \
   if (ar_nvsize == x) {                                                                            \
@@ -1663,6 +1763,12 @@ __global__ void __launch_bounds__(MAX_THREADS)
                             kernelArgs));                                                          \
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+#define WARPSIZE 64
+#else
+#define WARPSIZE 32
+#endif
+
 void reducescatter2_userbuff_strided(void *output, const int handler, const int offset,
                                      const int rowelements, const int colelements,
                                      const int strideelements, communicator *comm,
@@ -1677,10 +1783,10 @@ void reducescatter2_userbuff_strided(void *output, const int handler, const int 
 
   if (elements < 64) return;
   int sms = ar_nvsize == 1 ? 2 : comm->sms;
-  int warps = comm->threads / 32;
+  int warps = comm->threads / WARPSIZE;
   if (warps < ar_nvsize) warps = ar_nvsize;
 
-  SETUP_LAUNCH_CONFIG(sms, warps * 32, stream);
+  SETUP_LAUNCH_CONFIG(sms, warps * WARPSIZE, stream);
   callranks_rs_oop_stride(2) callranks_rs_oop_stride(4) callranks_rs_oop_stride(8)
       callranks_rs_oop_stride(16) callranks_rs_oop_stride(32)
 }
@@ -1699,10 +1805,10 @@ void reducescatter2_userbuff_strided_atomic(void *output, const int handler, con
 
   if (elements < 64) return;
   int sms = ar_nvsize == 1 ? 2 : comm->sms;
-  int warps = comm->threads / 32;
+  int warps = comm->threads / WARPSIZE;
   if (warps < ar_nvsize) warps = ar_nvsize;
 
-  SETUP_LAUNCH_CONFIG(sms, warps * 32, stream);
+  SETUP_LAUNCH_CONFIG(sms, warps * WARPSIZE, stream);
   callranks_rs_oop_stride_atomic(2) callranks_rs_oop_stride_atomic(4)
       callranks_rs_oop_stride_atomic(8) callranks_rs_oop_stride_atomic(16)
           callranks_rs_oop_stride_atomic(32)
@@ -1726,10 +1832,10 @@ void reducescatter2_userbuff_strided_universal_fp8(void *output, float *scale, c
   assert(comm->sm_arch >= 9);
   if (elements < 128) return;
   int sms = ar_nvsize == 1 ? 2 : comm->sms;
-  int warps = comm->threads / 32;
+  int warps = comm->threads / WARPSIZE;
   if (warps < ar_nvsize) warps = ar_nvsize;
 
-  SETUP_LAUNCH_CONFIG(sms, warps * 32, stream);
+  SETUP_LAUNCH_CONFIG(sms, warps * WARPSIZE, stream);
   callranks_rs_oop_atomic_fp8(2) callranks_rs_oop_atomic_fp8(4) callranks_rs_oop_atomic_fp8(8)
       callranks_rs_oop_atomic_fp8(16) callranks_rs_oop_atomic_fp8(32)
 }
@@ -1771,10 +1877,10 @@ void reducescatter2_userbuff_strided_multiatomic(void *output, const int handler
 
   if (elements < 64) return;
   int sms = ar_nvsize == 1 ? 2 : comm->sms;
-  int warps = comm->threads / 32;
+  int warps = comm->threads / WARPSIZE;
   if (warps < ar_nvsize) warps = ar_nvsize;
 
-  SETUP_LAUNCH_CONFIG(sms, warps * 32, stream);
+  SETUP_LAUNCH_CONFIG(sms, warps * WARPSIZE, stream);
   callranks_rs_oop_stride_multiatomic(2) callranks_rs_oop_stride_multiatomic(4)
       callranks_rs_oop_stride_multiatomic(8) callranks_rs_oop_stride_multiatomic(16)
           callranks_rs_oop_stride_multiatomic(32)
@@ -1792,18 +1898,18 @@ void allgather2_userbuff_inplace(const int handler, const int offset, const int 
 
   if (elements < 64) return;
   int sms = ar_nvsize == 1 ? 2 : comm->sms;
-  int warps = comm->threads / 32;
+  int warps = comm->threads / WARPSIZE;
   if (warps < ar_nvsize) warps = ar_nvsize;
 
   if (comm_launch_event) {
-    SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, warps * 32, stream, comm_launch_event);
+    SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, warps * WARPSIZE, stream, comm_launch_event);
     if (comm->use_mc && (comm->memflags[handler] & NVTE_UB_MEM_MC_CREATED)) {
       callranks_agMC(2) callranks_agMC(4) callranks_agMC(8) callranks_agMC(16) callranks_agMC(32)
     } else {
       callranks_ag(2) callranks_ag(4) callranks_ag(8) callranks_ag(16) callranks_ag(32)
     }
   } else {
-    SETUP_LAUNCH_CONFIG(sms, warps * 32, stream);
+    SETUP_LAUNCH_CONFIG(sms, warps * WARPSIZE, stream);
     if (comm->use_mc && (comm->memflags[handler] & NVTE_UB_MEM_MC_CREATED)) {
       callranks_agMC(2) callranks_agMC(4) callranks_agMC(8) callranks_agMC(16) callranks_agMC(32)
     } else {
@@ -1839,18 +1945,18 @@ void reducescatter2_userbuff_inplace(const int handler, const int offset, const 
 
   if (elements < 64) return;
   int sms = ar_nvsize == 1 ? 2 : comm->sms;
-  int warps = comm->threads / 32;
+  int warps = comm->threads / WARPSIZE;
   if (warps < ar_nvsize) warps = ar_nvsize;
 
   if (comm_launch_event) {
-    SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, warps * 32, stream, comm_launch_event);
+    SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, warps * WARPSIZE, stream, comm_launch_event);
     if (comm->use_mc && (comm->memflags[handler] & NVTE_UB_MEM_MC_CREATED)) {
       callranks_rsMC(2) callranks_rsMC(4) callranks_rsMC(8) callranks_rsMC(16) callranks_rsMC(32)
     } else {
       callranks_rs(2) callranks_rs(4) callranks_rs(8) callranks_rs(16) callranks_rs(32)
     }
   } else {
-    SETUP_LAUNCH_CONFIG(sms, warps * 32, stream);
+    SETUP_LAUNCH_CONFIG(sms, warps * WARPSIZE, stream);
     if (comm->use_mc && (comm->memflags[handler] & NVTE_UB_MEM_MC_CREATED)) {
       callranks_rsMC(2) callranks_rsMC(4) callranks_rsMC(8) callranks_rsMC(16) callranks_rsMC(32)
     } else {
@@ -1872,11 +1978,11 @@ void reducescatter2_userbuff_stridedoutput(void *output, const int handler, cons
 
   if (elements < 64) return;
   int sms = ar_nvsize == 1 ? 2 : comm->sms;
-  int warps = comm->threads / 32;
+  int warps = comm->threads / WARPSIZE;
   if (warps < ar_nvsize) warps = ar_nvsize;
 
   if (comm_launch_event) {
-    SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, warps * 32, stream, comm_launch_event);
+    SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, warps * WARPSIZE, stream, comm_launch_event);
     if (comm->use_mc && (comm->memflags[handler] & NVTE_UB_MEM_MC_CREATED)) {
       callranks_rs_oopMC(2) callranks_rs_oopMC(4) callranks_rs_oopMC(8) callranks_rs_oopMC(16)
           callranks_rs_oopMC(32)
@@ -1885,7 +1991,7 @@ void reducescatter2_userbuff_stridedoutput(void *output, const int handler, cons
           callranks_rs_oop(32)
     }
   } else {
-    SETUP_LAUNCH_CONFIG(sms, warps * 32, stream);
+    SETUP_LAUNCH_CONFIG(sms, warps * WARPSIZE, stream);
     if (comm->use_mc && (comm->memflags[handler] & NVTE_UB_MEM_MC_CREATED)) {
       callranks_rs_oopMC(2) callranks_rs_oopMC(4) callranks_rs_oopMC(8) callranks_rs_oopMC(16)
           callranks_rs_oopMC(32)
@@ -1918,15 +2024,15 @@ void reducescatter2_userbuff_stridedoutput_fp8(void *output, float *scale, const
   assert(comm->sm_arch >= 9);
   if (elements < 128) return;
   int sms = ar_nvsize == 1 ? 2 : comm->sms;
-  int warps = comm->threads / 32;
+  int warps = comm->threads / WARPSIZE;
   if (warps < ar_nvsize) warps = ar_nvsize;
 
   if (comm_launch_event) {
-    SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, warps * 32, stream, comm_launch_event);
+    SETUP_LAUNCH_CONFIG_WITH_COMPLETION_EVENT(sms, warps * WARPSIZE, stream, comm_launch_event);
     callranks_rs_oop_fp8(2) callranks_rs_oop_fp8(4) callranks_rs_oop_fp8(8) callranks_rs_oop_fp8(16)
         callranks_rs_oop_fp8(32)
   } else {
-    SETUP_LAUNCH_CONFIG(sms, warps * 32, stream);
+    SETUP_LAUNCH_CONFIG(sms, warps * WARPSIZE, stream);
     callranks_rs_oop_fp8(2) callranks_rs_oop_fp8(4) callranks_rs_oop_fp8(8) callranks_rs_oop_fp8(16)
         callranks_rs_oop_fp8(32)
   }
@@ -2053,7 +2159,11 @@ __global__ void __launch_bounds__(MAX_THREADS)
     atomicAdd_system(flagptr,
                      1);  // otherwise need local SM sync before sending flag
   } else {                // 0 bytes and 1 SM only
+#if defined(__gfx928__)
+    *flagptr = *flagptr + 1;
+#else
     atomicAdd_system(flagptr, 1);
+#endif
   }
 }
 
@@ -2196,7 +2306,13 @@ __global__ void __launch_bounds__(MAX_THREADS)
     // Decrement atomic val to signal current output tile finish
     if (counters) {
       ((unsigned int *)counters)[0] = 0;
+#ifdef __HIP_PLATFORM_AMD__
+      __threadfence_system();
+      // __threadfence();
+      // __syncthreads()
+#else
       asm volatile("fence.sc.gpu;\n");
+#endif
     }
   }
 }
@@ -2267,7 +2383,13 @@ __global__ void __launch_bounds__(MAX_THREADS) kuserbuffers_pushsendrecv_multiat
       // Decrement atomic val to signal current output tile finish
       if (counters) {
         ((unsigned int *)counters)[recv_chunk_id /*chunk_i+1*/] = 0;
+#ifdef __HIP_PLATFORM_AMD__
+        __threadfence_system();
+        // __threadfence();
+        // __syncthreads()
+#else  
         asm volatile("fence.sc.gpu;\n");
+#endif
       }
     }
 
@@ -2584,7 +2706,13 @@ static __global__ void producer_kernel(void *atomic_ptr, int chunk_i) {
   // COMM kernel need to explicitely flash gmem.
   // GEMM kernel already executed, and can not see gmem
   // change without COMM kernel explicitely make change
+#ifdef __HIP_PLATFORM_AMD__
+  __threadfence_system();
+  // __threadfence();
+  // __syncthreads()
+#else
   asm volatile("fence.sc.gpu;\n");
+#endif
 }
 
 // consumer
@@ -2594,7 +2722,13 @@ static __global__ void consumer_kernel(void *atomic_ptr, int chunk_i) {
     while (0 != (atomicCAS((unsigned int *)atomic_ptr + chunk_i, 0, 0))) {
     }
     ((unsigned int *)atomic_ptr)[chunk_i] = 1;
+#ifdef __HIP_PLATFORM_AMD__
+    __threadfence_system();
+    // __threadfence();
+    // __syncthreads()
+#else
     asm volatile("fence.sc.gpu;\n");
+#endif
   }
 }
 
@@ -2606,7 +2740,13 @@ static __global__ void consumer_batch_kernel(void *atomic_ptr, int first_chunk_i
       while (0 != (atomicCAS((unsigned int *)atomic_ptr + i, 0, 0))) {
       }
       ((unsigned int *)atomic_ptr)[i] = 1;
+#ifdef __HIP_PLATFORM_AMD__
+      __threadfence_system();
+      // __threadfence();
+      // __syncthreads()
+#else
       asm volatile("fence.sc.gpu;\n");
+#endif
     }
   }
 }
@@ -2748,7 +2888,11 @@ __global__ void __launch_bounds__(MAX_THREADS / 4)
 }
 
 void reduce_bf16(void *inputs, void *output, int num_inputs, int input_size, cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  constexpr int nvec = 8;
+#else
   constexpr int nvec = 32;
+#endif
   assert(input_size % nvec == 0);
   const int num_aligned_elements_per_input = input_size / nvec;
   const int tot_input_size = input_size * num_inputs;

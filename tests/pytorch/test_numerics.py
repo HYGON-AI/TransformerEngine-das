@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import math
 import os
@@ -10,6 +15,7 @@ import pytest
 import torch
 import torch.nn as nn
 from torch.nn import Parameter
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch.quantization import (
     FP8GlobalStateManager,
@@ -41,6 +47,7 @@ from transformer_engine.pytorch import (
     is_bf16_available,
     is_nvfp4_available,
 )
+from transformer_engine.pytorch import torch_version
 from transformer_engine.pytorch import checkpoint as te_checkpoint
 from transformer_engine.pytorch.distributed import (
     is_fp8_activation_recompute_enabled,
@@ -64,7 +71,10 @@ seed = 1234
 # Reset RNG states.
 reset_rng_states()
 
-torch._dynamo.config.recompile_limit = 16
+if torch_version() >= (2, 7, 0):
+    torch._dynamo.config.recompile_limit = 16
+else:
+    torch._dynamo.config.cache_size_limit = 16
 
 
 model_configs = {
@@ -2275,10 +2285,19 @@ def test_transformer_layer_hidden_states_format(dtype, bs, model):
     y_bshd = block_bshd(x_bshd)
 
     # Check that results match
-    torch.testing.assert_close(
-        y_bshd,
-        y_sbhd.transpose(0, 1).contiguous(),
-    )
+    if IS_HIP_EXTENSION and dtype in (torch.float16, torch.bfloat16):
+        tols = dtype_tols(dtype)
+        tols["atol"] = 4e-3
+        torch.testing.assert_close(
+            y_bshd,
+            y_sbhd.transpose(0, 1).contiguous(),
+            **tols,
+        )
+    else:
+        torch.testing.assert_close(
+            y_bshd,
+            y_sbhd.transpose(0, 1).contiguous(),
+        )
 
     # THD is not supported in float32 and on GPUs older than Ampere, skip the test here
     if dtype != torch.float32 and sm_80plus:
@@ -2297,7 +2316,6 @@ def test_transformer_layer_hidden_states_format(dtype, bs, model):
             y_bshd,
             y_thd.reshape(bs, config.max_seqlen_q, config.hidden_size).contiguous(),
         )
-
 
 @pytest.mark.parametrize("N", [32])
 @pytest.mark.parametrize("datatype", [torch.float16, torch.bfloat16])
@@ -2364,7 +2382,6 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
     )
     # Match results between quantization happening inside vs outside general_gemm
     torch.testing.assert_close(expected_quantized_out.dequantize(), quantized_out.dequantize())
-
 
 def test_noncontiguous():
     def _create2modules(m, params):

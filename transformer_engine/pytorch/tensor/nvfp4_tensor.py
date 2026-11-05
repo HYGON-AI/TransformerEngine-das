@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Tensor class with NVFP4 data"""
 from __future__ import annotations
@@ -14,7 +19,7 @@ import torch
 import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import NVFP4BlockScaling, Recipe
-from ..constants import NVFP4_BLOCK_SCALING_SIZE, dist_group_type, DType
+from ..constants import NVFP4_BLOCK_SCALING_SIZE, dist_group_type, fp4_block_scaling_size, DType
 from ..utils import (
     canonicalize_process_group,
     devices_match,
@@ -264,9 +269,10 @@ class NVFP4Quantizer(Quantizer):
             return False
         if inp.ndim < 2:
             return False
-        if inp.shape[-1] % NVFP4_BLOCK_SCALING_SIZE != 0:
+        block_size = fp4_block_scaling_size()
+        if inp.shape[-1] % block_size != 0:
             return False
-        if math.prod(inp.shape[:-1]) % NVFP4_BLOCK_SCALING_SIZE != 0:
+        if math.prod(inp.shape[:-1]) % block_size != 0:
             return False
         return True
 
@@ -286,24 +292,24 @@ class NVFP4Quantizer(Quantizer):
         Returns
         -------
         Tuple[int, int]
-            Shape of the scaling tensor as (outer_dim, inner_dim)
-            For NVFP4 1D blockwise quantization, blocksize is 16
-            - If columnwise: (round_to_multiple(K, 128), round_to_multiple(roundup(M / 16), 4))
-            - If rowwise: (round_to_multiple(M, 128), round_to_multiple(roundup(K / 16), 4))
-        Swizzle kernel will be performed before GEMM to suit the need of CuBLAS.
-        CuBLAS doc: https://docs.nvidia.com/cuda/cublas/index.html#d-block-scaling-factors-layout
+            Shape of the scaling tensor as (outer_dim, inner_dim).
+
+            Block size is 16 on CUDA NVFP4 and 32 on HIP standard MXFP4.
+            Scale tensors are padded to multiples of 128 along the outer
+            dimension for GEMM-ready swizzled layouts.
         """
         M, K = 1, 1
         M = math.prod(shape[:-1])
         K = shape[-1]
 
+        block_size = fp4_block_scaling_size()
         if columnwise:
             outer = round_up_to_nearest_multiple(K, 128)
-            inner = round_up_to_nearest_multiple(math.ceil(M / NVFP4_BLOCK_SCALING_SIZE), 4)
+            inner = round_up_to_nearest_multiple(math.ceil(M / block_size), 4)
             return (outer, inner)
         # rowwise
         outer = round_up_to_nearest_multiple(M, 128)
-        inner = round_up_to_nearest_multiple(math.ceil(K / NVFP4_BLOCK_SCALING_SIZE), 4)
+        inner = round_up_to_nearest_multiple(math.ceil(K / block_size), 4)
         return (outer, inner)
 
     @staticmethod

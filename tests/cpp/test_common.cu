@@ -2,8 +2,12 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
-
 
 #include "test_common.h"
 
@@ -65,8 +69,12 @@ const std::string &typeName(DType type) {
     {DType::kBFloat16, "bfloat16"},
     {DType::kFloat8E4M3, "float8e4m3"},
     {DType::kFloat8E5M2, "float8e5m2"},
-    {DType::kFloat8E8M0, "float8e8m0"},
-    {DType::kFloat4E2M1, "float4e2m1"}};
+    {DType::kFloat8E8M0, "float8e8m0"}
+    #if FP4_TYPE_SUPPORTED
+    ,
+    {DType::kFloat4E2M1, "float4e2m1"}
+    #endif
+  };
   return name_map.at(type);
 }
 
@@ -179,19 +187,37 @@ std::pair<scale_inv_meta, scale_inv_meta> get_scales(const NVTEShape& shape,
     NVTE_CHECK(first_dim % 32 == 0);
 
     scale_inv_meta ret_rowwise, ret_colwise;
-
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
     size_t scale_dim_Y = DIVUP_TO_MULTIPLE(first_dim, scale_tensor_alignment_Y_rowwise);
-    size_t scale_dim_X = DIVUP_TO_MULTIPLE(DIVUP(last_dim, 16lu), scale_tensor_alignment_X_rowwise);
+    size_t scale_dim_X =
+        DIVUP_TO_MULTIPLE(DIVUP(last_dim, 32lu), scale_tensor_alignment_X_rowwise);
     ret_rowwise.shape = {scale_dim_Y, scale_dim_X};
 
     size_t scale_dim_Y_t = DIVUP_TO_MULTIPLE(last_dim, scale_tensor_alignment_Y_rowwise);
-    size_t scale_dim_X_t = DIVUP_TO_MULTIPLE(DIVUP(first_dim, 16lu), scale_tensor_alignment_X_rowwise);
+    size_t scale_dim_X_t =
+        DIVUP_TO_MULTIPLE(DIVUP(first_dim, 32lu), scale_tensor_alignment_X_rowwise);
+    ret_colwise.shape = {scale_dim_Y_t, scale_dim_X_t};
+
+    ret_rowwise.type = DType::kFloat8E8M0;
+    ret_rowwise.type_size_bits = typeToNumBits(DType::kFloat8E8M0);
+    ret_colwise.type = DType::kFloat8E8M0;
+    ret_colwise.type_size_bits = typeToNumBits(DType::kFloat8E8M0);
+#else
+    size_t scale_dim_Y = DIVUP_TO_MULTIPLE(first_dim, scale_tensor_alignment_Y_rowwise);
+    size_t scale_dim_X =
+        DIVUP_TO_MULTIPLE(DIVUP(last_dim, 16lu), scale_tensor_alignment_X_rowwise);
+    ret_rowwise.shape = {scale_dim_Y, scale_dim_X};
+
+    size_t scale_dim_Y_t = DIVUP_TO_MULTIPLE(last_dim, scale_tensor_alignment_Y_rowwise);
+    size_t scale_dim_X_t =
+        DIVUP_TO_MULTIPLE(DIVUP(first_dim, 16lu), scale_tensor_alignment_X_rowwise);
     ret_colwise.shape = {scale_dim_Y_t, scale_dim_X_t};
 
     ret_rowwise.type = DType::kFloat8E4M3;
     ret_rowwise.type_size_bits = typeToNumBits(DType::kFloat8E4M3);
     ret_colwise.type = DType::kFloat8E4M3;
     ret_colwise.type_size_bits = typeToNumBits(DType::kFloat8E4M3);
+#endif
 
     return {ret_rowwise, ret_colwise};
   }
@@ -206,13 +232,13 @@ std::pair<scale_inv_meta, scale_inv_meta> get_scales(const NVTEShape& shape,
     scale_inv_meta ret_rowwise, ret_colwise;
 
     {
-      size_t scale_dim_0 = DIVUP(first_dim, 128lu);
-      size_t scale_dim_1 = DIVUP(DIVUP(last_dim, 128lu), 4) * 4;
+      auto scale_dim_0 = DIVUP(first_dim, static_cast<size_t>(blockwise_fp8_block_len()));
+      auto scale_dim_1 = DIVUP(DIVUP(last_dim, static_cast<size_t>(blockwise_fp8_block_len())), 4) * 4;
       ret_rowwise.shape = {scale_dim_0, scale_dim_1};
     }
     {
-      size_t scale_dim_0 = DIVUP(last_dim, 128lu);
-      size_t scale_dim_1 = DIVUP(DIVUP(first_dim, 128lu), 4) * 4;
+      auto scale_dim_0 = DIVUP(last_dim, static_cast<size_t>(blockwise_fp8_block_len()));
+      auto scale_dim_1 = DIVUP(DIVUP(first_dim, static_cast<size_t>(blockwise_fp8_block_len())), 4) * 4;
       ret_colwise.shape = {scale_dim_0, scale_dim_1};
     }
     ret_rowwise.type = DType::kFloat32;
@@ -232,13 +258,13 @@ std::pair<scale_inv_meta, scale_inv_meta> get_scales(const NVTEShape& shape,
     scale_inv_meta ret_rowwise, ret_colwise;
 
     {
-      size_t scale_dim_0 = DIVUP(last_dim, 128lu);
-      size_t scale_dim_1 = DIVUP(first_dim, 4) * 4;
+      auto scale_dim_0 = DIVUP(last_dim, static_cast<size_t>(blockwise_fp8_block_len()));
+      auto scale_dim_1 = DIVUP(first_dim, 4) * 4;
       ret_rowwise.shape = {scale_dim_0, scale_dim_1};
     }
     {
-      size_t scale_dim_0 = DIVUP(first_dim, 128lu);
-      size_t scale_dim_1 = DIVUP(last_dim, 4) * 4;
+      auto scale_dim_0 = DIVUP(first_dim, static_cast<size_t>(blockwise_fp8_block_len()));
+      auto scale_dim_1 = DIVUP(last_dim, 4) * 4;
       ret_colwise.shape = {scale_dim_0, scale_dim_1};
     }
     ret_rowwise.type = DType::kFloat32;
@@ -305,7 +331,12 @@ Tensor::Tensor(const std::string& name,
   // Allocate row-wise data
   if (rowwise) {
     data_rowwise_.emplace(product(shape), type);
+#if FP4_TYPE_SUPPORTED
+    const DType rowwise_type = (scaling_mode == NVTE_NVFP4_1D_SCALING) ? DType::kFloat4E2M1 : type;
+    tensor_.set_rowwise_data(data_rowwise_->gpu_buffer(), rowwise_type, shape);
+#else
     tensor_.set_rowwise_data(data_rowwise_->gpu_buffer(), type, shape);
+#endif
   }
 
   // Allocate column-wise data
@@ -341,9 +372,14 @@ Tensor::Tensor(const std::string& name,
 
     // Allocate buffer
     data_columnwise_.emplace(product(columnwise_shape), type);
-
+#if FP4_TYPE_SUPPORTED
+    // Set column-wise data buffer
+    const DType colwise_type = (scaling_mode == NVTE_NVFP4_1D_SCALING) ? DType::kFloat4E2M1 : type;
+    tensor_.set_columnwise_data(data_columnwise_->gpu_buffer(), colwise_type, columnwise_shape);
+#else
     // Configure TE tensor
     tensor_.set_columnwise_data(data_columnwise_->gpu_buffer(), type, columnwise_shape);
+#endif
   }
 
   // Allocate recipe-specific buffers
@@ -613,8 +649,13 @@ void compareResults_sequential(const std::string &name, Tensor &test,
     const T *test_data = rowwise ? test.rowwise_cpu_dptr<T>() : test.columnwise_cpu_dptr<T>();
     const T *ref_data = reinterpret_cast<const T*>(ref);
     for (size_t i = 0; i < N; ++i) {
+#ifndef __HIP_PLATFORM_AMD__
       double t = static_cast<double>(test_data[i]);
       double r = static_cast<double>(ref_data[i]);
+#else
+      double t = static_cast<double>(static_cast<float>(test_data[i]));
+      double r = static_cast<double>(static_cast<float>(ref_data[i]));
+#endif
       bool mismatch = fabs(t - r) > atol && (r == 0 || fabs((t - r) / r) > rtol);
       /* For Float32 the floating point comparison is enough to error out */
       bool assertion = mismatch && test.dtype() == DType::kFloat32;
@@ -624,9 +665,19 @@ void compareResults_sequential(const std::string &name, Tensor &test,
         const double mean = (t + r) / 2;
         const double mean_p = mean >= 0 ? mean * (1 + 1e-6) : mean * (1 - 1e-6);
         const double mean_m = mean >= 0 ? mean * (1 - 1e-6) : mean * (1 + 1e-6);
+#ifndef __HIP_PLATFORM_AMD__
         const double cast_mean_p = static_cast<double>(static_cast<T>(mean_p));
         const double cast_mean_m = static_cast<double>(static_cast<T>(mean_m));
+#else
+        const double cast_mean_p = static_cast<double>(static_cast<float>(static_cast<T>(static_cast<float>(mean_p))));
+        const double cast_mean_m = static_cast<double>(static_cast<float>(static_cast<T>(static_cast<float>(mean_m))));
+#endif
+
+#ifdef __HIP_PLATFORM_AMD__
+        assertion = !(cast_mean_m == std::min<double>(t,r) && cast_mean_p == std::max<double>(t,r));
+#else
         assertion = !(cast_mean_m == std::min(t,r) && cast_mean_p == std::max(t,r));
+#endif
       }
       std::string direction = rowwise ? "rowwise" : "columnwise";
       if (assertion) {
@@ -662,8 +713,13 @@ static size_t getFirstMismatchIdx(const DType data_type, const T* test_data, con
     size_t thread_mismatches = 0;
     #pragma omp for schedule(static)
     for (size_t i = 0; i < N; ++i) {
-      double t = static_cast<double>(test_data[i]);
-      double r = static_cast<double>(ref_data[i]);
+#ifndef __HIP_PLATFORM_AMD__
+    double t = static_cast<double>(test_data[i]);
+    double r = static_cast<double>(ref_data[i]);
+#else
+    double t = static_cast<double>(static_cast<float>(test_data[i]));
+    double r = static_cast<double>(static_cast<float>(ref_data[i]));
+#endif
 
       bool mismatch = fabs(t - r) > atol && (r == 0 || fabs((t - r) / r) > rtol);
       /* For Float32 the floating point comparison is enough to error out */
@@ -674,9 +730,18 @@ static size_t getFirstMismatchIdx(const DType data_type, const T* test_data, con
         const double mean = (t + r) / 2;
         const double mean_p = mean >= 0 ? mean * (1 + 1e-6) : mean * (1 - 1e-6);
         const double mean_m = mean >= 0 ? mean * (1 - 1e-6) : mean * (1 + 1e-6);
-        const double cast_mean_p = static_cast<double>(static_cast<T>(mean_p));
-        const double cast_mean_m = static_cast<double>(static_cast<T>(mean_m));
-        assertion = !(cast_mean_m == std::min(t,r) && cast_mean_p == std::max(t,r));
+#ifndef __HIP_PLATFORM_AMD__
+      const double cast_mean_p = static_cast<double>(static_cast<T>(mean_p));
+      const double cast_mean_m = static_cast<double>(static_cast<T>(mean_m));
+#else
+      const double cast_mean_p = static_cast<double>(static_cast<float>(static_cast<T>(static_cast<float>(mean_p))));
+      const double cast_mean_m = static_cast<double>(static_cast<float>(static_cast<T>(static_cast<float>(mean_m))));
+#endif
+#ifdef __HIP_PLATFORM_AMD__
+      assertion = !(cast_mean_m == std::min<double>(t,r) && cast_mean_p == std::max<double>(t,r));
+#else
+      assertion = !(cast_mean_m == std::min(t,r) && cast_mean_p == std::max(t,r));
+#endif
       }
       if (assertion) {
         if (i < first_mismatch_idx) {
@@ -703,8 +768,13 @@ void compareResults_parallel(const std::string &name, Tensor &test, const void *
 
     const size_t i = getFirstMismatchIdx<T>(test.dtype(), test_data, ref_data, N, atol, rtol, mismatches);
     if ((i != N) && (mismatches > tolerable_mismatches_limit)) {
+#ifndef __HIP_PLATFORM_AMD__
       const double t = static_cast<double>(test_data[i]);
       const double r = static_cast<double>(ref_data[i]);
+#else
+      const double t = static_cast<double>(static_cast<float>(test_data[i]));
+      const double r = static_cast<double>(static_cast<float>(ref_data[i]));
+#endif
       std::string direction = rowwise ? "rowwise" : "columnwise";
 
       GTEST_FAIL() << mismatches << " mismatche(s) which is more than tolerable mismatch limit of "
@@ -730,8 +800,13 @@ void compareResults(const std::string &name, Tensor &test, const void *ref,
 
 void compareResults(const std::string &name, const float test, const float ref,
                     double atol, double rtol) {
+#ifndef __HIP_PLATFORM_AMD__
   double t = static_cast<double>(test);
   double r = static_cast<double>(ref);
+#else
+  double t = static_cast<double>(static_cast<float>(test));
+  double r = static_cast<double>(static_cast<float>(ref));
+#endif
   bool mismatch = fabs(t - r) > atol && (r == 0 || fabs((t - r) / r) > rtol);
   ASSERT_FALSE(mismatch) << "Error in " << name << std::endl
                          << "Mismatch: " << t << " vs " << r;
@@ -896,7 +971,11 @@ void generate_data_uniformly(T* data, const size_t size, std::mt19937* gen) {
     std::uniform_real_distribution<> dis(-2.0, 1.0);
 
     for (int i = idx_min; i < idx_max; ++i) {
+#ifndef __HIP_PLATFORM_AMD__
       data[i] = static_cast<T>(dis(gen_local));
+#else
+      data[i] = static_cast<T>(static_cast<float>(dis(gen_local)));
+#endif
     }
   }
   gen->discard(size * rng_calls_per_val);

@@ -2,10 +2,17 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda.h>
 #include <cudaTypedefs.h>
+#endif
 
 #include "../common.h"
 #include "../util/cuda_driver.h"
@@ -173,9 +180,11 @@ struct PermuteParams {
   PermuteSlot slots[kMaxPermuteTensors];
 };
 
+#ifndef __HIP_PLATFORM_AMD__
 struct TmaMapParams {
   CUtensorMap maps[kMaxPermuteTensors];
 };
+#endif
 
 // ---------- path 3: fallback_not_vec_aligned ----------
 
@@ -364,6 +373,7 @@ __launch_bounds__(fallback_permute_threads) __global__
 
 // ---------- path 1: TMA ----------
 
+#ifndef __HIP_PLATFORM_AMD__
 constexpr int tma_permute_threads = 128;
 constexpr int tma_permute_s_tile_default = 32;
 
@@ -583,6 +593,7 @@ static void create_strided_tensor_map(CUtensorMap &map, void *ptr, DType dtype, 
                          static_cast<uint32_t>(d), 1, 1, static_cast<uint32_t>(s_tile));
   }
 }
+#endif
 
 void multi_tensor_transpose_to_bhsd(Tensor *inputs, Tensor *outputs, size_t num_tensors,
                                     NVTE_QKV_Format original_format, cudaStream_t stream) {
@@ -600,7 +611,9 @@ void multi_tensor_transpose_to_bhsd(Tensor *inputs, Tensor *outputs, size_t num_
   size_t s_max = 0, h_max = 0, s_min = SIZE_MAX;
   size_t d_in_max = 0, d_out_max = 0;
   bool any_not_vec_aligned = false;
+#ifndef __HIP_PLATFORM_AMD__
   bool all_tma_ok = true;
+#endif
 
   for (size_t i = 0; i < num_tensors; ++i) {
     const size_t H = outputs[i].shape()[1];
@@ -614,10 +627,13 @@ void multi_tensor_transpose_to_bhsd(Tensor *inputs, Tensor *outputs, size_t num_
     d_in_max = std::max(d_in_max, D_in);
     d_out_max = std::max(d_out_max, D_out);
     if ((D_in * elem_size) % 4 != 0) any_not_vec_aligned = true;
+#ifndef __HIP_PLATFORM_AMD__
     const size_t inner = D_in * elem_size;
     if (inner < 32 || inner % 16 != 0) all_tma_ok = false;
+#endif
   }
 
+#ifndef __HIP_PLATFORM_AMD__
   if (all_tma_ok) {
     const int sm = cuda::sm_arch(cuda::current_device());
     if (sm < 100) {
@@ -636,12 +652,14 @@ void multi_tensor_transpose_to_bhsd(Tensor *inputs, Tensor *outputs, size_t num_
       }
     }
   }
+#endif
 
   // Dispatch order:
   //  1. TMA path: SM 10.0+, D_in*elem >= 32 && 16-aligned, supported dtype,
   //     and s_tile*D_in*elem is uint4-aligned.
   //  2. Fallback path (vec-aligned): vectorized loads/stores when D_in*elem % 4 == 0.
   //  3. Fallback path (not-vec-aligned): shared-memory transpose when D_in*elem % 4 != 0.
+#ifndef __HIP_PLATFORM_AMD__
   if (all_tma_ok) {
     const size_t s_tile = std::min(static_cast<size_t>(tma_permute_s_tile_default), s_min);
     bool tma_aligned = true;
@@ -681,6 +699,7 @@ void multi_tensor_transpose_to_bhsd(Tensor *inputs, Tensor *outputs, size_t num_
       return;
     }
   }
+#endif
 
   if (!any_not_vec_aligned) {
     const unsigned int permute_s_splits = std::max(

@@ -3,6 +3,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import argparse
 import datetime
@@ -28,6 +30,7 @@ from transformer_engine.common.recipe import (
 from transformer_engine.pytorch import Float8CurrentScalingQuantizer, NVFP4Quantizer
 from transformer_engine.pytorch.constants import NVFP4_BLOCK_SCALING_SIZE
 from transformer_engine.pytorch.distributed import gather_along_first_dim
+from transformer_engine.pytorch.utils import is_gfx936
 from run_layer_with_overlap import _compare_tensors
 
 SEQ_LEN, BATCH_SIZE = 16, 16
@@ -203,6 +206,10 @@ def _get_tolerances(dtype):
         return {"rtol": 0.125, "atol": 0.0625}
 
     if dtype == torch.float16:
+        # gfx936 may select FP16 GEMM/reduction kernels whose accumulation order
+        # differs slightly between the single-GPU and tensor-parallel paths.
+        if is_gfx936():
+            return {"rtol": 2e-3, "atol": 1e-5}
         return {"rtol": 1e-3, "atol": 1e-5}
     if dtype == torch.bfloat16:
         return {"rtol": 1.6e-2, "atol": 1e-5}

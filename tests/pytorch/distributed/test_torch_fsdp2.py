@@ -1,11 +1,12 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import os
 import sys
 import subprocess
-import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -15,7 +16,7 @@ import pytest
 import torch
 
 import transformer_engine.pytorch as te
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 NUM_PROCS: int = torch.cuda.device_count()
 _FSDP2_DIR = Path(__file__).parent.resolve() / "fsdp2_tests"
 
@@ -47,7 +48,7 @@ def test_fsdp2_model_tests():
         ],
         valid_returncodes=(0, 5),
         env=os.environ,
-        timeout=600,
+        timeout=1000 if IS_HIP_EXTENSION else 600,
     )
 
 

@@ -2,8 +2,16 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -25,7 +33,11 @@ struct QuantizationOptions {
   size_t block_scaling_dim = 2u;
 };
 
+#ifdef __HIP_PLATFORM_AMD__
+size_t kBlockLen = static_cast<size_t>(blockwise_fp8_block_len());
+#else
 constexpr size_t kBlockLen = 128;
+#endif
 
 enum ProcessingMethod {
   CAST_ONLY,
@@ -50,7 +62,11 @@ void scales_from_amax(float amax, const QuantizationOptions& opts, float* qscale
   float input_type_max_val = Quantized_Limits<InputType>::max();
   float quant_type_max_val = Quantized_Limits<OutputType>::max();
   float eps = opts.amax_epsilon;
+#ifdef __HIP_PLATFORM_AMD__
+  amax = amax > eps? amax: eps;
+#else
   amax = std::max(amax, eps);
+#endif
   float qscale = quant_type_max_val / amax;
   if (std::isinf(qscale)) {
     qscale = input_type_max_val;
@@ -76,8 +92,13 @@ template <typename InputType, typename OutputType>
 void ref_quantize(const ProcessingMethod processing_method, const InputType* input,
                   const std::pair<size_t, size_t>& input_hw, OutputType* output, float* scale_inv,
                   OutputType* output_t, float* scale_inv_t, const QuantizationOptions& opts) {
+#ifdef __HIP_PLATFORM_AMD__
+  size_t kBlockLenX = kBlockLen;
+  size_t kBlockLenY = kBlockLen;
+#else
   constexpr size_t kBlockLenX = kBlockLen;
   constexpr size_t kBlockLenY = kBlockLen;
+#endif
 
   auto quantize_element = [](InputType element, float qscale) -> OutputType {
     // Scale in FP32 and cast result to nearest FP8.
@@ -101,7 +122,11 @@ void ref_quantize(const ProcessingMethod processing_method, const InputType* inp
             continue;
           }
           float val = static_cast<float>(input[y_pos * width + x_pos]);
+          #ifdef __HIP_PLATFORM_AMD__
+          amax = amax > std::abs(val)? amax: std::abs(val);
+          #else
           amax = std::max(amax, std::abs(val));
+          #endif
         }
       }
 
@@ -149,7 +174,11 @@ void ref_quantize_onedimensional_blocks(const ProcessingMethod processing_method
   float input_type_max_val = Quantized_Limits<InputType>::max();
   float quant_type_max_val = Quantized_Limits<OutputType>::max();
 
+#ifdef __HIP_PLATFORM_AMD__
+  size_t kBlockLenX = kBlockLen;
+#else
   constexpr size_t kBlockLenX = kBlockLen;
+#endif
 
   auto quantize_element = [](InputType element, float qscale) -> OutputType {
     // Scale in FP32 and cast result to nearest FP8.
@@ -172,7 +201,11 @@ void ref_quantize_onedimensional_blocks(const ProcessingMethod processing_method
             continue;
           }
           float val = static_cast<float>(input[y * width + x_pos]);
+          #ifdef __HIP_PLATFORM_AMD__
+          amax = amax > std::abs(val)? amax: std::abs(val);
+          #else
           amax = std::max(amax, std::abs(val));
+          #endif
         }
 
         // We've calculated amax for a tile. Calculate scale and
@@ -204,7 +237,11 @@ void ref_quantize_onedimensional_blocks(const ProcessingMethod processing_method
             continue;
           }
           float val = static_cast<float>(input[x + y_pos * width]);
+          #ifdef __HIP_PLATFORM_AMD__
+          amax = amax > std::abs(val)? amax: std::abs(val);
+          #else
           amax = std::max(amax, std::abs(val));
+          #endif
         }
 
         // We've calculated amax for a tile. Calculate scale and
@@ -395,7 +432,6 @@ void runTestCaseOneDimensionalBlocks(const ProcessingMethod processing_method,
 
   float atol = 0.0;
   float rtol = 0.0;
-
   if (rowwise) {
     compareResults("output_c", output_c, ref_output.get(), true, atol, rtol);
     compare_scaling_factors_one_dimensional_blocks("scale_inv",

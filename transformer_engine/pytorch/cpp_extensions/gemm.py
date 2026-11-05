@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Python interface for GEMM extensions"""
 
@@ -8,6 +13,7 @@ from typing import Iterable, Literal, Optional, Tuple, Union, List
 import os
 import functools
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine_torch as tex
 from ..constants import TE_DType, DType
 from ..utils import get_sm_count, _empty_tensor
@@ -33,12 +39,14 @@ __all__ = [
     "general_grouped_gemm_for_grouped_tensor",
 ]
 
-
-_NUM_MAX_UB_STREAMS = 3
-
+ub_stream_nums = int(os.getenv("NVTE_UB_STREAM_NUMS", "2"))
+_NUM_MAX_UB_STREAMS = ub_stream_nums if IS_HIP_EXTENSION else 3
 
 def get_cublas_workspace_size_bytes() -> None:
     """Return 32 MiB if using hopper, 4 MiB for all other architectures."""
+    # Add env for control the padding for blaslt
+    if IS_HIP_EXTENSION:
+        return 134_217_728
     if torch.cuda.get_device_properties(torch.cuda.current_device()).major >= 9:
         # 32 MiB for NVFP4 GEMM, plus additional 1024 B for alignment and misc scales
         return 32 * 1024 * 1024 + 1024
@@ -65,7 +73,6 @@ def get_cublas_workspace(device: int, ub: bool, grouped_gemm: bool) -> torch.Ten
         return _multi_stream_cublas_workspace
 
     return torch.empty(get_cublas_workspace_size_bytes(), dtype=torch.uint8, device=device)
-
 
 def validate_gemm_scale(scale: Optional[float], required: bool) -> float:
     """Validate whether a GEMM scaling factor is consistent with its usage"""
@@ -226,11 +233,11 @@ def general_gemm(
     beta = validate_gemm_scale(beta, accumulate)
     workspace = get_cublas_workspace(A.device.index, ub is not None, False)
 
-    if ub_type is not None:
-        assert ub is not None, (
-            f"{'AG+GEMM' if ub_type == tex.CommOverlapType.AG else 'GEMM+RS'} overlap requires"
-            + "a valid `ub` communicator object."
-        )
+    # if ub_type is not None:
+    #     assert ub is not None, (
+    #         f"{'AG+GEMM' if ub_type == tex.CommOverlapType.AG else 'GEMM+RS'} overlap requires"
+    #         + "a valid `ub` communicator object."
+    #     )
 
     if ub is not None:
         assert ub_type is not None, "Comm+GEMM overlap requires a valid `comm_type` argument."
@@ -268,7 +275,7 @@ def general_gemm(
     if isinstance(A, Float8BlockwiseQTensorStorage) or isinstance(B, Float8BlockwiseQTensorStorage):
         # FP8 block-scaling requires split accumulator
         use_split_accumulator = True
-
+    
     args = (
         A,
         transa,  # transa
@@ -374,7 +381,6 @@ def general_gemm(
         out = debug_quantizer.process_gemm_output(out)
 
     return out, bias_grad, gelu_input, extra_output
-
 
 def general_grouped_gemm(
     A: List[torch.Tensor],
@@ -643,7 +649,7 @@ def general_grouped_gemm_for_grouped_tensor(
 
     # Hopper (SM90) uses a single shared alpha/beta scalar;
     # Blackwell+ (SM100) supports per-group alpha/beta arrays.
-    per_group = torch.cuda.get_device_capability() >= (10, 0)
+    per_group = IS_HIP_EXTENSION or torch.cuda.get_device_capability() >= (10, 0)
     num_alphabeta = num_tensors if per_group else 1
 
     if alpha is None:

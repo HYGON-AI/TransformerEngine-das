@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_UTIL_VECTORIZED_POINTWISE_H_
@@ -204,7 +206,9 @@ __launch_bounds__(unary_kernel_threads) __global__
       if constexpr (is_fp8<OutputType>::value) {
         temp = temp * s;
       }
-      storer.separate()[i] = static_cast<OutputType>(temp);
+
+        storer.separate()[i] = static_cast<OutputType>(temp);
+
     }
     storer.store(tid, N);
   }
@@ -262,7 +266,8 @@ __launch_bounds__(unary_kernel_threads) __global__
         temp = temp * s;
       }
 
-      storer.separate()[i] = static_cast<OutputType>(temp);
+        storer.separate()[i] = static_cast<OutputType>(temp);
+
     }
     storer.store(tid, N);
   }

@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_UTIL_CUDA_RUNTIME_H_
@@ -30,6 +35,16 @@ int current_device();
  */
 int sm_arch(int device_id = -1);
 
+#ifdef __HIP_PLATFORM_AMD__
+/* \brief Compute capability of device
+ *
+ * \param[in] device_id HIP device (default is current device)
+ *
+ * \return GPU arch name and compute capabilities string.
+ */
+const std::string &sm_arch_name(int device_id = -1);
+#endif
+
 /* \brief Number of multiprocessors on a device
  *
  * \param[in] device_id CUDA device (default is current device)
@@ -56,6 +71,7 @@ void stream_priority_range(int *low_priority, int *high_priority, int device_id 
  */
 bool supports_multicast(int device_id = -1);
 
+#ifndef __HIP_PLATFORM_AMD__
 /* \brief Path to CUDA Toolkit headers
  *
  * The path can be configured by setting NVTE_CUDA_INCLUDE_DIR in the
@@ -66,6 +82,7 @@ bool supports_multicast(int device_id = -1);
  * \return Path to include directory, or an empty string if not found
  */
 const std::string &include_directory(bool required = false);
+#endif
 
 /* \brief Version number of CUDA Toolkit headers
  *

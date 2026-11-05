@@ -2,13 +2,24 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <transformer_engine/topk.h>
 
 #include "../common.h"
+#ifndef __HIP_PLATFORM_AMD__
 #include "standalone_topk.cuh"
+#endif
 
+#ifdef __HIP_PLATFORM_AMD__
+void nvte_topk(cudaStream_t, const NVTETensor, const NVTETensor, NVTETensor, NVTETensor,
+               NVTETensor, int, int, int) {
+  NVTE_API_CALL(nvte_topk);
+  NVTE_ERROR("nvte_topk is not supported on ROCm.");
+}
+#else
 void nvte_topk(cudaStream_t stream, const NVTETensor keys_in, const NVTETensor lengths_in,
                NVTETensor keys_out, NVTETensor indices_out, NVTETensor workspace, int batch_size,
                int seq_len, int k) {
@@ -58,3 +69,4 @@ void nvte_topk(cudaStream_t stream, const NVTETensor keys_in, const NVTETensor l
 
 #undef DISPATCH_TOPK
 }
+#endif  // __HIP_PLATFORM_AMD__

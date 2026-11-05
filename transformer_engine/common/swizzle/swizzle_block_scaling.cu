@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <cuda_runtime.h>
@@ -14,6 +16,7 @@
 #include "../util/logging.h"
 #include "transformer_engine/transformer_engine.h"
 
+#ifndef __HIP_PLATFORM_AMD__
 namespace transformer_engine {
 namespace {
 constexpr uint32_t WARP_SIZE = 32;
@@ -320,11 +323,16 @@ void swizzle_block_scaling_to_mxfp8_scaling_factors(const Tensor* input, Tensor*
 }
 
 }  // namespace transformer_engine
+#endif
 
 void nvte_swizzle_block_scaling_to_mxfp8_scaling_factors(const NVTETensor input, NVTETensor output,
                                                          cudaStream_t stream) {
   NVTE_API_CALL(nvte_swizzle_block_scaling_to_mxfp8_scaling_factors);
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_CHECK(false, "nvte_swizzle_block_scaling_to_mxfp8_scaling_factors is not supported on rocm");
+#else
   using namespace transformer_engine;
   swizzle_block_scaling_to_mxfp8_scaling_factors(convertNVTETensorCheck(input),
                                                  convertNVTETensorCheck(output), stream);
+#endif
 }

@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 from __future__ import annotations
 
@@ -43,7 +45,8 @@ mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
 nvfp4_available, reason_for_no_nvfp4 = te.is_mxfp8_available(return_reason=True)
 quantization_list: list[Optional[str]] = [None]
 if fp8_available:
-    quantization_list.extend(("fp8_delayed_scaling", "fp8_current_scaling"))
+    quantization_list.append("fp8_delayed_scaling")
+    quantization_list.append("fp8_current_scaling")
 if mxfp8_available:
     quantization_list.append("mxfp8")
 if nvfp4_available:
