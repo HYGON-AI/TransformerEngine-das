@@ -513,7 +513,12 @@ void dispatch_scaled_softmax_forward(output_t *dst, const input_t *src, const in
         rtc_manager.compile(
             kernel_label,
             make_softmax_rtc_kernel_name<input_t>("scaled_softmax_warp_forward", log2_elements),
-            make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile, {"--use_fast_math"});
+            make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+            {"-ffast-math"});
+#else
+            {"--use_fast_math"});
+#endif
       }
       const acc_t rtc_scale = static_cast<acc_t>(scale);
       rtc_manager.launch(kernel_label, blocks, threads, 0, stream, dst, src, rtc_scale, batch_count,
@@ -631,7 +636,11 @@ void dispatch_scaled_masked_softmax_forward(output_t *dst, const input_t *src, c
                             make_softmax_rtc_kernel_name<input_t>(
                                 "scaled_masked_softmax_warp_forward", log2_elements),
                             make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                            {"-ffast-math"});
+#else
                             {"--use_fast_math"});
+#endif
       }
       const acc_t rtc_scale = static_cast<acc_t>(scale);
       rtc_manager.launch(kernel_label, blocks, threads, 0, stream, dst, src, mask, rtc_scale,
@@ -763,7 +772,11 @@ void dispatch_scaled_masked_softmax_backward(output_t *grad_input, const input_t
                             make_softmax_rtc_kernel_name<input_t>(
                                 "scaled_masked_softmax_warp_backward", log2_elements),
                             make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                            {"-ffast-math"});
+#else
                             {"--use_fast_math"});
+#endif
       }
       rtc_manager.launch(kernel_label, blocks, threads, 0, stream, grad_input, grad, output, scale,
                          batch_count, key_seq_len);
