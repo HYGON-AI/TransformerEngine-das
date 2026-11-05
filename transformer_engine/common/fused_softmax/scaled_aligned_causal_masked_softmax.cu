@@ -591,7 +591,11 @@ void dispatch_scaled_aligned_causal_masked_softmax_forward(output_t *dst, const 
                           make_softmax_rtc_kernel_name<input_t>(
                               "scaled_aligned_causal_masked_softmax_warp_forward", log2_elements),
                           make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                          {"-ffast-math"});
+#else
                           {"--use_fast_math"});
+#endif
     }
     const acc_t rtc_scale = static_cast<acc_t>(scale);
     rtc_manager.launch(kernel_label, grid_size, block_size, 0, stream, dst, src, rtc_scale,
@@ -662,7 +666,11 @@ void dispatch_scaled_aligned_causal_masked_softmax_backward(
                           make_softmax_rtc_kernel_name<input_t>(
                               "scaled_aligned_causal_masked_softmax_warp_backward", log2_elements),
                           make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                          {"-ffast-math"});
+#else
                           {"--use_fast_math"});
+#endif
     }
     rtc_manager.launch(kernel_label, grid_size, block_size, 0, stream, grad_input, grad, output,
                        scale, microbatches, query_seq_len, key_seq_len);

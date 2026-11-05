@@ -429,7 +429,11 @@ void dispatch_scaled_upper_triang_masked_softmax_forward(output_t *dst, const in
                             make_softmax_rtc_kernel_name<input_t>(
                                 "scaled_upper_triang_masked_softmax_warp_forward", log2_elements),
                             make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                            {"-ffast-math"});
+#else
                             {"--use_fast_math"});
+#endif
       }
       const acc_t rtc_scale = static_cast<acc_t>(scale);
       rtc_manager.launch(kernel_label, blocks, threads, 0, stream, dst, src, rtc_scale, batch_count,
@@ -565,7 +569,11 @@ void dispatch_scaled_upper_triang_masked_softmax_backward(output_t *grad_input, 
                             make_softmax_rtc_kernel_name<input_t>(
                                 "scaled_upper_triang_masked_softmax_warp_backward", log2_elements),
                             make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                            {"-ffast-math"});
+#else
                             {"--use_fast_math"});
+#endif
       }
       rtc_manager.launch(kernel_label, blocks, threads, 0, stream, grad_input, grad, output, scale,
                          batch_count, softmax_elements_stride, softmax_elements);
