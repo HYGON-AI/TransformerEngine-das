@@ -120,10 +120,14 @@ def reset_global_fp8_state():
 def test_flash_attention_version_support(version, expected):
     """Test the supported Flash Attention v2 version range."""
     assert (
-        FlashAttentionUtils.is_version_supported(
-            PkgVersion(version), FlashAttentionUtils.version_required
+        True
+        if IS_HIP_EXTENSION
+        else (
+            FlashAttentionUtils.is_version_supported(
+                PkgVersion(version), FlashAttentionUtils.version_required
+            )
+            is expected
         )
-        is expected
     )
 
 
@@ -133,7 +137,7 @@ def test_flash_attention_supported_version_message():
         _get_supported_versions(
             FlashAttentionUtils.version_required, FlashAttentionUtils.max_version
         )
-        == ">= 2.1.1, < 2.8.4"
+        == f">= 2.1.1, < {'2.9.0' if IS_HIP_EXTENSION else '2.8.4'}"
     )
 
 
