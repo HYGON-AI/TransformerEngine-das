@@ -10,19 +10,19 @@ export REPORTS_DIR="${REPORTS_DIR:-${WORK_SPACE}/reports}"
 export XML_LOG_DIR="${XML_LOG_DIR:-${REPORTS_DIR}/junit}"
 mkdir -p "${LOG}" "${XML_LOG_DIR}"
 
-XML_LOG_DIR=${XML_LOG_DIR}/L0_cppunittest bash ${WORK_SPACE}/qa/L0_cppunittest/test.sh  > ${LOG}/L0_cppunittest.log 2>&1 &
-PID1=$!
-XML_LOG_DIR=${XML_LOG_DIR}/L0_pytorch_debug_unittest bash ${WORK_SPACE}/qa/L0_pytorch_debug_unittest/test.sh  > ${LOG}/L0_pytorch_debug_unittest.log 2>&1 &
-PID2=$!
-XML_LOG_DIR=${XML_LOG_DIR}/L0_pytorch_unittest bash ${WORK_SPACE}/qa/L0_pytorch_unittest/test.sh  > ${LOG}/L0_pytorch_unittest.log 2>&1 &
-PID3=$!
-XML_LOG_DIR=${XML_LOG_DIR}/L1_pytorch_distributed_unittest bash ${WORK_SPACE}/qa/L1_pytorch_distributed_unittest/test.sh  > ${LOG}/L1_pytorch_distributed_unittest.log 2>&1 &
-PID4=$!
-wait $PID1; RC1=$?
-wait $PID2; RC2=$?
-wait $PID3; RC3=$?
-wait $PID4; RC4=$?
-if [ $RC1 -ne 0 ] || [ $RC2 -ne 0 ] || [ $RC3 -ne 0 ] || [ $RC4 -ne 0 ]; then
+failed_entry=()
+XML_LOG_DIR=${XML_LOG_DIR}/L0_cppunittest bash ${WORK_SPACE}/qa/L0_cppunittest/test.sh || failed_entry+=("L0_cppunittest")
+
+XML_LOG_DIR=${XML_LOG_DIR}/L0_pytorch_debug_unittest bash ${WORK_SPACE}/qa/L0_pytorch_debug_unittest/test.sh || failed_entry+=("L0_pytorch_debug_unittest")
+
+XML_LOG_DIR=${XML_LOG_DIR}/L0_pytorch_unittest bash ${WORK_SPACE}/qa/L0_pytorch_unittest/test.sh || failed_entry+=("L0_pytorch_unittest")
+
+XML_LOG_DIR=${XML_LOG_DIR}/L1_pytorch_distributed_unittest bash ${WORK_SPACE}/qa/L1_pytorch_distributed_unittest/test.sh || failed_entry+=("L1_pytorch_distributed_unittest")
+
+if [ ${#failed_entry[@]} -ne 0 ]; then
+    echo "Failed test suites (${#failed_entry[@]}):"
+    printf '  %s\n' "${failed_entry[@]}"
     exit 1
 fi
+echo "All test suites passed."
 exit 0
