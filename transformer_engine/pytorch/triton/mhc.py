@@ -539,7 +539,7 @@ class mHCProjectionOp(torch.autograd.Function):
         # See https://github.com/triton-lang/triton/issues/10176 for detail.
         # Therefore, we need to use tf32x3 instead which at least has better accuracy than tf32 just to make the tests pass. In production
         # precision should be tf32 so it's not affected.
-        if precision == "ieee" and x.dtype == torch.bfloat16 and phi.dtype == torch.float32:
+        if not IS_HIP_EXTENSION and precision == "ieee" and x.dtype == torch.bfloat16 and phi.dtype == torch.float32:
             precision = "tf32x3"
         ctx.precision = precision
 
