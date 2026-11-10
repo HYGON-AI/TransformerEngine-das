@@ -1635,8 +1635,6 @@ inline bool validate_rocm_grouped_fp8_types(transformer_engine::DType a_dtype,
   NVTE_CHECK(a_is_fp8 == b_is_fp8,
              "ROCm hipBLASLt grouped GEMM requires A and B to both be FP8 or both be non-FP8.");
   if (a_is_fp8) {
-    NVTE_CHECK(a_dtype == b_dtype,
-               "ROCm hipBLASLt grouped GEMM requires matching FP8 types for A and B.");
     NVTE_CHECK(a_scaling_mode == NVTE_DELAYED_TENSOR_SCALING &&
                    b_scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
                "ROCm hipBLASLt grouped GEMM supports only FP8 tensor scaling.");

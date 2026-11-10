@@ -24,9 +24,7 @@
 #include "../core/common.cuh"
 #include "../fp8/group_quantize_fp8.cuh"
 #include "../fp8/quantize_fp8.cuh"
-#ifndef __HIP_PLATFORM_AMD__
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
-#endif
 #include "../mxfp8/group_quantize_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
 #include "../nvfp4/group_quantize_transpose_mxfp4.cuh"
@@ -572,26 +570,18 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
       break;
     }
     case NVTE_BLOCK_SCALING_1D: {
-#ifdef __HIP_PLATFORM_AMD__
-      NVTE_ERROR("Grouped FP8 block-scaling quantization is not supported on ROCm.");
-#else
       NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_1D.");
       fp8_blockwise::group_quantize_blockwise_1d(input_tensor, output_tensor, noop_tensor,
                                                  quant_config_cpp.amax_epsilon,
                                                  quant_config_cpp.force_pow_2_scales, stream);
       break;
-#endif
     }
     case NVTE_BLOCK_SCALING_2D: {
-#ifdef __HIP_PLATFORM_AMD__
-      NVTE_ERROR("Grouped FP8 block-scaling quantization is not supported on ROCm.");
-#else
       NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_2D.");
       fp8_blockwise::group_quantize_blockwise_2d(input_tensor, output_tensor, noop_tensor,
                                                  quant_config_cpp.amax_epsilon,
                                                  quant_config_cpp.force_pow_2_scales, stream);
       break;
-#endif
     }
     default:
       NVTE_ERROR("Not implemented scaling mode: " + to_string(scaling_mode) + ".");
@@ -636,9 +626,6 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
     }
     case NVTE_BLOCK_SCALING_1D:
     case NVTE_BLOCK_SCALING_2D: {
-#ifdef __HIP_PLATFORM_AMD__
-      NVTE_ERROR("Grouped FP8 block-scaling quantization is not supported on ROCm.");
-#else
       NVTE_CHECK(!IS_DACT, "IS_DACT is not implemented for grouped FP8 block scaling.");
       // dbias is computed in-kernel and reduced per-expert inside group_quantize_blockwise_{1d,2d}
       // (mirrors MXFP8); those also handle the two-call workspace sizing protocol.
@@ -653,7 +640,6 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
             grad_tensor, output_tensor, noop_tensor, quant_config_cpp.amax_epsilon,
             quant_config_cpp.force_pow_2_scales, stream, dbias_arg, workspace_arg);
       }
-#endif
       break;
     }
     default:
