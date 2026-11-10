@@ -15,7 +15,9 @@
 #define TRANSFORMER_ENGINE_GROUP_QUANTIZE_FP8_BLOCKWISE_CUH_
 
 #include <cuda.h>
+#ifndef __HIP_PLATFORM_AMD__
 #include <cudaTypedefs.h>
+#endif
 #include <cuda_runtime.h>
 #include <transformer_engine/transformer_engine.h>
 
@@ -58,7 +60,11 @@ constexpr int kNumWarps = kThreadsPerBlock / kThreadsPerWarp;
 // without walking offsets; VARYING_FIRST_DIM walks `tensor_offsets_ptr` once
 // per block (only the writing thread).
 
+#ifdef __HIP_PLATFORM_AMD__
+constexpr size_t kScaleColAlign = 4;
+#else
 __device__ __host__ constexpr size_t kScaleColAlign = 4;
+#endif
 
 // 2D columnwise per-expert scale offset. Per-expert layout is
 // (blocks_X, roundup(blocks_y_t, 4)). Two paths, picked at call sites:
@@ -95,6 +101,28 @@ __device__ __forceinline__ size_t compute_2d_cw_expert_offset(
     total += warp_partials_smem[w];
   }
   return total * blocks_X;
+}
+
+// ROCm's 2D columnwise scale layout stores a padded scale block per expert.
+// This serial prefix sum is used only by thread 0 of each tile CTA.
+template <bool kSameBothDims>
+__device__ __forceinline__ size_t expert_scale_offset_2d_colwise_hip(
+    const size_t tensor_id, const size_t blocks_X,
+    const size_t common_first_dim_blocks, const size_t tile_row_stride,
+    const int64_t* __restrict__ tensor_offsets_ptr) {
+  if constexpr (kSameBothDims) {
+    return tensor_id * blocks_X *
+           DIVUP_TO_MULTIPLE(common_first_dim_blocks, kScaleColAlign);
+  } else {
+    size_t offset = 0;
+    for (size_t i = 0; i < tensor_id; ++i) {
+      const size_t blocks_y =
+          static_cast<size_t>(tensor_offsets_ptr[i + 1] - tensor_offsets_ptr[i]) /
+          tile_row_stride;
+      offset += blocks_X * DIVUP_TO_MULTIPLE(blocks_y, kScaleColAlign);
+    }
+    return offset;
+  }
 }
 
 // 1D rowwise: per-expert layout (blocks_X, roundup(M_t, 4)).
@@ -271,6 +299,7 @@ __device__ __forceinline__ void drain_smem_t_to_gmem(
   }
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 // ----- 2D block scaling kernel with TMA input ------------------------------------------------
 // Pass 1: amax over a 128x128 TMA-loaded tile, with input vectors staged in
 // registers. Pass 2: quantize from registers, emit rowwise output and the
@@ -464,6 +493,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
 #endif  // __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
 }
 
+#endif  // !__HIP_PLATFORM_AMD__
+
 // ----- 1D block scaling rowwise-only kernel ----------------------------------------------------
 // No smem cache. Each thread loads 16 cols/row, reduces amax across the 8
 // row-mates with shfl_xor, then quantizes and stores.
@@ -478,7 +509,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                     const size_t K, const size_t total_row_blocks,
                                     const size_t R_total, const float epsilon,
                                     const bool pow_2_scales, const float* __restrict__ noop_ptr) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if defined(__HIP_PLATFORM_AMD__) || (__CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000)
   if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
 
   const size_t tile_x = blockIdx.x;
@@ -557,9 +588,249 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
       }
     }
   }
-#endif  // __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#endif  // __HIP_PLATFORM_AMD__ || (__CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000)
 }
 
+
+#ifdef __HIP_PLATFORM_AMD__
+// Columnwise 1D quantization without TMA. Two threads cooperate on each column,
+// reducing a 128-row block before quantizing it into the per-expert transpose.
+template <bool kSameBothDims, typename CType, typename IType, typename OType>
+__global__ void group_block_scaled_1d_cw_hip_kernel(
+    const IType* __restrict__ input_base, OType* __restrict__ output_t_base,
+    CType* __restrict__ scale_inv_t_base,
+    const int64_t* __restrict__ tensor_offsets_ptr, const size_t num_tensors,
+    const size_t common_first_dim_blocks, const size_t K,
+    const size_t total_row_blocks, const size_t R_total,
+    const size_t scale_t_stride_aligned_K, const float epsilon,
+    const bool pow_2_scales, const float* __restrict__ noop_ptr) {
+  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
+
+  const size_t tile_x = blockIdx.x;
+  const size_t tile_y_global = blockIdx.y;
+  if (tile_y_global >= total_row_blocks) return;
+  const size_t tile_row_stride = static_cast<size_t>(kTileDim) * K;
+  const size_t tensor_id = find_tensor_id_by_block_y<kSameBothDims>(
+      tile_y_global, num_tensors, common_first_dim_blocks, tile_row_stride,
+      tensor_offsets_ptr);
+  const size_t tensor_block_y_base =
+      kSameBothDims
+          ? tensor_id * common_first_dim_blocks
+          : tensor_block_y_base_from_offsets(tensor_id, tensor_offsets_ptr,
+                                             tile_row_stride);
+  const size_t tensor_row_blocks =
+      kSameBothDims
+          ? common_first_dim_blocks
+          : tensor_block_y_base_from_offsets(tensor_id + 1, tensor_offsets_ptr,
+                                             tile_row_stride) -
+                tensor_block_y_base;
+  if (tile_y_global >= tensor_block_y_base + tensor_row_blocks) return;
+
+  const size_t global_row_base = tile_y_global * kTileDim;
+  const size_t global_col = tile_x * kTileDim + threadIdx.x / 2;
+  const int sub = threadIdx.x & 1;
+  const size_t tensor_M = tensor_row_blocks * kTileDim;
+  size_t expert_data_offset;
+  if constexpr (kSameBothDims) {
+    expert_data_offset = tensor_id * tensor_M * K;
+  } else {
+    expert_data_offset = static_cast<size_t>(tensor_offsets_ptr[tensor_id]);
+  }
+
+  float thread_amax = 0.0f;
+  for (int i = 0; i < kTileDim / 2; ++i) {
+    const size_t row = global_row_base + sub * (kTileDim / 2) + i;
+    if (global_col < K && row < R_total) {
+      thread_amax = fmaxf(
+          thread_amax,
+          fabsf(static_cast<float>(input_base[row * K + global_col])));
+    }
+  }
+
+  __shared__ float pair_amaxes[kThreadsPerBlock];
+  pair_amaxes[threadIdx.x] = thread_amax;
+  __syncthreads();
+  const int pair_base = threadIdx.x & ~1;
+  const CType amax = fmaxf(pair_amaxes[pair_base], pair_amaxes[pair_base + 1]);
+  const CType scale =
+      compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
+  const CType scale_inv = 1.0f / scale;
+  if (sub == 0 && global_col < K) {
+    scale_inv_t_base[tile_y_global * scale_t_stride_aligned_K + global_col] =
+        scale_inv;
+  }
+
+  for (int i = 0; i < kTileDim / 2; ++i) {
+    const size_t row = global_row_base + sub * (kTileDim / 2) + i;
+    if (global_col < K && row < R_total) {
+      const size_t row_local = row - tensor_block_y_base * kTileDim;
+      const float input = static_cast<float>(input_base[row * K + global_col]);
+      output_t_base[expert_data_offset + global_col * tensor_M + row_local] =
+          static_cast<OType>(static_cast<CType>(input) * scale);
+    }
+  }
+}
+
+// Per-tile column sums used by grouped quantize+dbias. The reduction helper
+// below combines these 128-row partials into one bias vector per expert.
+template <bool kSameBothDims, typename IType>
+__global__ void group_blockwise_dbias_partial_hip_kernel(
+    const IType* __restrict__ input_base,
+    const int64_t* __restrict__ tensor_offsets_ptr, const size_t num_tensors,
+    const size_t common_first_dim_blocks, const size_t K,
+    const size_t total_row_blocks, const float* __restrict__ noop_ptr,
+    float* __restrict__ dbias_workspace) {
+  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
+
+  const size_t tile_x = blockIdx.x;
+  const size_t tile_y_global = blockIdx.y;
+  if (tile_y_global >= total_row_blocks) return;
+  const size_t tile_row_stride = static_cast<size_t>(kTileDim) * K;
+  const size_t tensor_id = find_tensor_id_by_block_y<kSameBothDims>(
+      tile_y_global, num_tensors, common_first_dim_blocks, tile_row_stride,
+      tensor_offsets_ptr);
+  const size_t tensor_block_y_base =
+      kSameBothDims
+          ? tensor_id * common_first_dim_blocks
+          : tensor_block_y_base_from_offsets(tensor_id, tensor_offsets_ptr,
+                                             tile_row_stride);
+  const size_t tensor_row_blocks =
+      kSameBothDims
+          ? common_first_dim_blocks
+          : tensor_block_y_base_from_offsets(tensor_id + 1, tensor_offsets_ptr,
+                                             tile_row_stride) -
+                tensor_block_y_base;
+  if (tile_y_global >= tensor_block_y_base + tensor_row_blocks) return;
+
+  const size_t global_row_base = tile_y_global * kTileDim;
+  const size_t col = tile_x * kTileDim + threadIdx.x / 2;
+  const int sub = threadIdx.x & 1;
+  float partial = 0.0f;
+  if (col < K) {
+    for (int i = 0; i < kTileDim / 2; ++i) {
+      const size_t row = global_row_base + sub * (kTileDim / 2) + i;
+      partial += static_cast<float>(input_base[row * K + col]);
+    }
+  }
+
+  __shared__ float pair_sums[kThreadsPerBlock];
+  pair_sums[threadIdx.x] = partial;
+  __syncthreads();
+  if (sub == 0 && col < K) {
+    dbias_workspace[tile_y_global * K + col] =
+        pair_sums[threadIdx.x] + pair_sums[threadIdx.x + 1];
+  }
+}
+
+// Generic 128x128 ROCm path for 2D block scaling. One CTA reduces the tile
+// amax, then emits rowwise and/or transposed columnwise quantized bytes.
+template <bool kSameBothDims, bool kReturnRowwise, bool kReturnColwise,
+          typename CType, typename IType, typename OType>
+__global__ void group_block_scaled_2d_hip_kernel(
+    const IType* __restrict__ input_base, OType* __restrict__ output_base,
+    OType* __restrict__ output_t_base, CType* __restrict__ scale_inv_base,
+    CType* __restrict__ scale_inv_t_base,
+    const int64_t* __restrict__ tensor_offsets_ptr, const size_t num_tensors,
+    const size_t common_first_dim_blocks, const size_t K,
+    const size_t total_row_blocks, const size_t R_total,
+    const size_t scale_stride_y, const float epsilon,
+    const bool pow_2_scales, const float* __restrict__ noop_ptr) {
+  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
+
+  const size_t tile_x = blockIdx.x;
+  const size_t tile_y_global = blockIdx.y;
+  if (tile_y_global >= total_row_blocks) return;
+  const size_t tile_row_stride = static_cast<size_t>(kTileDim) * K;
+  const size_t tensor_id = find_tensor_id_by_block_y<kSameBothDims>(
+      tile_y_global, num_tensors, common_first_dim_blocks, tile_row_stride,
+      tensor_offsets_ptr);
+  const size_t tensor_block_y_base =
+      kSameBothDims
+          ? tensor_id * common_first_dim_blocks
+          : tensor_block_y_base_from_offsets(tensor_id, tensor_offsets_ptr,
+                                             tile_row_stride);
+  const size_t tensor_row_blocks =
+      kSameBothDims
+          ? common_first_dim_blocks
+          : tensor_block_y_base_from_offsets(tensor_id + 1, tensor_offsets_ptr,
+                                             tile_row_stride) -
+                tensor_block_y_base;
+  if (tile_y_global >= tensor_block_y_base + tensor_row_blocks) return;
+
+  const size_t global_row_base = tile_y_global * kTileDim;
+  const size_t global_col_base = tile_x * kTileDim;
+  const size_t tensor_M = tensor_row_blocks * kTileDim;
+  size_t expert_data_offset;
+  if constexpr (kSameBothDims) {
+    expert_data_offset = tensor_id * tensor_M * K;
+  } else {
+    expert_data_offset = static_cast<size_t>(tensor_offsets_ptr[tensor_id]);
+  }
+
+  float thread_amax = 0.0f;
+  for (int i = threadIdx.x; i < kTileDim * kTileDim;
+       i += kThreadsPerBlock) {
+    const size_t row = global_row_base + i / kTileDim;
+    const size_t col = global_col_base + i % kTileDim;
+    if (row < R_total && col < K) {
+      thread_amax = fmaxf(
+          thread_amax,
+          fabsf(static_cast<float>(input_base[row * K + col])));
+    }
+  }
+
+  __shared__ float tile_amaxes[kThreadsPerBlock];
+  tile_amaxes[threadIdx.x] = thread_amax;
+  __syncthreads();
+  for (int stride = kThreadsPerBlock / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      tile_amaxes[threadIdx.x] =
+          fmaxf(tile_amaxes[threadIdx.x], tile_amaxes[threadIdx.x + stride]);
+    }
+    __syncthreads();
+  }
+
+  const CType scale = compute_scale_from_types<IType, OType>(
+      tile_amaxes[0], epsilon, pow_2_scales);
+  if (threadIdx.x == 0) {
+    const CType scale_inv = 1.0f / scale;
+    if constexpr (kReturnRowwise) {
+      scale_inv_base[tile_y_global * scale_stride_y + tile_x] = scale_inv;
+    }
+    if constexpr (kReturnColwise) {
+      const size_t blocks_X = DIVUP(K, static_cast<size_t>(kTileDim));
+      const size_t expert_scale_offset =
+          expert_scale_offset_2d_colwise_hip<kSameBothDims>(
+              tensor_id, blocks_X, common_first_dim_blocks, tile_row_stride,
+              tensor_offsets_ptr);
+      const size_t local_tile_y = tile_y_global - tensor_block_y_base;
+      const size_t expert_stride_y =
+          DIVUP_TO_MULTIPLE(tensor_row_blocks, kScaleColAlign);
+      scale_inv_t_base[expert_scale_offset + tile_x * expert_stride_y +
+                       local_tile_y] = scale_inv;
+    }
+  }
+
+  for (int i = threadIdx.x; i < kTileDim * kTileDim;
+       i += kThreadsPerBlock) {
+    const size_t row = global_row_base + i / kTileDim;
+    const size_t col = global_col_base + i % kTileDim;
+    if (row < R_total && col < K) {
+      const float input = static_cast<float>(input_base[row * K + col]);
+      const OType value = static_cast<OType>(static_cast<CType>(input) * scale);
+      if constexpr (kReturnRowwise) {
+        output_base[row * K + col] = value;
+      }
+      if constexpr (kReturnColwise) {
+        const size_t row_local = row - tensor_block_y_base * kTileDim;
+        output_t_base[expert_data_offset + col * tensor_M + row_local] = value;
+      }
+    }
+  }
+}
+#endif  // __HIP_PLATFORM_AMD__
+
+#ifndef __HIP_PLATFORM_AMD__
 // ----- 1D block scaling kernel with TMA input ------------------------------------------------
 // CW and BOTH path. TMA fills a 128x128 smem input cache. RW pass reads rows
 // and stores quantized output. CW pass stages a column slice in registers,
@@ -762,6 +1033,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
 #endif  // __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
 }
 
+#endif  // !__HIP_PLATFORM_AMD__
+
 // ----- Host-side dispatchers --------------------------------------------------------------------
 
 struct GroupedBlockwiseLaunchInfo {
@@ -818,11 +1091,13 @@ inline void group_quantize_blockwise_2d(const GroupedTensor* input, GroupedTenso
                                         const bool pow_2_scales, cudaStream_t stream,
                                         GroupedTensor* dbias = nullptr,
                                         Tensor* workspace = nullptr) {
+#ifndef __HIP_PLATFORM_AMD__
   const int sm = transformer_engine::cuda::sm_arch();
   NVTE_CHECK(sm >= 90 && sm < 100,
              "Grouped FP8 block-scaling quantize is only supported on Hopper (SM90-SM99); "
              "use MXFP8 on Blackwell (SM100) or newer. Got SM",
              sm, ".");
+#endif
   const bool use_rowwise = output->has_data();
   const bool use_colwise = output->has_columnwise_data();
   NVTE_CHECK(use_rowwise || use_colwise,
@@ -854,6 +1129,53 @@ inline void group_quantize_blockwise_2d(const GroupedTensor* input, GroupedTenso
 
   dim3 grid(info.blocks_X, info.total_row_blocks, 1);
 
+#ifdef __HIP_PLATFORM_AMD__
+  // ROCm: the generic kernel uses global loads/stores and a CTA reduction instead of CUDA TMA.
+  TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
+      input->dtype(), IType,
+      TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
+          output->dtype(), OType,
+          TRANSFORMER_ENGINE_SWITCH_CONDITION(
+              info.same_both_dims, kSameBothDims,
+              TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                  use_rowwise, kRowwise,
+                  TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                      use_colwise, kColwise,
+                      group_block_scaled_2d_hip_kernel<
+                          kSameBothDims, kRowwise, kColwise, CType, IType, OType>
+                          <<<grid, kThreadsPerBlock, 0, stream>>>(
+                              reinterpret_cast<const IType*>(input->data.dptr),
+                              kRowwise ? reinterpret_cast<OType*>(output->data.dptr)
+                                       : nullptr,
+                              kColwise ? reinterpret_cast<OType*>(output->columnwise_data.dptr)
+                                       : nullptr,
+                              kRowwise ? reinterpret_cast<CType*>(output->scale_inv.dptr)
+                                       : nullptr,
+                              kColwise ? reinterpret_cast<CType*>(output->columnwise_scale_inv.dptr)
+                                       : nullptr,
+                              info.tensor_offsets_d, info.num_tensors,
+                              info.common_first_dim_blocks, info.K,
+                              info.total_row_blocks, info.R_total, scale_stride_y,
+                              epsilon, pow_2_scales, noop_ptr);
+                      if (dbias_workspace != nullptr) {
+                        group_blockwise_dbias_partial_hip_kernel<kSameBothDims, IType>
+                            <<<grid, kThreadsPerBlock, 0, stream>>>(
+                                reinterpret_cast<const IType*>(input->data.dptr),
+                                info.tensor_offsets_d, info.num_tensors,
+                                info.common_first_dim_blocks, info.K,
+                                info.total_row_blocks, noop_ptr, dbias_workspace);
+                        const ShapeRepresentation shape_rep =
+                            info.same_both_dims ? ShapeRepresentation::SAME_BOTH_DIMS
+                                                : ShapeRepresentation::VARYING_FIRST_DIM;
+                        common::grouped_reduce_dbias<IType>(
+                            shape_rep, info.num_tensors, info.R_total, info.K,
+                            reinterpret_cast<const int64_t*>(output->tensor_offsets.dptr),
+                            reinterpret_cast<const int64_t*>(output->first_dims.dptr),
+                            reinterpret_cast<const int64_t*>(output->last_dims.dptr), dbias,
+                            dbias_workspace, kTileDim, stream);
+                      }
+                  )))));
+#else
   TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
       input->dtype(), IType,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
@@ -898,6 +1220,7 @@ inline void group_quantize_blockwise_2d(const GroupedTensor* input, GroupedTenso
                               dbias_workspace, kTileDim, stream);
                         }
                       })))));
+#endif  // __HIP_PLATFORM_AMD__
 
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
@@ -912,11 +1235,13 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                                         const bool pow_2_scales, cudaStream_t stream,
                                         GroupedTensor* dbias = nullptr,
                                         Tensor* workspace = nullptr) {
+#ifndef __HIP_PLATFORM_AMD__
   const int sm = transformer_engine::cuda::sm_arch();
   NVTE_CHECK(sm >= 90 && sm < 100,
              "Grouped FP8 block-scaling quantize is only supported on Hopper (SM90-SM99); "
              "use MXFP8 on Blackwell (SM100) or newer. Got SM",
              sm, ".");
+#endif
   const bool use_rowwise = output->has_data();
   const bool use_colwise = output->has_columnwise_data();
   NVTE_CHECK(use_rowwise || use_colwise,
@@ -948,6 +1273,57 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
 
   dim3 grid(info.blocks_X, info.total_row_blocks, 1);
 
+#ifdef __HIP_PLATFORM_AMD__
+  TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
+      input->dtype(), IType,
+      TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
+          output->dtype(), OType,
+          TRANSFORMER_ENGINE_SWITCH_CONDITION(
+              info.same_both_dims, kSameBothDims,
+              {
+                if (use_rowwise) {
+                  group_block_scaled_1d_rw_kernel<kSameBothDims, CType, IType, OType>
+                      <<<grid, kThreadsPerBlock, 0, stream>>>(
+                          reinterpret_cast<const IType*>(input->data.dptr),
+                          reinterpret_cast<OType*>(output->data.dptr),
+                          reinterpret_cast<CType*>(output->scale_inv.dptr),
+                          info.tensor_offsets_d, info.num_tensors,
+                          info.common_first_dim_blocks, info.K,
+                          info.total_row_blocks, info.R_total, epsilon,
+                          pow_2_scales, noop_ptr);
+                }
+                if (use_colwise) {
+                  group_block_scaled_1d_cw_hip_kernel<
+                      kSameBothDims, CType, IType, OType>
+                      <<<grid, kThreadsPerBlock, 0, stream>>>(
+                          reinterpret_cast<const IType*>(input->data.dptr),
+                          reinterpret_cast<OType*>(output->columnwise_data.dptr),
+                          reinterpret_cast<CType*>(output->columnwise_scale_inv.dptr),
+                          info.tensor_offsets_d, info.num_tensors,
+                          info.common_first_dim_blocks, info.K,
+                          info.total_row_blocks, info.R_total,
+                          scale_t_stride_aligned_K, epsilon, pow_2_scales,
+                          noop_ptr);
+                }
+                if (dbias_workspace != nullptr) {
+                  group_blockwise_dbias_partial_hip_kernel<kSameBothDims, IType>
+                      <<<grid, kThreadsPerBlock, 0, stream>>>(
+                          reinterpret_cast<const IType*>(input->data.dptr),
+                          info.tensor_offsets_d, info.num_tensors,
+                          info.common_first_dim_blocks, info.K,
+                          info.total_row_blocks, noop_ptr, dbias_workspace);
+                  const ShapeRepresentation shape_rep =
+                      info.same_both_dims ? ShapeRepresentation::SAME_BOTH_DIMS
+                                          : ShapeRepresentation::VARYING_FIRST_DIM;
+                  common::grouped_reduce_dbias<IType>(
+                      shape_rep, info.num_tensors, info.R_total, info.K,
+                      reinterpret_cast<const int64_t*>(output->tensor_offsets.dptr),
+                      reinterpret_cast<const int64_t*>(output->first_dims.dptr),
+                      reinterpret_cast<const int64_t*>(output->last_dims.dptr), dbias,
+                      dbias_workspace, kTileDim, stream);
+                }
+              })));
+#else
   TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
       input->dtype(), IType,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
@@ -1014,6 +1390,7 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                               dbias_workspace, kTileDim, stream);
                         }
                       })))));
+#endif
 
   NVTE_CHECK_CUDA(cudaGetLastError());
 }

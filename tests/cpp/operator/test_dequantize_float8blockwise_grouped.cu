@@ -244,7 +244,11 @@ void performTest(ShapeRep shape_rep, BlockDim block_dim, bool rowwise,
         const float sc = scales_h[s_off + scale_index(r, c, M)];
         const float ref = fp8v * sc;
         const float got = static_cast<float>(out_grouped_h[(row_offset + r) * K + c]);
+        #ifdef __HIP_PLATFORM_AMD__
+        const float rel = fabsf(got - ref) / fmaxf(fabsf(ref), 1e-3f);
+        #else
         const float rel = std::fabs(got - ref) / std::max(std::fabs(ref), 1e-3f);
+        #endif
         ASSERT_LT(rel, 1e-2f) << "dequant mismatch t=" << t << " r=" << r << " c=" << c
                               << " got=" << got << " ref=" << ref << " (fp8=" << fp8v
                               << " scale=" << sc << ")";
