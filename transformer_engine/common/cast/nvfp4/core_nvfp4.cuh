@@ -28,9 +28,7 @@
 #include <limits>
 
 #include "../../common.h"
-#ifndef __HIP_PLATFORM_AMD__
 #include "../../util/curanddx.hpp"
-#endif
 #include "../../util/math.h"
 #include "../../util/ptx.cuh"
 #include "../../utils.cuh"
@@ -110,7 +108,6 @@ __device__ __forceinline__ float compute_global_encode_scaling_factor_FP4(const 
   return global_encode_scale;
 }
 
-#ifndef __HIP_PLATFORM_AMD__
 __device__ __forceinline__ uint32_t get_rbits(
     transformer_engine::curanddx::detail::philox4x32_native_state<NVTE_BUILD_NUM_PHILOX_ROUNDS>
         &rng,
@@ -125,7 +122,6 @@ __device__ __forceinline__ uint32_t get_rbits(
   const uint32_t rbits = rbits_arr[rnd_idx++];
   return rbits;
 }
-#endif
 
 #endif  // FP4_TYPE_SUPPORTED
 
