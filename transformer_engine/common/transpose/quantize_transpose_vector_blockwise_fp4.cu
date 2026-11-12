@@ -905,7 +905,11 @@ template <typename InputType, bool kTranspose, bool kApplyStochasticRounding,
 __global__ void quantize_transpose_vector_blockwise_fp4_hip_kernel(
     const InputType* __restrict__ input, fp4e2m1* __restrict__ output, fp8e4m3* __restrict__ scales,
     const float* global_amax_ptr, const size_t num_rows, const size_t row_length,
-    const size_t scale_stride, const size_t* rng_state) {
+    const size_t scale_stride, const size_t* rng_state, const float* noop_ptr) {
+  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
+    return;
+  }
+
   const size_t out_rows = kTranspose ? row_length : num_rows;
   const size_t out_cols = kTranspose ? num_rows : row_length;
   const size_t row = blockIdx.y;
@@ -984,7 +988,11 @@ template <typename InputType, bool kTranspose, bool kApplyStochasticRounding, bo
 __global__ void quantize_transpose_vector_blockwise_fp4_2d_hip_kernel(
     const InputType* __restrict__ input, fp4e2m1* __restrict__ output, fp8e4m3* __restrict__ scales,
     const float* global_amax_ptr, const size_t num_rows, const size_t row_length,
-    const size_t scale_stride, const size_t* rng_state) {
+    const size_t scale_stride, const size_t* rng_state, const float* noop_ptr) {
+  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
+    return;
+  }
+
   constexpr size_t kTileDim = kScaleDim;
   const size_t out_rows = kTranspose ? row_length : num_rows;
   const size_t out_cols = kTranspose ? num_rows : row_length;
@@ -1100,6 +1108,7 @@ void quantize_transpose_vector_blockwise_fp4(
   }
 
   const float* global_amax_ptr = reinterpret_cast<const float*>(global_amax.dptr);
+  const float* noop_ptr = reinterpret_cast<const float*>(noop_tensor.dptr);
   const size_t* rng_state = nullptr;
   if (rng_state_tensor != nullptr) {
     Tensor& rng_state_te_tensor = *convertNVTETensor(rng_state_tensor);
@@ -1135,7 +1144,7 @@ void quantize_transpose_vector_blockwise_fp4(
                           reinterpret_cast<const InputType*>(input.dptr),
                           reinterpret_cast<fp4e2m1*>(output.dptr),
                           reinterpret_cast<fp8e4m3*>(scale_inv.dptr), global_amax_ptr, num_rows,
-                          row_length, scale_inv.shape[1], rng_state);
+                          row_length, scale_inv.shape[1], rng_state, noop_ptr);
                 } else {
                   TRANSFORMER_ENGINE_SWITCH_CONDITION(
                       row_scaled_nvfp4, kRowScaledNVFP4,
@@ -1146,7 +1155,7 @@ void quantize_transpose_vector_blockwise_fp4(
                               reinterpret_cast<const InputType*>(input.dptr),
                               reinterpret_cast<fp4e2m1*>(output.dptr),
                               reinterpret_cast<fp8e4m3*>(scale_inv.dptr), global_amax_ptr, num_rows,
-                              row_length, scale_inv.shape[1], rng_state););
+                              row_length, scale_inv.shape[1], rng_state, noop_ptr););
                 }
                 NVTE_CHECK_CUDA(cudaGetLastError());
               }
@@ -1165,7 +1174,7 @@ void quantize_transpose_vector_blockwise_fp4(
                           reinterpret_cast<const InputType*>(input.dptr),
                           reinterpret_cast<fp4e2m1*>(output_t.dptr),
                           reinterpret_cast<fp8e4m3*>(scale_inv_t.dptr), global_amax_ptr, num_rows,
-                          row_length, scale_inv_t.shape[1], rng_state);
+                          row_length, scale_inv_t.shape[1], rng_state, noop_ptr);
                 } else {
                   quantize_transpose_vector_blockwise_fp4_hip_kernel<
                       InputType, true, kApplyStochasticRounding, kSwizzledScale, false>
@@ -1173,7 +1182,7 @@ void quantize_transpose_vector_blockwise_fp4(
                           reinterpret_cast<const InputType*>(input.dptr),
                           reinterpret_cast<fp4e2m1*>(output_t.dptr),
                           reinterpret_cast<fp8e4m3*>(scale_inv_t.dptr), global_amax_ptr, num_rows,
-                          row_length, scale_inv_t.shape[1], rng_state);
+                          row_length, scale_inv_t.shape[1], rng_state, noop_ptr);
                 }
                 NVTE_CHECK_CUDA(cudaGetLastError());
               });););
