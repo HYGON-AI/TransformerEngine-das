@@ -1634,8 +1634,7 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
                               transb, blockwise_modeA, blockwise_modeB, epilogue);
   GemmAlgoCache::Algo cached_algo;
   if (algoCache.find(gemm_cfg, workspaceSize, cached_algo) == 0 || !cached_algo.algo.has_value()) {
-    const int defaultFirstAlgo = is_blockwise_fp8 && is_distributed_env() ? 1 : 0;
-    int firstAlgo = getIntEnv("TE_HIPBLASLT_ALGO_SELECTION", defaultFirstAlgo, 0);
+    int firstAlgo = getIntEnv("TE_HIPBLASLT_ALGO_SELECTION", 0, 0);
     int tuneLoopCount = getIntEnv("TE_HIPBLASLT_TUNING_RUN_COUNT", 0, 0);
     int algoTuneCount = 1;
     std::vector<hipblasLtMatmulHeuristicResult_t> algoArr;
@@ -2581,53 +2580,54 @@ void cublas_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
                  bool nvte_use_hipblaslt = false,
                  bool nvte_use_rocblas = false,
                  int compute_stream_offset = -1) {
-  // Plain GEMM uses Lt directly; other cases enter backend dispatch.
-  const bool bias_nonempty =
-      inputBias != nullptr && inputBias->data.dptr != nullptr;
-  const bool gelu_nonempty =
-      outputPreGelu != nullptr && outputPreGelu->data.dptr != nullptr;
+  const bool has_epilogue = (inputBias != nullptr && inputBias->data.dptr != nullptr) ||
+                            (outputPreGelu != nullptr && outputPreGelu->data.dptr != nullptr);
   const bool use_fp8 =
       is_fp8_dtype(inputA->data.dtype) || is_fp8_dtype(inputB->data.dtype);
   const char* force_rocm_gemm = std::getenv("NVTE_FORCE_ROCM_GEMM");
-
-  const bool use_backend_dispatch =
-      bias_nonempty || gelu_nonempty || use_fp8 || alpha != 1.0f ||
-      (force_rocm_gemm != nullptr && force_rocm_gemm[0] == '1') ||
-      nvte_use_hipblaslt || nvte_use_rocblas;
-
-  if (use_backend_dispatch) {
-    const bool use_rocblas =
-        nvte_use_rocblas || std::getenv("NVTE_USE_ROCBLAS") != nullptr;
+  const bool use_default_routing =
+      !has_epilogue && !use_fp8 && alpha == 1.0f && !nvte_use_hipblaslt && !nvte_use_rocblas &&
+      (force_rocm_gemm == nullptr || force_rocm_gemm[0] != '1');
+  const bool explicit_rocblas_requested =
+      !use_default_routing && (nvte_use_rocblas || std::getenv("NVTE_USE_ROCBLAS") != nullptr);
 
 #ifdef USE_ROCBLAS
-    const bool use_hipblaslt =
-        nvte_use_hipblaslt || std::getenv("NVTE_USE_HIPBLASLT") != nullptr;
-
-    // Prefer Lt; select rocBLAS only when it is requested without Lt.
-    if (use_rocblas && !use_hipblaslt) {
-      NVTE_CHECK(alpha == 1.0f, "alpha must be 1.0 for rocBLAS GEMM");
-
-      rocblas_gemm(
-          inputA, inputB, outputD, inputBias, outputPreGelu,
-          m, n, k, lda, ldb, ldd,
-          transa ? rocblas_operation_transpose : rocblas_operation_none,
-          transb ? rocblas_operation_transpose : rocblas_operation_none,
-          grad, workspace, workspaceSize, accumulate,
-          use_split_accumulator, math_sm_count,
-          m_split, n_split, gemm_producer, inputCounter, stream);
-      return;
-    }
+  const DType a_type = inputA->data.dtype;
+  const DType d_type = outputD->data.dtype;
+  const bool can_use_default_rocblas =
+      use_default_routing && inputCounter == nullptr && m_split == 0 && n_split == 0 &&
+      !gemm_producer && a_type == inputB->data.dtype &&
+      (a_type == DType::kFloat32 || a_type == DType::kFloat16 || a_type == DType::kBFloat16) &&
+      (d_type == a_type || d_type == DType::kFloat32);
+  const bool use_rocblas =
+      (can_use_default_rocblas || explicit_rocblas_requested) && !nvte_use_hipblaslt &&
+      std::getenv("NVTE_USE_HIPBLASLT") == nullptr;
 #else
-    if (use_rocblas) {
-      std::cout
-          << "[NOTICE] rocBLAS is not enabled, NVTE_USE_ROCBLAS env is ignored\n";
-    }
+  constexpr bool use_rocblas = false;
+  if (explicit_rocblas_requested) {
+    std::cout << "[NOTICE] rocBLAS is not enabled, NVTE_USE_ROCBLAS env is ignored\n";
+  }
 #endif
+
+  // Explicit rocBLAS selection bypasses the stream offset check.
+  if (!use_rocblas || use_default_routing) {
+    NVTE_CHECK(compute_stream_offset >= -1 &&
+               compute_stream_offset < nvte_get_num_compute_streams());
   }
 
-  // Validate the stream offset for every Lt path.
-  NVTE_CHECK(compute_stream_offset >= -1 &&
-             compute_stream_offset < nvte_get_num_compute_streams());
+#ifdef USE_ROCBLAS
+  if (use_rocblas) {
+    NVTE_CHECK(alpha == 1.0f, "alpha must be 1.0 for rocBLAS GEMM");
+    rocblas_gemm(
+        inputA, inputB, outputD, use_default_routing ? nullptr : inputBias,
+        use_default_routing ? nullptr : outputPreGelu, m, n, k, lda, ldb, ldd,
+        transa ? rocblas_operation_transpose : rocblas_operation_none,
+        transb ? rocblas_operation_transpose : rocblas_operation_none,
+        grad, workspace, workspaceSize, accumulate,
+        use_split_accumulator, math_sm_count, m_split, n_split, gemm_producer, inputCounter, stream);
+    return;
+  }
+#endif
 
   hipblaslt_gemm(
       inputA, inputB, outputD, inputBias, outputPreGelu,
