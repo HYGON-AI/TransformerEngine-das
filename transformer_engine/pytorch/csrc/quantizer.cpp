@@ -1956,8 +1956,12 @@ bool NVFP4Quantizer::is_eligible_for_rht_cast_fusion(const std::vector<size_t>& 
 
 bool NVFP4Quantizer::is_eligible_for_2d_swizzle_fusion(const std::vector<size_t>& shape) {
   const auto [rows, cols] = get_2d_dims(shape);
+#ifdef __HIP_PLATFORM_AMD__
+  return rows % 128 == 0 && cols % 128 == 0;
+#else
   return rows % 128 == 0 && cols % 128 == 0 && transformer_engine::cuda::sm_arch() >= 100 &&
          transformer_engine::cuda::sm_arch() <= 110;
+#endif
 }
 
 namespace {
@@ -1990,13 +1994,13 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
   const std::vector<int64_t> shape_int64(shape.begin(), shape.end());
   const auto [flat_first_dim, flat_last_dim] = get_2d_dims(shape);
 
-  // Swizzled SF is only valid when the RHT cast-fusion path runs;
-  // other quantize paths reject it.
+  // Swizzled SF is emitted directly by the RHT cast-fusion kernel or by the plain
+  // 2D quantize kernel (for aligned shapes); other quantize paths reject it and go
+  // through the standalone post-quantize swizzle pass instead..
 #if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
   const bool with_gemm_swizzled_scales = this->optimize_for_gemm;
 #else
-  const bool with_gemm_swizzled_scales = this->optimize_for_gemm && this->with_rht &&
-                                         NVFP4Quantizer::is_eligible_for_rht_cast_fusion(shape);
+  const bool with_gemm_swizzled_scales = nvfp4_emits_gemm_swizzled_scales(*this, shape);
 #endif
   NVTE_CHECK(flat_first_dim % NVFP4_BLOCK_SIZE == 0, "First dim for NVFP4 must be divisible by ",
              NVFP4_BLOCK_SIZE, " (got shape=", shape, ")");
@@ -2324,13 +2328,13 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::convert_and_update_tensor(
 
   const auto [flat_first_dim, flat_last_dim] = get_2d_dims(shape);
 
-  // Swizzled SF is only valid when the RHT cast-fusion path runs;
-  // other quantize paths reject it.
+  // Swizzled SF is emitted directly by the RHT cast-fusion kernel or by the plain
+  // 2D quantize kernel (for aligned shapes); other quantize paths reject it and go
+  // through the standalone post-quantize swizzle pass instead..
 #if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
   const bool with_gemm_swizzled_scales = this->optimize_for_gemm;
 #else
-  const bool with_gemm_swizzled_scales = this->optimize_for_gemm && this->with_rht &&
-                                         NVFP4Quantizer::is_eligible_for_rht_cast_fusion(shape);
+  const bool with_gemm_swizzled_scales = nvfp4_emits_gemm_swizzled_scales(*this, shape);
 #endif
   const bool row_scaled_nvfp4 = this->row_scaled_nvfp4;
   const bool nvfp4_use_4over6 = this->nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
@@ -2479,7 +2483,9 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
                                        out_identity_scale_inv.shape);
     out_identity.set_amax(out_identity_amax.data_ptr, static_cast<DType>(out_identity_amax.dtype),
                           out_identity_amax.shape);
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
     out_identity.set_with_gemm_swizzled_scales(out.get_with_gemm_swizzled_scales());
+#endif
 
     NVTE_SCOPED_GIL_RELEASE(
         { nvte_quantize_v2(input.data(), out_identity.data(), quant_config, stream); });
@@ -2511,7 +2517,9 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     out_transpose.set_amax(out_columnwise_amax.data_ptr,
                            static_cast<DType>(out_columnwise_amax.dtype),
                            out_columnwise_amax.shape);
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
     out_transpose.set_with_gemm_swizzled_scales(out.get_with_gemm_swizzled_scales());
+#endif
 
     // Invoking fallback RHT kernel unfused.
     NVTE_SCOPED_GIL_RELEASE({
