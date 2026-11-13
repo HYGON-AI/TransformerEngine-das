@@ -490,12 +490,12 @@ def is_module_grouped_tensor_path_supported(
         return False
 
     device_capability = get_device_compute_capability()
-    if not (9, 0) <= device_capability <= (11, 0):
+    if not (9, 0) <= device_capability <= (11, 0) and not IS_HIP_EXTENSION:
         return False
     cublaslt_version = tex.get_cublasLt_version()
-    if cublaslt_version < 130300:
+    if cublaslt_version < 130300 and not IS_HIP_EXTENSION:
         return False
-    if device_capability < (10, 0) and cublaslt_version < 130400:
+    if device_capability < (10, 0) and cublaslt_version < 130400 and not IS_HIP_EXTENSION:
         return False
 
     if recipe is None:
@@ -505,10 +505,10 @@ def is_module_grouped_tensor_path_supported(
     if recipe.backward_override is not None:
         return False
     if recipe.float8_current_scaling():
-        return device_capability >= (10, 0) or cublaslt_version >= 130500
+        return device_capability >= (10, 0) or cublaslt_version >= 130500 or IS_HIP_EXTENSION
     if recipe.float8_block_scaling():
         # cuBLASLt 13.6 fixes Hopper grouped GEMM algo selection for block-scaled FP8.
-        return device_capability < (10, 0) and cublaslt_version >= 130600
+        return device_capability < (10, 0) and cublaslt_version >= 130600 and not IS_HIP_EXTENSION
     if recipe.mxfp8():
         return device_capability >= (10, 0)
     if recipe.nvfp4():
