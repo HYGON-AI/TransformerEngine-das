@@ -7,6 +7,7 @@
 from typing import Optional, List
 
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import pytest
 import os
 import copy
@@ -605,6 +606,8 @@ def test_sanity_grouped_linear(
         pytest.skip("single parameter grouped linear requires NVTE_GROUPED_LINEAR_SINGLE_PARAM=1")
     skip_unsupported_backward_override("grouped_linear", fp8_recipe, backward_override)
     if fp8_recipe is not None:
+        if IS_HIP_EXTENSION and single_param and fp8_recipe.float8_block_scaling():
+            pytest.skip("Grouped FP8 block-scaling GEMM is not supported on ROCm.")
         fp8_recipe = copy.deepcopy(fp8_recipe)
         fp8_recipe.backward_override = backward_override
     if single_param and not is_module_grouped_tensor_path_supported(
