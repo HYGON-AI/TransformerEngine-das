@@ -1683,7 +1683,7 @@ __device__ __forceinline__ int64_t grouped_last_dim(const TensorShapeInfo &shape
   return shape.last_dims ? shape.last_dims[id] : shape.uniform_last;
 }
 
-// A null A/C/D base selects the corresponding per-tensor pointer from the list.
+// Storage mode is explicit: an empty contiguous allocation may have a null base.
 // TensorShapeInfo describes the selected physical storage, including column-wise A/B.
 __global__ void build_user_args(
     size_t num_tensors, hipblaslt_ext::UserArguments *args, TensorShapeInfo a_shape,
@@ -1691,6 +1691,7 @@ __global__ void build_user_args(
     const char *a_base, const char *b_base, const char *c_base, char *d_base,
     const float *alpha, const float *beta, const float *a_scale_inv,
     const float *b_scale_inv, bool transa, bool transb,
+    bool a_is_discrete, bool c_is_discrete, bool d_is_discrete,
     size_t a_size, size_t b_size, size_t c_size, size_t d_size,
     MultiTensorGroupGemmInputArgs a_multi_tensor_args,
     MultiTensorGroupGemmOutputArgs c_multi_tensor_args,
@@ -1698,28 +1699,24 @@ __global__ void build_user_args(
   const size_t id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= num_tensors) return;
 
-  const bool discrete_a = a_base == nullptr;
-  const bool discrete_c = c_base == nullptr;
-  const bool discrete_d = d_base == nullptr;
-
-  const int64_t a_first = discrete_a ? a_multi_tensor_args.cols[id] : grouped_first_dim(a_shape, id);
-  const int64_t a_last = discrete_a ? a_multi_tensor_args.rows[id] : grouped_last_dim(a_shape, id);
+  const int64_t a_first = a_is_discrete ? a_multi_tensor_args.cols[id] : grouped_first_dim(a_shape, id);
+  const int64_t a_last = a_is_discrete ? a_multi_tensor_args.rows[id] : grouped_last_dim(a_shape, id);
   const int64_t b_first = grouped_first_dim(b_shape, id);
   const int64_t b_last = grouped_last_dim(b_shape, id);
-  const int64_t c_first = discrete_c ? c_multi_tensor_args.cols[id] : grouped_first_dim(c_shape, id);
-  const int64_t c_last = discrete_c ? c_multi_tensor_args.rows[id] : grouped_last_dim(c_shape, id);
-  const int64_t d_first = discrete_d ? d_multi_tensor_args.cols[id] : grouped_first_dim(d_shape, id);
-  const int64_t d_last = discrete_d ? d_multi_tensor_args.rows[id] : grouped_last_dim(d_shape, id);
+  const int64_t c_first = c_is_discrete ? c_multi_tensor_args.cols[id] : grouped_first_dim(c_shape, id);
+  const int64_t c_last = c_is_discrete ? c_multi_tensor_args.rows[id] : grouped_last_dim(c_shape, id);
+  const int64_t d_first = d_is_discrete ? d_multi_tensor_args.cols[id] : grouped_first_dim(d_shape, id);
+  const int64_t d_last = d_is_discrete ? d_multi_tensor_args.rows[id] : grouped_last_dim(d_shape, id);
 
   // Row-major [first, last] is viewed as column-major [last, first] by hipBLASLt.
   const int64_t blas_m = transa ? a_first : a_last;
   const int64_t blas_n = transb ? b_last : b_first;
   const int64_t blas_k = transa ? a_last : a_first;
 
-  const int64_t a_offset = discrete_a ? 0 : compute_grouped_tensor_offset(a_shape, id);
+  const int64_t a_offset = a_is_discrete ? 0 : compute_grouped_tensor_offset(a_shape, id);
   const int64_t b_offset = compute_grouped_tensor_offset(b_shape, id);
-  const int64_t c_offset = discrete_c ? 0 : compute_grouped_tensor_offset(c_shape, id);
-  const int64_t d_offset = discrete_d ? 0 : compute_grouped_tensor_offset(d_shape, id);
+  const int64_t c_offset = c_is_discrete ? 0 : compute_grouped_tensor_offset(c_shape, id);
+  const int64_t d_offset = d_is_discrete ? 0 : compute_grouped_tensor_offset(d_shape, id);
 
   auto *raw = reinterpret_cast<uint8_t *>(&args[id]);
   for (uint32_t byte = 0; byte < sizeof(hipblaslt_ext::UserArguments); ++byte) {
@@ -1730,13 +1727,15 @@ __global__ void build_user_args(
   args[id].n = static_cast<uint32_t>(blas_n);
   args[id].k = static_cast<uint32_t>(blas_k);
   args[id].batch = 1;
-  args[id].a = discrete_a ? a_multi_tensor_args.data_ptrs[id]
-                          : const_cast<char *>(a_base) + a_offset * a_size;
-  args[id].b = const_cast<char *>(b_base) + b_offset * b_size;
-  args[id].c = discrete_c ? c_multi_tensor_args.data_ptrs[id]
-                          : const_cast<char *>(c_base) + c_offset * c_size;
-  args[id].d = discrete_d ? d_multi_tensor_args.data_ptrs[id]
-                          : d_base + d_offset * d_size;
+  args[id].a = a_is_discrete ? a_multi_tensor_args.data_ptrs[id]
+                          : (a_base == nullptr ? nullptr
+                                               : const_cast<char *>(a_base) + a_offset * a_size);
+  args[id].b = b_base == nullptr ? nullptr : const_cast<char *>(b_base) + b_offset * b_size;
+  args[id].c = c_is_discrete ? c_multi_tensor_args.data_ptrs[id]
+                          : (c_base == nullptr ? nullptr
+                                               : const_cast<char *>(c_base) + c_offset * c_size);
+  args[id].d = d_is_discrete ? d_multi_tensor_args.data_ptrs[id]
+                          : (d_base == nullptr ? nullptr : d_base + d_offset * d_size);
   args[id].strideA1 = static_cast<uint32_t>(a_last);
   args[id].strideA2 = static_cast<uint32_t>(a_first * a_last);
   args[id].strideB1 = static_cast<uint32_t>(b_last);
@@ -1746,8 +1745,9 @@ __global__ void build_user_args(
   args[id].strideD1 = static_cast<uint32_t>(d_last);
   args[id].strideD2 = static_cast<uint32_t>(d_first * d_last);
   if (b_scale_inv != nullptr) {
-    args[id].scaleA = discrete_a ? a_multi_tensor_args.scale_inv_ptrs[id]
-                                 : const_cast<float *>(a_scale_inv + id);
+    args[id].scaleA = a_is_discrete ? a_multi_tensor_args.scale_inv_ptrs[id]
+                                 : (a_scale_inv == nullptr ? nullptr
+                                                          : const_cast<float *>(a_scale_inv + id));
     args[id].scaleB = const_cast<float *>(b_scale_inv + id);
   }
 
@@ -1765,6 +1765,9 @@ struct RocmGroupedGemmProblem {
   size_t groups = 0;
   bool transa = false;
   bool transb = false;
+  bool a_is_discrete = false;
+  bool c_is_discrete = false;
+  bool d_is_discrete = false;
   bool varying_k = false;
   int64_t total_tokens = 0;
   int64_t heuristic_m = 1;
@@ -1847,9 +1850,11 @@ inline void execute_rocm_grouped_gemm(
       HIPBLAS_COMPUTE_32F);
 
   // setProblem reserves the total token extent; UserArguments supplies each group's actual size.
+  // Empty packed buffers have null pointers, so every reserved group must also be empty.
+  const int64_t token_hint = problem.total_tokens == 0 ? 0 : 1;
   std::vector<int64_t> m_vec(problem.groups, problem.heuristic_m);
-  std::vector<int64_t> n_vec(problem.groups, problem.varying_k ? problem.heuristic_n : 1);
-  std::vector<int64_t> k_vec(problem.groups, problem.varying_k ? 1 : problem.heuristic_k);
+  std::vector<int64_t> n_vec(problem.groups, problem.varying_k ? problem.heuristic_n : token_hint);
+  std::vector<int64_t> k_vec(problem.groups, problem.varying_k ? token_hint : problem.heuristic_k);
   if (problem.varying_k) {
     k_vec[0] = problem.total_tokens;
   } else {
@@ -1862,14 +1867,11 @@ inline void execute_rocm_grouped_gemm(
   std::vector<hipblaslt_ext::GemmEpilogue> epilogues(problem.groups);
   const bool use_fp8 = is_fp8_dtype(problem.a_dtype);
   for (size_t i = 0; i < problem.groups; ++i) {
-    void *a_ptr = problem.a_base != nullptr
-                      ? const_cast<char *>(problem.a_base)
-                      : problem.a_multi_tensor_args.data_ptrs[i];
-    void *c_ptr = problem.c_base != nullptr
-                      ? const_cast<char *>(problem.c_base)
-                      : problem.c_multi_tensor_args.data_ptrs[i];
-    void *d_ptr = problem.d_base != nullptr ? problem.d_base
-                                            : problem.d_multi_tensor_args.data_ptrs[i];
+    void *a_ptr = problem.a_is_discrete ? problem.a_multi_tensor_args.data_ptrs[i]
+                                     : const_cast<char *>(problem.a_base);
+    void *c_ptr = problem.c_is_discrete ? problem.c_multi_tensor_args.data_ptrs[i]
+                                     : const_cast<char *>(problem.c_base);
+    void *d_ptr = problem.d_is_discrete ? problem.d_multi_tensor_args.data_ptrs[i] : problem.d_base;
     inputs[i].setA(a_ptr);
     inputs[i].setB(const_cast<char *>(problem.b_base));
     inputs[i].setC(c_ptr);
@@ -1877,9 +1879,9 @@ inline void execute_rocm_grouped_gemm(
     inputs[i].setAlpha(&alpha_host[i]);
     inputs[i].setBeta(&beta_host[i]);
     if (use_fp8) {
-      const void *a_scale_inv = problem.a_base != nullptr
-                                    ? static_cast<const void *>(problem.a_scale_inv)
-                                    : problem.a_multi_tensor_args.scale_inv_ptrs[i];
+      const void *a_scale_inv = problem.a_is_discrete
+                                    ? problem.a_multi_tensor_args.scale_inv_ptrs[i]
+                                    : static_cast<const void *>(problem.a_scale_inv);
       const void *b_scale_inv = problem.b_scale_inv;
       epilogues[i].setScalingAType(HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
       epilogues[i].setScalingBType(HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
@@ -1909,6 +1911,7 @@ inline void execute_rocm_grouped_gemm(
       static_cast<const float *>(alpha_tensor->data.dptr),
       static_cast<const float *>(beta_tensor->data.dptr), problem.a_scale_inv,
       problem.b_scale_inv, problem.transa, problem.transb,
+      problem.a_is_discrete, problem.c_is_discrete, problem.d_is_discrete,
       typeToSize(problem.a_dtype), typeToSize(problem.b_dtype),
       typeToSize(problem.c_dtype), typeToSize(problem.d_dtype), problem.a_multi_tensor_args,
       problem.c_multi_tensor_args, problem.d_multi_tensor_args);
@@ -1960,10 +1963,6 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
 
   const auto A_sel = select_grouped_operand(inputA, static_cast<bool>(transa), /*is_A=*/true);
   const auto B_sel = select_grouped_operand(inputB, static_cast<bool>(transb), /*is_A=*/false);
-  NVTE_CHECK(A_sel.dptr != nullptr && B_sel.dptr != nullptr,
-             "ROCm hipBLASLt grouped GEMM requires row-wise or column-wise data for A and B.");
-  NVTE_CHECK(inputC->has_data() && outputD->has_data(),
-             "ROCm hipBLASLt grouped GEMM requires row-wise data for C and D.");
   const bool use_fp8 = validate_rocm_grouped_fp8_types(
       A_sel.dtype, B_sel.dtype, A_sel.scaling_mode, B_sel.scaling_mode);
   const auto a_hint = rocm_operand_shape_hint(inputA, A_sel.trans != static_cast<bool>(transa));
@@ -2142,6 +2141,7 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
   problem.groups = num_tensors;
   problem.transa = choice.trans;
   problem.transb = B_sel.trans;
+  problem.a_is_discrete = true;
   problem.heuristic_m = std::max<int64_t>(1, problem.transa ? avg_a_first : avg_a_last);
   problem.heuristic_n = std::max<int64_t>(1, problem.transb ? b_hint.last : b_hint.first);
   problem.heuristic_k = std::max<int64_t>(1, problem.transa ? avg_a_last : avg_a_first);
@@ -2385,6 +2385,8 @@ void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
   }
   problem.c_multi_tensor_args = c_multi_tensor_args;
   problem.d_multi_tensor_args = d_multi_tensor_args;
+  problem.c_is_discrete = true;
+  problem.d_is_discrete = true;
   execute_rocm_grouped_gemm(problem, alpha_tensor, beta_tensor, wspace_cublas, stream);
 #else
 
