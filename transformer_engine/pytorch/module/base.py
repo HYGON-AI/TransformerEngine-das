@@ -22,6 +22,7 @@ from types import MethodType
 import torch
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine_torch as tex
 
@@ -1325,7 +1326,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             return True
         if isinstance(quantizer, NVFP4Quantizer):
             rows, cols = weight.numel() // weight.shape[-1], weight.shape[-1]
-            arch_supported = get_device_compute_capability() >= (10, 0)
+            arch_supported = get_device_compute_capability() >= (10, 0) or IS_HIP_EXTENSION
             if quantizer.with_rht:
                 return arch_supported and rows % 64 == 0 and cols % 128 == 0
             return (
