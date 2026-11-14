@@ -11,12 +11,16 @@ from typing import Optional, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine_torch as tex
 
 from .cpu_offload import mark_not_offload
 from .distributed import symm_mem_alloc, release_symm_mem_pool
 from .quantized_tensor import QuantizedTensor
+
+if IS_HIP_EXTENSION:
+    from . import ep_deepep
 
 # Type-hint-only import; keeps the ``Recipe`` annotation without a runtime import of
 # common.recipe (the concrete recipe classes are imported lazily where used).
@@ -50,6 +54,9 @@ _MIN_NCCL_VERSION = (2, 30, 4)
 
 def _check_nccl_runtime_version() -> None:
     """Raise with a clear message if the loaded libnccl is too old for NCCL EP."""
+    if IS_HIP_EXTENSION:
+        return
+
     import ctypes
 
     try:
@@ -81,13 +88,19 @@ _EP_GROUP: Optional[dist.ProcessGroup] = None
 # recv-token total instead of a fixed recv_capacity_per_rank.
 _EAGER = False
 
+if IS_HIP_EXTENSION:
+    _HIP_EP_CONTEXT = ep_deepep.DeepEPContext()
+
 
 def _atexit_finalize() -> None:
     """Best-effort teardown at interpreter shutdown; swallows errors."""
     global _BOOTSTRAPPED, _EP_GROUP, _EAGER
     if _BOOTSTRAPPED:
         try:
-            tex.ep_finalize()
+            if IS_HIP_EXTENSION:
+                _HIP_EP_CONTEXT.finalize()
+            else:
+                tex.ep_finalize()
         except Exception:  # pylint: disable=broad-exception-caught
             import traceback
 
@@ -151,25 +164,38 @@ def ep_bootstrap(
             stacklevel=2,
         )
 
-    # Materialize the PG's NCCL comm before borrowing its raw handle.
-    dist.barrier(group=ep_group, device_ids=[torch.cuda.current_device()])
-    comm_ptr = ep_group._get_backend(torch.device("cuda"))._comm_ptr()
+    if IS_HIP_EXTENSION:
+        _HIP_EP_CONTEXT.initialize(
+            ep_group,
+            int(num_experts),
+            int(max_tokens_per_rank),
+            None if recv_capacity_per_rank is None else int(recv_capacity_per_rank),
+            int(hidden_dim),
+            int(max_num_sms),
+            max_token_dtype,
+            bool(zero_copy),
+            bool(drop_on_overflow),
+        )
+    else:
+        # Materialize the PG's NCCL comm before borrowing its raw handle.
+        dist.barrier(group=ep_group, device_ids=[torch.cuda.current_device()])
+        comm_ptr = ep_group._get_backend(torch.device("cuda"))._comm_ptr()
 
-    tex.ep_initialize(
-        int(comm_ptr),
-        str(ep_group.group_name),
-        int(num_experts),
-        int(max_tokens_per_rank),
-        # Eager mode (recv_capacity_per_rank=None) sizes recv buffers per routing,
-        # so the group uses the library-derived bound (0 = NCCL_EP_AUTO).
-        int(recv_capacity_per_rank or 0),
-        int(hidden_dim),
-        int(max_num_sms),
-        max_token_dtype,
-        bool(zero_copy),
-        int(num_topk),
-        bool(drop_on_overflow),
-    )
+        tex.ep_initialize(
+            int(comm_ptr),
+            str(ep_group.group_name),
+            int(num_experts),
+            int(max_tokens_per_rank),
+            # Eager mode (recv_capacity_per_rank=None) sizes recv buffers per routing,
+            # so the group uses the library-derived bound (0 = NCCL_EP_AUTO).
+            int(recv_capacity_per_rank or 0),
+            int(hidden_dim),
+            int(max_num_sms),
+            max_token_dtype,
+            bool(zero_copy),
+            int(num_topk),
+            bool(drop_on_overflow),
+        )
     _BOOTSTRAPPED = True
     _EP_GROUP = ep_group
     _EAGER = bool(eager)
@@ -199,7 +225,10 @@ def ep_finalize() -> None:
     try:
         # Deregister pooled symm-mem windows while the group's comm is still valid.
         release_symm_mem_pool()
-        tex.ep_finalize()
+        if IS_HIP_EXTENSION:
+            _HIP_EP_CONTEXT.finalize()
+        else:
+            tex.ep_finalize()
     finally:
         _BOOTSTRAPPED = False
         _EP_GROUP = None
@@ -213,6 +242,9 @@ def is_symm_backed(t: torch.Tensor) -> bool:
     raises for a plain one."""
     from torch.distributed import _symmetric_memory as _symm
 
+    if IS_HIP_EXTENSION:
+        # Query actual allocator ownership without creating a PyTorch NCCL window.
+        return bool(_symm._SymmetricMemory.is_symm_mem_tensor(t))
     if hasattr(_symm, "is_symm_mem_tensor"):
         return bool(_symm.is_symm_mem_tensor(t))
     if _EP_GROUP is None:
@@ -289,12 +321,18 @@ class EpBuffer:
         self.num_local_experts = int(num_local_experts)
         self.payload_dtype = payload_dtype
         self.device = device
-        self.zero_copy = bool(tex.ep_get_zero_copy())
+        if IS_HIP_EXTENSION:
+            self.zero_copy = _HIP_EP_CONTEXT.zero_copy
+        else:
+            self.zero_copy = bool(tex.ep_get_zero_copy())
         self.dispatch_fwd_quant_recipe = dispatch_fwd_quant_recipe
         self.combine_bwd_quant_recipe = combine_bwd_quant_recipe
 
-        size_bytes = tex.ep_handle_mem_size(self.top_k, self.alignment)
-        self.handle_mem = torch.empty(int(size_bytes), dtype=torch.uint8, device=device)
+        if IS_HIP_EXTENSION:
+            self.handle_mem = _HIP_EP_CONTEXT.create_handle(self.top_k, self.alignment, device)
+        else:
+            size_bytes = tex.ep_handle_mem_size(self.top_k, self.alignment)
+            self.handle_mem = torch.empty(int(size_bytes), dtype=torch.uint8, device=device)
         self.tokens_per_expert = torch.empty(
             self.num_local_experts, dtype=torch.int64, device=device
         )
@@ -333,7 +371,12 @@ def _prepare_op(
     alignment: int,
     total_recv_tokens: torch.Tensor,
 ) -> None:
-    tex.ep_prepare(handle_mem, topk_idx, tokens_per_expert, top_k, alignment, total_recv_tokens)
+    if IS_HIP_EXTENSION:
+        ep_deepep.prepare(
+            _HIP_EP_CONTEXT, handle_mem, topk_idx, tokens_per_expert, top_k, alignment, total_recv_tokens
+        )
+    else:
+        tex.ep_prepare(handle_mem, topk_idx, tokens_per_expert, top_k, alignment, total_recv_tokens)
 
 
 @_prepare_op.register_fake
@@ -343,7 +386,11 @@ def _(*_args, **_kw):
 
 @torch.library.custom_op(
     f"{_LIB}::dispatch",
-    mutates_args=("recv_tokens", "recv_topk_weights", "recv_scale_inv"),
+    mutates_args=(
+        ("handle_mem", "recv_tokens", "recv_topk_weights", "recv_scale_inv")
+        if IS_HIP_EXTENSION
+        else ("recv_tokens", "recv_topk_weights", "recv_scale_inv")
+    ),
     device_types="cuda",
 )
 def _dispatch_op(
@@ -356,16 +403,21 @@ def _dispatch_op(
     tokens_scale_inv: Optional[torch.Tensor] = None,
     recv_scale_inv: Optional[torch.Tensor] = None,
 ) -> None:
-    tex.ep_dispatch(
-        handle_mem,
-        topk_idx,
-        tokens,
-        topk_weights,
-        recv_tokens,
-        recv_topk_weights,
-        tokens_scale_inv,
-        recv_scale_inv,
-    )
+    if IS_HIP_EXTENSION:
+        ep_deepep.dispatch(
+            _HIP_EP_CONTEXT, handle_mem, tokens, topk_weights, recv_tokens, recv_topk_weights
+        )
+    else:
+        tex.ep_dispatch(
+            handle_mem,
+            topk_idx,
+            tokens,
+            topk_weights,
+            recv_tokens,
+            recv_topk_weights,
+            tokens_scale_inv,
+            recv_scale_inv,
+        )
 
 
 @_dispatch_op.register_fake
@@ -383,7 +435,10 @@ def _combine_op(
     expert_out: torch.Tensor,
     result: torch.Tensor,
 ) -> None:
-    tex.ep_combine(handle_mem, expert_out, result)
+    if IS_HIP_EXTENSION:
+        ep_deepep.combine(_HIP_EP_CONTEXT, handle_mem, expert_out, result)
+    else:
+        tex.ep_combine(handle_mem, expert_out, result)
 
 
 @_combine_op.register_fake
@@ -403,7 +458,12 @@ def _dispatch_bwd_op(
     grad_tokens: torch.Tensor,
     grad_topk_weights: torch.Tensor,
 ) -> None:
-    tex.ep_dispatch_bwd(handle_mem, grad, g_recv_topk_weights, grad_tokens, grad_topk_weights)
+    if IS_HIP_EXTENSION:
+        ep_deepep.dispatch_bwd(
+            _HIP_EP_CONTEXT, handle_mem, grad, g_recv_topk_weights, grad_tokens, grad_topk_weights
+        )
+    else:
+        tex.ep_dispatch_bwd(handle_mem, grad, g_recv_topk_weights, grad_tokens, grad_topk_weights)
 
 
 @_dispatch_bwd_op.register_fake
@@ -423,7 +483,10 @@ def _combine_bwd_op(
     grad_scale_inv: Optional[torch.Tensor] = None,
     grad_expert_out_scale_inv: Optional[torch.Tensor] = None,
 ) -> None:
-    tex.ep_combine_bwd(handle_mem, grad, grad_expert_out, grad_scale_inv, grad_expert_out_scale_inv)
+    if IS_HIP_EXTENSION:
+        ep_deepep.combine_bwd(_HIP_EP_CONTEXT, handle_mem, grad, grad_expert_out)
+    else:
+        tex.ep_combine_bwd(handle_mem, grad, grad_expert_out, grad_scale_inv, grad_expert_out_scale_inv)
 
 
 @_combine_bwd_op.register_fake
@@ -470,14 +533,23 @@ def _ep_dispatch_raw(
     recv_topk_weights: torch.Tensor,
 ) -> None:
     """Raw dispatch; no autograd, no prepare. Caller must run ep_prepare first."""
-    tex.ep_dispatch(
-        buffer.handle_mem, topk_idx, tokens, topk_weights, recv_tokens, recv_topk_weights
-    )
+    if IS_HIP_EXTENSION:
+        # The raw path already ran prepare and uses the saved route.
+        ep_deepep.dispatch(
+            _HIP_EP_CONTEXT, buffer.handle_mem, tokens, topk_weights, recv_tokens, recv_topk_weights
+        )
+    else:
+        tex.ep_dispatch(
+            buffer.handle_mem, topk_idx, tokens, topk_weights, recv_tokens, recv_topk_weights
+        )
 
 
 def _ep_combine_raw(buffer: "EpBuffer", expert_out: torch.Tensor, result: torch.Tensor) -> None:
     """Raw combine; no autograd. Caller pre-weights expert_out."""
-    tex.ep_combine(buffer.handle_mem, expert_out, result)
+    if IS_HIP_EXTENSION:
+        ep_deepep.combine(_HIP_EP_CONTEXT, buffer.handle_mem, expert_out, result)
+    else:
+        tex.ep_combine(buffer.handle_mem, expert_out, result)
 
 
 # autograd.Function wrappers
@@ -509,7 +581,10 @@ class _EpDispatch(torch.autograd.Function):
         assert tokens_data.dim() == 2, "EP dispatch tokens must be 2D [num_tokens, hidden]"
         hidden = tokens_data.shape[-1]
         device = tokens_data.device
-        zero_copy = tex.ep_get_zero_copy()
+        if IS_HIP_EXTENSION:
+            zero_copy = _HIP_EP_CONTEXT.zero_copy
+        else:
+            zero_copy = tex.ep_get_zero_copy()
 
         recv_scale_inv = None
         if is_scaled:
@@ -653,7 +728,7 @@ class _EpCombine(torch.autograd.Function):
             grad_expert_out = ctx.grad_out
             if grad_expert_out is None:
                 grad_expert_out = _alloc_io(
-                    ctx.expert_out_shape, ctx.expert_out_dtype, ctx.device, tex.ep_get_zero_copy()
+                    ctx.expert_out_shape, ctx.expert_out_dtype, ctx.device, _HIP_EP_CONTEXT.zero_copy if IS_HIP_EXTENSION else tex.ep_get_zero_copy(),
                 )
             torch.ops.transformer_engine_ep.combine_bwd(handle_mem, g_result, grad_expert_out)
         else:
@@ -668,7 +743,7 @@ class _EpCombine(torch.autograd.Function):
                 g_data.dtype,
                 g_scale_inv.dtype,
                 ctx.device,
-                tex.ep_get_zero_copy(),
+                _HIP_EP_CONTEXT.zero_copy if IS_HIP_EXTENSION else tex.ep_get_zero_copy(),
             )
             # The backend keys on the fp8 scaling mode; reinterpret the byte-backed data as fp8.
             torch.ops.transformer_engine_ep.combine_bwd(
