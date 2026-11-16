@@ -16,10 +16,10 @@ on:
                 description: 'Torch version to test'
                 required: false
                 default: '2.13.0'
-            dtk-pkg:
-                description: 'Path to DTK package'
+            image:
+                description: 'build docker image'
                 required: false
-                default: '/ArchivedFile/dtk-pkg/dtk26.10/DTK-26.10-Rocky8.6-x86_64.tar.gz'
+                default: ''
     # cron is UTC: 16:00 UTC is midnight Beijing time.
     schedule:
         - cron: '0 16 * * *'
@@ -43,25 +43,10 @@ env:
 jobs:
     build-and-test:
         name: Build and Test
-        runs-on:
-            group: ci-general
-            labels: [self-hosted, ci, bw1100]
-       
+        runs-on: hygon-bw1100-8card
         timeout-minutes: 720
         container:
-            image: ${{ vars.IMAGE }}
-            volumes:
-                - /public/opendas/ArchivedFile:/ArchivedFile:ro
-                - /public5:/public5:ro
-                - /opt/hyhal/:/opt/hyhal/:ro
-            options: >-
-                --privileged
-                --shm-size=16g
-                --device=/dev/kfd
-                --device=/dev/dri
-                --group-add=video
-                --cap-add=SYS_PTRACE
-                --security-opt seccomp=unconfined
+            image: ${{ inputs.image || vars.IMAGE }}
         steps:
             # PR runs test against the latest base branch; manual runs use the branch picked in the UI.
             - name: Checkout base branch
@@ -124,13 +109,18 @@ jobs:
                 pip install ciupload
                 cd dist
                 new_whl=$(ls -t|head -n 1)
+                mkdir -p repair
                 LOCAL_VER="$(git rev-parse --short=6 HEAD)"
-                CIUpload REPAIR --dtk_version 2610 --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} -f ${new_whl}
+                CIUpload REPAIR --dtk_version 2610 --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} --outputdir repair -f ${new_whl}
+                pip install --force-reinstall repair/*.whl
+
             - name: install test deps
               shell: bash
               run: |
                  bash .github/scripts/install_with_torch.sh triton ${TORCH_VERSION}
                  bash .github/scripts/install_with_torch.sh flash_attn ${TORCH_VERSION}
+                 bash .github/scripts/install_with_torch.sh deep-ep ${TORCH_VERSION}
+
             - name: run full tests
               if: github.event_name != 'pull_request_target'
               shell: bash
