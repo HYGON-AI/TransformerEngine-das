@@ -32,6 +32,7 @@
 #include "common/transpose/cast_transpose.h"
 #ifdef __HIP_PLATFORM_AMD__
 #include "../cast/nvfp4/core_nvfp4.cuh"
+#include "../cast/nvfp4/swizzle.cuh"
 #endif
 #include "common/util/curanddx.hpp"
 #include "common/util/ptx.cuh"
@@ -900,11 +901,15 @@ __device__ __forceinline__ fp4e2m1x2 pack_fp4e2m1x2_hip(float x, float y, uint32
 }
 
 template <typename InputType, bool kTranspose, bool kApplyStochasticRounding,
-          bool kRowScaledNVFP4>
+          bool kSwizzledScale, bool kRowScaledNVFP4>
 __global__ void quantize_transpose_vector_blockwise_fp4_hip_kernel(
     const InputType* __restrict__ input, fp4e2m1* __restrict__ output, fp8e4m3* __restrict__ scales,
     const float* global_amax_ptr, const size_t num_rows, const size_t row_length,
-    const size_t scale_stride, const size_t* rng_state) {
+    const size_t scale_stride, const size_t* rng_state, const float* noop_ptr) {
+  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
+    return;
+  }
+
   const size_t out_rows = kTranspose ? row_length : num_rows;
   const size_t out_cols = kTranspose ? num_rows : row_length;
   const size_t row = blockIdx.y;
@@ -939,7 +944,13 @@ __global__ void quantize_transpose_vector_blockwise_fp4_hip_kernel(
     const float* row_amax_ptr = kRowScaledNVFP4 ? global_amax_ptr + row : global_amax_ptr;
     const Nvfp4BlockScaleHip block_scale =
         compute_nvfp4_block_scale_hip(block_values[0], row_amax_ptr);
-    scales[row * scale_stride + block_x] = block_scale.decode_scale;
+    if constexpr (kSwizzledScale) {
+      const size_t offset = dispatch::nvfp4::swizzle::gemm_swizzled_scale_idx(
+          row, block_x, DIVUP(out_cols, static_cast<size_t>(kScaleDim)));
+      scales[offset] = block_scale.decode_scale;
+    } else {
+      scales[row * scale_stride + block_x] = block_scale.decode_scale;
+    }
     scale_reciprocal = block_scale.scale_reciprocal;
   }
   __syncthreads();
@@ -973,11 +984,15 @@ __global__ void quantize_transpose_vector_blockwise_fp4_hip_kernel(
   }
 }
 
-template <typename InputType, bool kTranspose, bool kApplyStochasticRounding>
+template <typename InputType, bool kTranspose, bool kApplyStochasticRounding, bool kSwizzledScale>
 __global__ void quantize_transpose_vector_blockwise_fp4_2d_hip_kernel(
     const InputType* __restrict__ input, fp4e2m1* __restrict__ output, fp8e4m3* __restrict__ scales,
     const float* global_amax_ptr, const size_t num_rows, const size_t row_length,
-    const size_t scale_stride, const size_t* rng_state) {
+    const size_t scale_stride, const size_t* rng_state, const float* noop_ptr) {
+  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
+    return;
+  }
+
   constexpr size_t kTileDim = kScaleDim;
   const size_t out_rows = kTranspose ? row_length : num_rows;
   const size_t out_cols = kTranspose ? num_rows : row_length;
@@ -1019,7 +1034,13 @@ __global__ void quantize_transpose_vector_blockwise_fp4_2d_hip_kernel(
   __syncthreads();
 
   if (threadIdx.x == 0 && row < out_rows) {
-    scales[row * scale_stride + blockIdx.x] = block_decode_scale_fp8;
+    if constexpr (kSwizzledScale) {
+      const size_t offset = dispatch::nvfp4::swizzle::gemm_swizzled_scale_idx(
+          row, blockIdx.x, DIVUP(out_cols, static_cast<size_t>(kScaleDim)));
+      scales[offset] = block_decode_scale_fp8;
+    } else {
+      scales[row * scale_stride + blockIdx.x] = block_decode_scale_fp8;
+    }
   }
 
   const size_t rng_seed = rng_state != nullptr ? rng_state[0] : 0;
@@ -1067,7 +1088,6 @@ void quantize_transpose_vector_blockwise_fp4(
   NVTE_API_CALL(quantize_transpose_vector_blockwise_fp4);
 #if FP4_TYPE_SUPPORTED && defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
   NVTE_CHECK(!pow2_scale, "No support for pow2_scale for MXFP4 for now");
-  NVTE_CHECK(!swizzled_scale, "Swizzled FP4 scales are not supported on HIP.");
   NVTE_CHECK(return_identity || return_transpose,
              "At least one of return_identity or return_transpose must be true.");
   NVTE_CHECK(!row_scaled_nvfp4 || (return_identity && !return_transpose),
@@ -1088,6 +1108,7 @@ void quantize_transpose_vector_blockwise_fp4(
   }
 
   const float* global_amax_ptr = reinterpret_cast<const float*>(global_amax.dptr);
+  const float* noop_ptr = reinterpret_cast<const float*>(noop_tensor.dptr);
   const size_t* rng_state = nullptr;
   if (rng_state_tensor != nullptr) {
     Tensor& rng_state_te_tensor = *convertNVTETensor(rng_state_tensor);
@@ -1107,60 +1128,64 @@ void quantize_transpose_vector_blockwise_fp4(
   TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
       input.dtype, InputType,
       TRANSFORMER_ENGINE_SWITCH_CONDITION(
-          use_stochastic_rounding, kApplyStochasticRounding,
-          if (return_identity) {
-            NVTE_CHECK(is_fp4_dtype(output.dtype), "Output must have FP4 type.");
-            NVTE_CHECK(scale_inv.dptr != nullptr, "Scaling tensor must be allocated.");
-            const dim3 grid(DIVUP(row_length, static_cast<size_t>(kScaleDim)), num_rows);
-            if (use_2d_quantization) {
-              const dim3 grid_2d(DIVUP(row_length, static_cast<size_t>(kScaleDim)),
-                                 DIVUP(num_rows, static_cast<size_t>(kScaleDim)));
-              quantize_transpose_vector_blockwise_fp4_2d_hip_kernel<InputType, false,
-                                                                    kApplyStochasticRounding>
-                  <<<grid_2d, block_2d, 0, stream>>>(reinterpret_cast<const InputType*>(input.dptr),
-                                                     reinterpret_cast<fp4e2m1*>(output.dptr),
-                                                     reinterpret_cast<fp8e4m3*>(scale_inv.dptr),
-                                                     global_amax_ptr, num_rows, row_length,
-                                                     scale_inv.shape[1], rng_state);
-            } else {
-              TRANSFORMER_ENGINE_SWITCH_CONDITION(
-                  row_scaled_nvfp4, kRowScaledNVFP4,
-                  quantize_transpose_vector_blockwise_fp4_hip_kernel<
-                      InputType, false, kApplyStochasticRounding, kRowScaledNVFP4>
-                      <<<grid, block, 0, stream>>>(reinterpret_cast<const InputType*>(input.dptr),
-                                                   reinterpret_cast<fp4e2m1*>(output.dptr),
-                                                   reinterpret_cast<fp8e4m3*>(scale_inv.dptr),
-                                                   global_amax_ptr, num_rows, row_length,
-                                                   scale_inv.shape[1], rng_state););
-            }
-            NVTE_CHECK_CUDA(cudaGetLastError());
-          }
+          swizzled_scale, kSwizzledScale,
+          TRANSFORMER_ENGINE_SWITCH_CONDITION(
+              use_stochastic_rounding, kApplyStochasticRounding,
+              if (return_identity) {
+                NVTE_CHECK(is_fp4_dtype(output.dtype), "Output must have FP4 type.");
+                NVTE_CHECK(scale_inv.dptr != nullptr, "Scaling tensor must be allocated.");
+                const dim3 grid(DIVUP(row_length, static_cast<size_t>(kScaleDim)), num_rows);
+                if (use_2d_quantization) {
+                  const dim3 grid_2d(DIVUP(row_length, static_cast<size_t>(kScaleDim)),
+                                     DIVUP(num_rows, static_cast<size_t>(kScaleDim)));
+                  quantize_transpose_vector_blockwise_fp4_2d_hip_kernel<
+                      InputType, false, kApplyStochasticRounding, kSwizzledScale>
+                      <<<grid_2d, block_2d, 0, stream>>>(
+                          reinterpret_cast<const InputType*>(input.dptr),
+                          reinterpret_cast<fp4e2m1*>(output.dptr),
+                          reinterpret_cast<fp8e4m3*>(scale_inv.dptr), global_amax_ptr, num_rows,
+                          row_length, scale_inv.shape[1], rng_state, noop_ptr);
+                } else {
+                  TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                      row_scaled_nvfp4, kRowScaledNVFP4,
+                      quantize_transpose_vector_blockwise_fp4_hip_kernel<
+                          InputType, false, kApplyStochasticRounding, kSwizzledScale,
+                          kRowScaledNVFP4>
+                          <<<grid, block, 0, stream>>>(
+                              reinterpret_cast<const InputType*>(input.dptr),
+                              reinterpret_cast<fp4e2m1*>(output.dptr),
+                              reinterpret_cast<fp8e4m3*>(scale_inv.dptr), global_amax_ptr, num_rows,
+                              row_length, scale_inv.shape[1], rng_state, noop_ptr););
+                }
+                NVTE_CHECK_CUDA(cudaGetLastError());
+              }
 
-          if (return_transpose) {
-            NVTE_CHECK(is_fp4_dtype(output_t.dtype), "Transposed output must have FP4 type.");
-            NVTE_CHECK(scale_inv_t.dptr != nullptr, "Transposed scaling tensor must be allocated.");
-            const dim3 grid_t(DIVUP(num_rows, static_cast<size_t>(kScaleDim)), row_length);
-            if (use_2d_quantization) {
-              const dim3 grid_t_2d(DIVUP(num_rows, static_cast<size_t>(kScaleDim)),
-                                   DIVUP(row_length, static_cast<size_t>(kScaleDim)));
-              quantize_transpose_vector_blockwise_fp4_2d_hip_kernel<InputType, true,
-                                                                    kApplyStochasticRounding>
-                  <<<grid_t_2d, block_2d, 0, stream>>>(
-                      reinterpret_cast<const InputType*>(input.dptr),
-                      reinterpret_cast<fp4e2m1*>(output_t.dptr),
-                      reinterpret_cast<fp8e4m3*>(scale_inv_t.dptr), global_amax_ptr, num_rows,
-                      row_length, scale_inv_t.shape[1], rng_state);
-            } else {
-              quantize_transpose_vector_blockwise_fp4_hip_kernel<InputType, true,
-                                                                 kApplyStochasticRounding, false>
-                  <<<grid_t, block, 0, stream>>>(reinterpret_cast<const InputType*>(input.dptr),
-                                                 reinterpret_cast<fp4e2m1*>(output_t.dptr),
-                                                 reinterpret_cast<fp8e4m3*>(scale_inv_t.dptr),
-                                                 global_amax_ptr, num_rows, row_length,
-                                                 scale_inv_t.shape[1], rng_state);
-            }
-            NVTE_CHECK_CUDA(cudaGetLastError());
-          }););
+              if (return_transpose) {
+                NVTE_CHECK(is_fp4_dtype(output_t.dtype), "Transposed output must have FP4 type.");
+                NVTE_CHECK(scale_inv_t.dptr != nullptr,
+                           "Transposed scaling tensor must be allocated.");
+                const dim3 grid_t(DIVUP(num_rows, static_cast<size_t>(kScaleDim)), row_length);
+                if (use_2d_quantization) {
+                  const dim3 grid_t_2d(DIVUP(num_rows, static_cast<size_t>(kScaleDim)),
+                                       DIVUP(row_length, static_cast<size_t>(kScaleDim)));
+                  quantize_transpose_vector_blockwise_fp4_2d_hip_kernel<
+                      InputType, true, kApplyStochasticRounding, kSwizzledScale>
+                      <<<grid_t_2d, block_2d, 0, stream>>>(
+                          reinterpret_cast<const InputType*>(input.dptr),
+                          reinterpret_cast<fp4e2m1*>(output_t.dptr),
+                          reinterpret_cast<fp8e4m3*>(scale_inv_t.dptr), global_amax_ptr, num_rows,
+                          row_length, scale_inv_t.shape[1], rng_state, noop_ptr);
+                } else {
+                  quantize_transpose_vector_blockwise_fp4_hip_kernel<
+                      InputType, true, kApplyStochasticRounding, kSwizzledScale, false>
+                      <<<grid_t, block, 0, stream>>>(
+                          reinterpret_cast<const InputType*>(input.dptr),
+                          reinterpret_cast<fp4e2m1*>(output_t.dptr),
+                          reinterpret_cast<fp8e4m3*>(scale_inv_t.dptr), global_amax_ptr, num_rows,
+                          row_length, scale_inv_t.shape[1], rng_state, noop_ptr);
+                }
+                NVTE_CHECK_CUDA(cudaGetLastError());
+              });););
 #elif CUDA_VERSION >= 12080
 
   // pow 2 scale is for MXFP4 since it's using E8M0 scaling

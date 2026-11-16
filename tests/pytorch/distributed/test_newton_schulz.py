@@ -29,11 +29,12 @@ def _built_with_cusolvermp() -> bool:
 
     There is no Python-level query for this build option, but cuSolverMp is a
     link-time dependency, so libtransformer_engine.so has a DT_NEEDED entry for
-    libcusolverMp.so if and only if it was built with support.
+    libcusolverMp.so (or libhipsolverMp.so on HIP) if it was built with support.
     """
     so_path = _get_shared_object_file("core")
+    lib_name = b"libhipsolverMp" if IS_HIP_EXTENSION else b"libcusolverMp"
     with open(so_path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        return mm.find(b"libcusolverMp") != -1
+        return mm.find(lib_name) != -1
 
 
 pytestmark = pytest.mark.skipif(

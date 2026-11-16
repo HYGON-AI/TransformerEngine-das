@@ -1532,7 +1532,9 @@ void split_quantize_nvfp4_impl_with_rht_helper(const TensorWrapper &input,
   auto &quant_config_list_colwise_to_use =
       need_separate_rng_states ? quant_config_list_colwise : quant_config_list;
 
-  #ifndef __HIP_PLATFORM_AMD__
+  #if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  // Standard MXFP4 uses per-block E8M0 scales only; skip global amax compute.
+  #else
   // Compute amaxes
   if (quantizer.with_post_rht_amax) {
     // We need:
@@ -1545,8 +1547,6 @@ void split_quantize_nvfp4_impl_with_rht_helper(const TensorWrapper &input,
     // RHT is enabled, but amax is pre-RHT amax
     NVTE_ERROR("NVFP4 split-quantize does not yet support pre-RHT amax");
   }
-  #elif defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
-  // Standard MXFP4 uses per-block E8M0 scales only; skip global amax compute.
   #endif
 
   // Check that RHT matrix is available
@@ -1554,85 +1554,7 @@ void split_quantize_nvfp4_impl_with_rht_helper(const TensorWrapper &input,
              "RHT matrix is not available.");
   auto rht_matrix_nvte = makeTransformerEngineTensor(quantizer.rht_matrix);
 
-  #ifndef __HIP_PLATFORM_AMD__
-  if (all_aligned_token_dim) {
-    // allocate a tile scheduler workspace
-    auto tile_scheduler_workspace_torch =
-        at::empty({1}, at::device(at::kCUDA).dtype(torch::kInt32));
-    auto nvte_tile_scheduler_workspace =
-        makeTransformerEngineTensor(tile_scheduler_workspace_torch);
-    // call the fully-fused grouped kernel for rowwise quantization & colwise RHT quantization transpose
-    nvte_group_hadamard_transform_cast_fusion(
-        input.data(), reinterpret_cast<NVTETensor *>(nvte_tensor_output_list.data()),
-        rht_matrix_nvte.data(), split_sections.data(), num_tensors, quant_config_list[0],
-        nvte_tile_scheduler_workspace.data(), stream);
-  } else {
-    // Separate quantization for rowwise usage and columnwise usage
-    // Rowwise quantization fusion with grouped version
-    if (quantizer.rowwise_usage) {
-      std::vector<TensorWrapper> out_identity_list;
-      std::vector<NVTETensor> nvte_tensor_out_identity_list;
-      for (size_t i = 0; i < num_tensors; i++) {
-        bool is_empty_split = input_list[i].numel() == 0;
-        TensorWrapper out_identity(output_list[i].scaling_mode());
-        auto out_identity_data = output_list[i].get_rowwise_data();
-        auto out_identity_scale_inv = output_list[i].get_rowwise_scale_inv();
-        auto out_identity_amax = output_list[i].get_amax();
-        if (!is_empty_split) {
-          out_identity.set_rowwise_data(out_identity_data.data_ptr,
-                                        static_cast<DType>(out_identity_data.dtype),
-                                        out_identity_data.shape);
-          out_identity.set_rowwise_scale_inv(out_identity_scale_inv.data_ptr,
-                                             static_cast<DType>(out_identity_scale_inv.dtype),
-                                             out_identity_scale_inv.shape);
-          out_identity.set_amax(out_identity_amax.data_ptr,
-                                static_cast<DType>(out_identity_amax.dtype),
-                                out_identity_amax.shape);
-        }
-        out_identity_list.emplace_back(std::move(out_identity));
-        nvte_tensor_out_identity_list.push_back(out_identity_list.back().data());
-      }
-      nvte_group_nvfp4_quantize_with_amax(input.data(), nvte_tensor_out_identity_list.data(),
-                                          split_sections.data(), num_tensors, quant_config_list[0],
-                                          stream);
-    }
-
-    // Columnwise RHT quantization fusion with grouped version
-    if (quantizer.columnwise_usage) {
-      std::vector<TensorWrapper> out_transpose_list;
-      std::vector<NVTETensor> nvte_tensor_out_transpose_list;
-      for (size_t i = 0; i < num_tensors; i++) {
-        bool is_empty_split = input_list[i].numel() == 0;
-        auto out_columnwise_data = output_list[i].get_columnwise_data();
-        auto out_columnwise_scale_inv = output_list[i].get_columnwise_scale_inv();
-        auto out_columnwise_amax = output_list[i].get_columnwise_amax();
-
-        // Create a wrapper for the columnwise output, as the rowwise output. Input is in transposed layout.
-        TensorWrapper out_transpose(output_list[i].scaling_mode());
-        if (!is_empty_split) {
-          auto [cw_first, cw_last] = get_2d_dims(out_columnwise_data.shape, true);
-          std::vector<size_t> colwise_data_shape_2d = {cw_first, cw_last};
-
-          out_transpose.set_rowwise_data(out_columnwise_data.data_ptr,
-                                         static_cast<DType>(out_columnwise_data.dtype),
-                                         colwise_data_shape_2d);
-          out_transpose.set_rowwise_scale_inv(out_columnwise_scale_inv.data_ptr,
-                                              static_cast<DType>(out_columnwise_scale_inv.dtype),
-                                              out_columnwise_scale_inv.shape);
-          out_transpose.set_amax(out_columnwise_amax.data_ptr,
-                                 static_cast<DType>(out_columnwise_amax.dtype),
-                                 out_columnwise_amax.shape);
-        }
-        out_transpose_list.emplace_back(std::move(out_transpose));
-        nvte_tensor_out_transpose_list.push_back(out_transpose_list.back().data());
-      }
-      nvte_group_hadamard_transform_cast_fusion_columnwise(
-          input.data(), reinterpret_cast<NVTETensor *>(nvte_tensor_out_transpose_list.data()),
-          rht_matrix_nvte.data(), split_sections.data(), num_tensors,
-          quant_config_list_colwise_to_use[0], stream);
-    }
-  }
-  #elif defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
   if (need_stochastic_rounding) {
     (void)stochastic_rng_state_resources;
     for (size_t i = 0; i < num_tensors; ++i) {
@@ -1783,10 +1705,147 @@ void split_quantize_nvfp4_impl_with_rht_helper(const TensorWrapper &input,
                                                    stream);
     }
   }
+#else
+  if (all_aligned_token_dim) {
+    // allocate a tile scheduler workspace
+    auto tile_scheduler_workspace_torch =
+        at::empty({1}, at::device(at::kCUDA).dtype(torch::kInt32));
+    auto nvte_tile_scheduler_workspace =
+        makeTransformerEngineTensor(tile_scheduler_workspace_torch);
+    // call the fully-fused grouped kernel for rowwise quantization & colwise RHT quantization transpose
+    nvte_group_hadamard_transform_cast_fusion(
+        input.data(), reinterpret_cast<NVTETensor *>(nvte_tensor_output_list.data()),
+        rht_matrix_nvte.data(), split_sections.data(), num_tensors, quant_config_list[0],
+        nvte_tile_scheduler_workspace.data(), stream);
+  } else {
+    // Separate quantization for rowwise usage and columnwise usage
+    // Rowwise quantization fusion with grouped version
+    if (quantizer.rowwise_usage) {
+      std::vector<TensorWrapper> out_identity_list;
+      std::vector<NVTETensor> nvte_tensor_out_identity_list;
+      for (size_t i = 0; i < num_tensors; i++) {
+        bool is_empty_split = input_list[i].numel() == 0;
+        TensorWrapper out_identity(output_list[i].scaling_mode());
+        auto out_identity_data = output_list[i].get_rowwise_data();
+        auto out_identity_scale_inv = output_list[i].get_rowwise_scale_inv();
+        auto out_identity_amax = output_list[i].get_amax();
+        if (!is_empty_split) {
+          out_identity.set_rowwise_data(out_identity_data.data_ptr,
+                                        static_cast<DType>(out_identity_data.dtype),
+                                        out_identity_data.shape);
+          out_identity.set_rowwise_scale_inv(out_identity_scale_inv.data_ptr,
+                                             static_cast<DType>(out_identity_scale_inv.dtype),
+                                             out_identity_scale_inv.shape);
+          out_identity.set_amax(out_identity_amax.data_ptr,
+                                static_cast<DType>(out_identity_amax.dtype),
+                                out_identity_amax.shape);
+        }
+        out_identity_list.emplace_back(std::move(out_identity));
+        nvte_tensor_out_identity_list.push_back(out_identity_list.back().data());
+      }
+      nvte_group_nvfp4_quantize_with_amax(input.data(), nvte_tensor_out_identity_list.data(),
+                                          split_sections.data(), num_tensors, quant_config_list[0],
+                                          stream);
+    }
+
+    // Columnwise RHT quantization fusion with grouped version
+    if (quantizer.columnwise_usage) {
+      std::vector<TensorWrapper> out_transpose_list;
+      std::vector<NVTETensor> nvte_tensor_out_transpose_list;
+      for (size_t i = 0; i < num_tensors; i++) {
+        bool is_empty_split = input_list[i].numel() == 0;
+        auto out_columnwise_data = output_list[i].get_columnwise_data();
+        auto out_columnwise_scale_inv = output_list[i].get_columnwise_scale_inv();
+        auto out_columnwise_amax = output_list[i].get_columnwise_amax();
+
+        // Create a wrapper for the columnwise output, as the rowwise output. Input is in transposed layout.
+        TensorWrapper out_transpose(output_list[i].scaling_mode());
+        if (!is_empty_split) {
+          auto [cw_first, cw_last] = get_2d_dims(out_columnwise_data.shape, true);
+          std::vector<size_t> colwise_data_shape_2d = {cw_first, cw_last};
+
+          out_transpose.set_rowwise_data(out_columnwise_data.data_ptr,
+                                         static_cast<DType>(out_columnwise_data.dtype),
+                                         colwise_data_shape_2d);
+          out_transpose.set_rowwise_scale_inv(out_columnwise_scale_inv.data_ptr,
+                                              static_cast<DType>(out_columnwise_scale_inv.dtype),
+                                              out_columnwise_scale_inv.shape);
+          out_transpose.set_amax(out_columnwise_amax.data_ptr,
+                                 static_cast<DType>(out_columnwise_amax.dtype),
+                                 out_columnwise_amax.shape);
+        }
+        out_transpose_list.emplace_back(std::move(out_transpose));
+        nvte_tensor_out_transpose_list.push_back(out_transpose_list.back().data());
+      }
+      nvte_group_hadamard_transform_cast_fusion_columnwise(
+          input.data(), reinterpret_cast<NVTETensor *>(nvte_tensor_out_transpose_list.data()),
+          rht_matrix_nvte.data(), split_sections.data(), num_tensors,
+          quant_config_list_colwise_to_use[0], stream);
+    }
+  }
   #endif
 }
 
-#ifndef __HIP_PLATFORM_AMD__
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+void split_quantize_nvfp4_impl_helper(const TensorWrapper &input,
+                                      const std::vector<TensorWrapper> &input_list,
+                                      std::vector<TensorWrapper> &output_list,
+                                      const std::vector<size_t> &split_sections,
+                                      const std::vector<NVFP4Quantizer *> &quantizers,
+                                      cudaStream_t stream) {
+  const size_t num_tensors = input_list.size();
+  const auto &quantizer = *quantizers.front();
+
+  const bool need_stochastic_rounding = quantizer.stochastic_rounding;
+
+  std::vector<QuantizationConfigWrapper> quant_config_list;
+  for (size_t i = 0; i < num_tensors; ++i) {
+    quant_config_list.emplace_back(QuantizationConfigWrapper());
+  }
+
+  std::vector<QuantizationConfigWrapper> dummy_quant_config_list_colwise;
+  auto stochastic_rng_state_resources = setup_stochastic_rounding_rng_states_helper(
+      num_tensors, need_stochastic_rounding, /*with_bulk_generate_rng_states=*/false,
+      /*need_separate_rng_states=*/false, quant_config_list,
+      dummy_quant_config_list_colwise);
+
+  QuantizationConfigWrapper quant_config;
+  quant_config.set_force_pow_2_scales(true);
+  const auto use_fast_math = transformer_engine::getenv<bool>("NVTE_USE_FAST_MATH");
+  if (use_fast_math) {
+    quant_config.set_use_fast_math(true);
+  }
+  if (need_stochastic_rounding) {
+    for (auto &config : quant_config_list) {
+      config.set_force_pow_2_scales(true);
+      if (use_fast_math) {
+        config.set_use_fast_math(true);
+      }
+    }
+  }
+
+  if (need_stochastic_rounding) {
+    // Per-split quantize so each MoE expert gets an independent Philox stream.
+    (void)stochastic_rng_state_resources;
+    for (size_t i = 0; i < num_tensors; ++i) {
+      if (input_list[i].numel() == 0) {
+        continue;
+      }
+      nvte_quantize_v2(input_list[i].data(), output_list[i].data(), quant_config_list[i], stream);
+    }
+    return;
+  }
+
+  std::vector<NVTETensor> nvte_tensor_output_list;
+  nvte_tensor_output_list.reserve(num_tensors);
+  for (size_t i = 0; i < num_tensors; ++i) {
+    nvte_tensor_output_list.push_back(output_list[i].data());
+  }
+
+  nvte_group_nvfp4_quantize_with_amax(input.data(), nvte_tensor_output_list.data(),
+                                      split_sections.data(), num_tensors, quant_config, stream);
+}
+#else
 void split_quantize_nvfp4_impl_helper(const TensorWrapper &input,
                                       const std::vector<TensorWrapper> &input_list,
                                       std::vector<TensorWrapper> &output_list,
@@ -1881,68 +1940,8 @@ void split_quantize_nvfp4_impl_helper(const TensorWrapper &input,
     nvte_quantize_v2(input_list[i].data(), output_list[i].data(), quant_config_list[i], stream);
   }
 }
-#elif defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
-void split_quantize_nvfp4_impl_helper(const TensorWrapper &input,
-                                      const std::vector<TensorWrapper> &input_list,
-                                      std::vector<TensorWrapper> &output_list,
-                                      const std::vector<size_t> &split_sections,
-                                      const std::vector<NVFP4Quantizer *> &quantizers,
-                                      cudaStream_t stream) {
-  const size_t num_tensors = input_list.size();
-  const auto &quantizer = *quantizers.front();
-
-  const bool need_stochastic_rounding = quantizer.stochastic_rounding;
-
-  std::vector<QuantizationConfigWrapper> quant_config_list;
-  for (size_t i = 0; i < num_tensors; ++i) {
-    quant_config_list.emplace_back(QuantizationConfigWrapper());
-  }
-
-  std::vector<QuantizationConfigWrapper> dummy_quant_config_list_colwise;
-  auto stochastic_rng_state_resources = setup_stochastic_rounding_rng_states_helper(
-      num_tensors, need_stochastic_rounding, /*with_bulk_generate_rng_states=*/false,
-      /*need_separate_rng_states=*/false, quant_config_list,
-      dummy_quant_config_list_colwise);
-
-  QuantizationConfigWrapper quant_config;
-  quant_config.set_force_pow_2_scales(true);
-  const auto use_fast_math = transformer_engine::getenv<bool>("NVTE_USE_FAST_MATH");
-  if (use_fast_math) {
-    quant_config.set_use_fast_math(true);
-  }
-  if (need_stochastic_rounding) {
-    for (auto &config : quant_config_list) {
-      config.set_force_pow_2_scales(true);
-      if (use_fast_math) {
-        config.set_use_fast_math(true);
-      }
-    }
-  }
-
-  if (need_stochastic_rounding) {
-    // Per-split quantize so each MoE expert gets an independent Philox stream.
-    (void)stochastic_rng_state_resources;
-    for (size_t i = 0; i < num_tensors; ++i) {
-      if (input_list[i].numel() == 0) {
-        continue;
-      }
-      nvte_quantize_v2(input_list[i].data(), output_list[i].data(), quant_config_list[i], stream);
-    }
-    return;
-  }
-
-  std::vector<NVTETensor> nvte_tensor_output_list;
-  nvte_tensor_output_list.reserve(num_tensors);
-  for (size_t i = 0; i < num_tensors; ++i) {
-    nvte_tensor_output_list.push_back(output_list[i].data());
-  }
-
-  nvte_group_nvfp4_quantize_with_amax(input.data(), nvte_tensor_output_list.data(),
-                                      split_sections.data(), num_tensors, quant_config, stream);
-}
 #endif
 
-#if !defined(__HIP_PLATFORM_AMD__) || (defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
 void split_quantize_nvfp4_impl(const TensorWrapper &input,
                                const std::vector<TensorWrapper> &input_list,
                                std::vector<TensorWrapper> &output_list,
@@ -2032,7 +2031,6 @@ void split_quantize_nvfp4_impl(const TensorWrapper &input,
     }
   });
 }
-#endif
 
 }  // namespace
 
@@ -2183,7 +2181,6 @@ std::vector<py::object> split_quantize(const at::Tensor &tensor,
  
   // Quantize into output tensors
   switch (quantization_method) {
-#if !defined(__HIP_PLATFORM_AMD__) || (defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
     case QuantizationMethod::FUSED_NVFP4: {
       // Fused NVFP4/MXFP4 group quantize kernel
       auto input_nvte = makeTransformerEngineTensor(input_dptr, input_shape, input_dtype);
@@ -2195,7 +2192,6 @@ std::vector<py::object> split_quantize(const at::Tensor &tensor,
                                 nvfp4_quantizers);
       break;
     }
-#endif
     default:
       // General multi-tensor quantization
       multi_tensor_quantize_impl(input_list, quantizer_list, quantizer_cpp_list, output_cpp_list);

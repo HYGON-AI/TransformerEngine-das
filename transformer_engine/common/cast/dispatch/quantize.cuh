@@ -155,14 +155,10 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       // Columnwise-only is supported on the optimized path only for 2D scaling; rowwise-only and
       // both-directions keep their existing routing. Columnwise-only 1D and non-bf16 fall back to
       // quantize_transpose_vector_blockwise_fp4.
-#ifdef __HIP_PLATFORM_AMD__
-      bool use_optimized_kernel = false;
-#else
       bool use_optimized_kernel =
           (dtype == DType::kBFloat16) && (rows % 32 == 0) && (cols % 32 == 0) &&
           (output_tensor->has_data() ||
            (output_tensor->has_columnwise_data() && quant_config_cpp.nvfp4_2d_quantization));
-#endif
       // Launch NVFP4 quantize kernel
       if (nvfp4_use_4over6) {
         if (quant_config_cpp.nvfp4_2d_quantization) {
@@ -362,14 +358,10 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       // Columnwise-only is supported on the optimized path only for 2D scaling; rowwise-only and
       // both-directions keep their existing routing. Columnwise-only 1D and non-bf16 fall back to
       // quantize_transpose_vector_blockwise_fp4.
-#ifdef __HIP_PLATFORM_AMD__
-      bool use_optimized_kernel = false;
-#else
       bool use_optimized_kernel =
           (dtype == DType::kBFloat16) && (rows % 32 == 0) && (cols % 32 == 0) &&
           (output_tensor->has_data() ||
            (output_tensor->has_columnwise_data() && quant_config_cpp.nvfp4_2d_quantization));
-#endif
 
       // Launch NVFP4 quantize kernel
       if (nvfp4_use_4over6) {

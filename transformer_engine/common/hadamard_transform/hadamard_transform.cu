@@ -22,6 +22,7 @@
 
 #include "common/common.h"
 #include "common/utils.cuh"
+#include "hadamard_transform_utils.cuh"
 #if MXFP4_TYPE_SUPPORTED
 #include "common/cast/nvfp4/core_mxfp4.cuh"
 #endif
@@ -49,7 +50,8 @@ constexpr int kThreadsPerWarp = 32;
 #ifdef __HIP_PLATFORM_AMD__
 
 constexpr int kHadamardDimension = 16;
-constexpr float kHadamardScale = 0.25f;
+using detail::hadamard::float_to_bf16_rne;
+using detail::hadamard::hadamard_value;
 
 __launch_bounds__(1) __global__ void ZeroAmaxKernel(float* __restrict__ output_pre_rht_amax_ptr,
                                                     float* __restrict__ output_identity_amax_ptr,
@@ -63,26 +65,6 @@ __launch_bounds__(1) __global__ void ZeroAmaxKernel(float* __restrict__ output_p
   if (output_transpose_amax_ptr != nullptr) {
     *output_transpose_amax_ptr = 0;
   }
-}
-
-__device__ __forceinline__ float hadamard_value(int row, int col, uint16_t sign_mask) {
-  const int base_sign = __popc(static_cast<unsigned>(row & col)) & 1;
-  const int sign = ((sign_mask >> row) ^ base_sign) & 1;
-  return sign ? -kHadamardScale : kHadamardScale;
-}
-
-__device__ __forceinline__ bf16 float_to_bf16_rne(float value) {
-  union {
-    float f;
-    uint32_t u32;
-  } in = {value};
-  const uint32_t lsb = (in.u32 >> 16) & 1u;
-  const uint32_t rounded = in.u32 + 0x7fffu + lsb;
-  union {
-    uint16_t u16;
-    bf16 b;
-  } out = {static_cast<uint16_t>(rounded >> 16)};
-  return out.b;
 }
 
 __device__ __forceinline__ double compute_transposed_rht_value(const bf16* input, size_t rows,

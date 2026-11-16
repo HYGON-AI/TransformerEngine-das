@@ -200,6 +200,16 @@ __global__ void te_gemm_add_saved_c_kernel(const T *saved_c, T *dst, size_t size
   dst[idx] = static_cast<T>(static_cast<float>(dst[idx]) + static_cast<float>(saved_c[idx]));
 }
 
+template <typename T, typename BiasType>
+__global__ void te_gemm_add_bias_kernel(T *dst, const BiasType *bias, size_t m, size_t n,
+                                       size_t ldd) {
+  const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= m * n) return;
+  const size_t row = idx % m;
+  const size_t offset = (idx / m) * ldd + row;
+  dst[offset] = static_cast<T>(static_cast<float>(dst[offset]) + static_cast<float>(bias[row]));
+}
+
 template <typename T>
 static void te_launch_gemm_add_saved_c(const void *saved_c, void *dst, size_t size,
                                        hipStream_t stream) {
@@ -1506,6 +1516,12 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
   int device_id;
   NVTE_CHECK_CUDA(hipGetDevice(&device_id));
 
+  // gfx938 blockwise FP8 kernels ignore the fused bias epilogue.
+  const bool use_blockwise_bias_workaround =
+      is_blockwise_fp8 && bias && !grad &&
+      cuda::sm_arch_name(device_id).rfind("gfx938", 0) == 0;
+  const bool fused_bias = bias && !use_blockwise_bias_workaround;
+
   hipblasLtHandle_t handle = hipBlasLtHandleManager::Instance().GetHandle();
   void *backend_A_scale_inverse = A_scale_inverse;
   void *backend_B_scale_inverse = B_scale_inverse;
@@ -1571,12 +1587,12 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
       NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
         operationDesc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, &blockwise_modeB, sizeof(blockwise_modeB)));
     }
-    if (bias) {
+    if (fused_bias) {
       NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
           operationDesc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)));
     }
   }
-  if (bias && gelu) {
+  if (fused_bias && gelu) {
     if (grad) {
       epilogue = HIPBLASLT_EPILOGUE_DGELU_BGRAD;
     } else {
@@ -1589,7 +1605,7 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
                                                          &pre_gelu_out, sizeof(pre_gelu_out)));
     NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
         operationDesc, HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &ld_gelumat, sizeof(ld_gelumat)));
-  } else if (bias) {
+  } else if (fused_bias) {
     if (grad) {
       // grad output is always input B
       epilogue = HIPBLASLT_EPILOGUE_BGRADB;
@@ -1836,6 +1852,19 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
   if (use_blockwise_beta_workaround) {
     te_gemm_add_saved_c(D_type, temporary_blockwise_accumulate_C, D,
                         static_cast<size_t>(ldd) * static_cast<size_t>(n), stream);
+  }
+  if (use_blockwise_bias_workaround) {
+    constexpr int threads = 256;
+    const size_t size = static_cast<size_t>(m) * static_cast<size_t>(n);
+    const int blocks = static_cast<int>((size + threads - 1) / threads);
+    TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+        outputD->data.dtype, OType,
+        TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+            inputBias->data.dtype, BiasType,
+            hipLaunchKernelGGL((te_gemm_add_bias_kernel<OType, BiasType>), dim3(blocks),
+                               dim3(threads), 0, stream, static_cast<OType *>(D),
+                               static_cast<const BiasType *>(bias_ptr), m, n, ldd);););
+    NVTE_CHECK_CUDA(hipGetLastError());
   }
 
   if (is_fp8_dtype(outputD->data.dtype) && outputD->scale_inv.dptr) {

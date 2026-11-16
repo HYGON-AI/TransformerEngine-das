@@ -21,6 +21,9 @@
 #include <hip/hip_runtime_api.h>
 
 #include "amd_detail/te_fp4.h"
+#if MXFP4_TYPE_SUPPORTED
+#include <hip/hip_fp4.h>
+#endif
 #else
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -35,13 +38,11 @@
 
 #include "common/utils.cuh"
 
-#ifndef FP4_TYPE_SUPPORTED
 #ifdef __HIP_PLATFORM_AMD__
 #define FP4_TYPE_SUPPORTED 1
 #else
 #define FP4_TYPE_SUPPORTED (CUDA_VERSION >= 12080)
 #endif
-#endif  // FP4_TYPE_SUPPORTED fallback for standalone ptx
 
 namespace transformer_engine {
 
@@ -569,21 +570,11 @@ __device__ __forceinline__ void fence_proxy_async_shared_cta() {
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 }
 
-#if ((defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)) || defined(__HIP_PLATFORM_AMD__)
-
 template <typename T>
 struct alignas(2 * sizeof(T)) FPx2 {
   T x;
   T y;
 };
-#endif
-
-#if defined(__HIP_PLATFORM_AMD__)
-using bf16x2 = FPx2<bf16>;
-using fp16x2 = FPx2<fp16>;
-#endif
-
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 
 template <typename T>
 struct alignas(4 * sizeof(T)) FPx4 {
@@ -603,7 +594,11 @@ struct Type2x<float> {
 
 template <>
 struct Type2x<bf16> {
+#ifdef __HIP_PLATFORM_AMD__
+  using type = __hip_bfloat162;
+#else
   using type = __nv_bfloat162;
+#endif
 };
 
 template <>
@@ -630,7 +625,11 @@ static_assert(sizeof(fp8e4m3x2) == 2);
 static_assert(sizeof(fp8e5m2x2) == 2);
 
 #if FP4_TYPE_SUPPORTED
-#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+using fp4e2m1 = __hip_fp4_e2m1;
+using fp4e2m1x2 = __hip_fp4x2_e2m1;
+using fp4e2m1x4 = __hip_fp4x4_e2m1;
+#elif defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
 using fp4e2m1 = ::transformer_engine::amd_detail::__te_fp4_e2m1;
 using fp4e2m1x2 = ::transformer_engine::amd_detail::__te_fp4x2_e2m1;
 using fp4e2m1x4 = ::transformer_engine::amd_detail::__te_fp4x4_e2m1;
@@ -684,15 +683,8 @@ __device__ __forceinline__ float stochastic_round_fp4_e2m1(const float x, const 
 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_stochastic_rounding(
     const uint64_t in_4x, const float2 scale, const uint32_t rbits) {
-#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
-  // Stochastic rounding is not implemented in the HCU fallback; use deterministic conversion.
-  (void)rbits;
-  const bf16 *in = reinterpret_cast<const bf16 *>(&in_4x);
-  return fp4e2m1x4(
-      make_float4(static_cast<float>(in[0]) * scale.x, static_cast<float>(in[1]) * scale.y,
-                  static_cast<float>(in[2]) * scale.x, static_cast<float>(in[3]) * scale.y));
-#else
   uint16_t out_4x = 0;
+#if !defined(__HIP_PLATFORM_AMD__)
   constexpr bool has_rs = ARCH_HAS_STOCHASTIC_ROUNDING;
   if constexpr (has_rs) {
     asm volatile(
@@ -722,7 +714,9 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_stochastic_roun
         "}"
         : "=h"(out_4x)
         : "l"(in_4x), "l"(reinterpret_cast<const uint64_t &>(scale)), "r"(rbits));
-  } else {
+  } else
+#endif
+  {
     // mul.f32x2 above applies scale.x to the even elements and scale.y to the odd ones.
     const bf16 *vals = reinterpret_cast<const bf16 *>(&in_4x);
     const float q0 = stochastic_round_fp4_e2m1(static_cast<float>(vals[0]) * scale.x, rbits);
@@ -733,7 +727,6 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_stochastic_roun
     out_4x = *reinterpret_cast<const uint16_t *>(&packed);
   }
   return *reinterpret_cast<fp4e2m1x4 *>(&out_4x);
-#endif
 }
 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_rn(const uint64_t in_4x,
@@ -803,12 +796,8 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x(const uint64_t in_4x
 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_stochastic_rounding(
     const float2 in01, const float2 in23, const float2 scale, const uint32_t rbits) {
-#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
-  (void)rbits;
-  return fp4e2m1x4(
-      make_float4(in01.x * scale.x, in01.y * scale.y, in23.x * scale.x, in23.y * scale.y));
-#else
   uint16_t out_4x = 0;
+#if !defined(__HIP_PLATFORM_AMD__)
   constexpr bool has_rs = ARCH_HAS_STOCHASTIC_ROUNDING;
   if constexpr (has_rs) {
     asm volatile(
@@ -833,7 +822,9 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_stochastic_roun
         : "l"(reinterpret_cast<const uint64_t &>(in01)),
           "l"(reinterpret_cast<const uint64_t &>(in23)),
           "l"(reinterpret_cast<const uint64_t &>(scale)), "r"(rbits));
-  } else {
+  } else
+#endif
+  {
     const float q0 = stochastic_round_fp4_e2m1(in01.x * scale.x, rbits);
     const float q1 = stochastic_round_fp4_e2m1(in01.y * scale.y, rbits >> 8);
     const float q2 = stochastic_round_fp4_e2m1(in23.x * scale.x, rbits >> 16);
@@ -842,7 +833,6 @@ __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_stochastic_roun
     out_4x = *reinterpret_cast<const uint16_t *>(&packed);
   }
   return *reinterpret_cast<fp4e2m1x4 *>(&out_4x);
-#endif
 }
 
 __device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_rn(const float2 in01,
@@ -911,15 +901,14 @@ __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_round_to_nearest(
   const bf16 *in0 = reinterpret_cast<const bf16 *>(&in03);
   const bf16 *in1 = reinterpret_cast<const bf16 *>(&in47);
   const float scale = static_cast<float>(scaling_coefficient);
-  const uint32_t lo =
-      fp4e2m1x4(make_float4(static_cast<float>(in0[0]) * scale, static_cast<float>(in0[1]) * scale,
-                            static_cast<float>(in0[2]) * scale, static_cast<float>(in0[3]) * scale))
-          .data;
-  const uint32_t hi =
-      fp4e2m1x4(make_float4(static_cast<float>(in1[0]) * scale, static_cast<float>(in1[1]) * scale,
-                            static_cast<float>(in1[2]) * scale, static_cast<float>(in1[3]) * scale))
-          .data;
-  return lo | (hi << 16);
+  const fp4e2m1x4 lo(
+      make_float4(static_cast<float>(in0[0]) * scale, static_cast<float>(in0[1]) * scale,
+                  static_cast<float>(in0[2]) * scale, static_cast<float>(in0[3]) * scale));
+  const fp4e2m1x4 hi(
+      make_float4(static_cast<float>(in1[0]) * scale, static_cast<float>(in1[1]) * scale,
+                  static_cast<float>(in1[2]) * scale, static_cast<float>(in1[3]) * scale));
+  return static_cast<uint32_t>(*reinterpret_cast<const uint16_t *>(&lo)) |
+         (static_cast<uint32_t>(*reinterpret_cast<const uint16_t *>(&hi)) << 16);
 #else
   uint32_t out_8x = 0;
   constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
@@ -1014,13 +1003,8 @@ template <typename SCALING_COEFFICIENT_TYPE>
 __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_stochastic_rounding(
     const uint64_t in03, const uint64_t in47, const SCALING_COEFFICIENT_TYPE scaling_coefficient,
     const uint32_t rbits03, const uint32_t rbits47) {
-#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
-  // Stochastic rounding is not implemented in the HCU fallback; use deterministic conversion.
-  (void)rbits03;
-  (void)rbits47;
-  return mul_cvt_bf16_to_fp4_8x_round_to_nearest(in03, in47, scaling_coefficient);
-#else
   uint32_t out_8x = 0;
+#if !defined(__HIP_PLATFORM_AMD__)
   constexpr bool has_rs = ARCH_HAS_STOCHASTIC_ROUNDING;
   if constexpr (has_rs) {
     if constexpr (std::is_same<SCALING_COEFFICIENT_TYPE, bf16>::value) {
@@ -1089,7 +1073,9 @@ __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_stochastic_rounding(
     } else {
       NVTE_DEVICE_ERROR("Not supported scaling coefficient type.");
     }
-  } else {
+  } else
+#endif
+  {
     constexpr bool known_coeff = std::is_same<SCALING_COEFFICIENT_TYPE, bf16>::value ||
                                  std::is_same<SCALING_COEFFICIENT_TYPE, float>::value;
     if constexpr (known_coeff) {
@@ -1112,7 +1098,6 @@ __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_stochastic_rounding(
     }
   }
   return out_8x;
-#endif
 }
 
 #endif  // FP4_TYPE_SUPPORTED
@@ -1261,9 +1246,7 @@ __device__ __forceinline__ void mul_cvt_2x(fp8e5m2x2 &out, const fp16x2 &in, con
   NVTE_DEVICE_ERROR("mul_cvt_2x is only supported on SM 10.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
-#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 
-#if ((defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)) || defined(__HIP_PLATFORM_AMD__)
 __device__ __forceinline__ void abs_max_2x(bf16x2 &dst, const bf16x2 &p1, const bf16x2 &p2) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   asm volatile("max.xorsign.abs.bf16x2 %0, %1, %2;"
@@ -1294,9 +1277,7 @@ __device__ __forceinline__ void abs_max_2x(fp16x2 &dst, const fp16x2 &p1, const 
   NVTE_DEVICE_ERROR("abs_max_2x is only supported on SM 8.9+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
 }
-#endif  // CUDA SM 9.0+
 
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 __device__ __forceinline__ int32_t elect_one_sync(uint32_t mask = 0xFFFFFFFFu) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   int32_t pred = 0;
@@ -1317,7 +1298,11 @@ __device__ __forceinline__ int32_t elect_one_sync(uint32_t mask = 0xFFFFFFFFu) {
 
 __device__ __forceinline__ void numbered_barrier_sync(uint32_t num_threads,
                                                       uint32_t barrier_id = 1u) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_DEVICE_ERROR("numbered_barrier_sync is not supported on HIP yet.");
+#else
   asm volatile("bar.sync %0, %1;\n" ::"r"(barrier_id), "r"(num_threads));
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 __device__ __forceinline__ void fma_f32_f16(float &out, uint16_t const &a, uint16_t const &b,
@@ -1339,6 +1324,29 @@ __device__ __forceinline__ void fma_f32_bf16(float &out, uint16_t const &a, uint
 }
 
 __device__ __forceinline__ void reduce_sync_max_abs_f32(float &out, float const &in) {
+#ifdef __HIP_PLATFORM_AMD__
+  // PTX redux uses logical 32-lane warps, including on a HIP wave64.
+  const unsigned int lane = __lane_id();
+  const uint32_t active = static_cast<uint32_t>(__ballot(1) >> (lane & ~31u));
+  uint32_t value = __float_as_uint(in) & 0x7FFFFFFFu;
+  // Quiet signaling NaNs so v_max_f32 ignores them when a numeric input exists.
+  if (value > 0x7F800000u) value |= 0x00400000u;
+  if (active == 0xFFFFFFFFu) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const uint32_t other = __shfl_xor(value, offset, 32);
+      asm volatile("v_max_f32 %0, %1, %2" : "=v"(value) : "v"(value), "v"(other));
+    }
+  } else {
+    // A partial warp cannot use the full butterfly: only read participating lanes.
+    const uint32_t input = value;
+    for (uint32_t remaining = active; remaining != 0; remaining &= remaining - 1) {
+      const uint32_t other = __shfl(input, __ffs(remaining) - 1, 32);
+      asm volatile("v_max_f32 %0, %1, %2" : "=v"(value) : "v"(value), "v"(other));
+    }
+  }
+  out = __uint_as_float(value);
+#else
   constexpr bool is_sm_100f = NVTE_CUDA_ARCH_MATCHES(ptx::FamilySpecific<100>);
   if constexpr (is_sm_100f) {
     asm volatile("redux.sync.max.abs.f32 %0, %1, 0xFFFFFFFF;" : "=f"(out) : "f"(in));
@@ -1352,6 +1360,7 @@ __device__ __forceinline__ void reduce_sync_max_abs_f32(float &out, float const 
         : "=r"(reinterpret_cast<uint32_t &>(out))
         : "f"(in));
   }
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 __device__ __forceinline__ bf16 get_amax(bf16 a, bf16 b) {
@@ -2042,7 +2051,18 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, floatx4 const &in,
 
 __device__ __forceinline__ void abs_max_2x(float &dst, const float &p1, const float &p2,
                                            const float &p3) {
-#if (defined CUDA_VERSION) && (CUDA_VERSION >= 12090)
+#ifdef __HIP_PLATFORM_AMD__
+  // Quiet signaling NaNs so max3 ignores them when a numeric input is present, like PTX max.abs.
+  uint32_t a = __float_as_uint(p1);
+  uint32_t b = __float_as_uint(p2);
+  uint32_t c = __float_as_uint(p3);
+  if ((a & 0x7fffffffu) > 0x7f800000u) a |= 0x00400000u;
+  if ((b & 0x7fffffffu) > 0x7f800000u) b |= 0x00400000u;
+  if ((c & 0x7fffffffu) > 0x7f800000u) c |= 0x00400000u;
+  asm volatile("v_max3_f32 %0, abs(%1), abs(%2), abs(%3)"
+               : "=v"(dst)
+               : "v"(a), "v"(b), "v"(c));
+#elif (defined CUDA_VERSION) && (CUDA_VERSION >= 12090)
   asm volatile("max.abs.f32 %0, %1, %2, %3;" : "=f"(dst) : "f"(p1), "f"(p2), "f"(p3));
 #else
   asm volatile(
@@ -2055,6 +2075,14 @@ __device__ __forceinline__ void abs_max_2x(float &dst, const float &p1, const fl
 
 __device__ __forceinline__ ptx::floatx2 up_cast(const ptx::fp16x2 &in) {
   ptx::floatx2 out;
+#ifdef __HIP_PLATFORM_AMD__
+  const uint32_t packed = *reinterpret_cast<const uint32_t *>(&in);
+  asm volatile("v_lshrrev_b32 %1, 16, %2\n\t"
+               "v_cvt_f32_f16 %0, %2\n\t"
+               "v_cvt_f32_f16 %1, %1"
+               : "=&v"(out.x), "=&v"(out.y)
+               : "v"(packed));
+#else
   asm volatile(
       "{\n\t"
       ".reg.b16 f16_1;\n\t"
@@ -2065,11 +2093,23 @@ __device__ __forceinline__ ptx::floatx2 up_cast(const ptx::fp16x2 &in) {
       "}\n\t"
       : "=f"(out.x), "=f"(out.y)
       : "r"(reinterpret_cast<int32_t const &>(in)));
+#endif
   return out;
 }
 
 __device__ __forceinline__ floatx4 up_cast(const fp16x4 &in) {
   floatx4 out;
+#ifdef __HIP_PLATFORM_AMD__
+  const uint32_t *packed = reinterpret_cast<const uint32_t *>(&in);
+  asm volatile("v_lshrrev_b32 %1, 16, %4\n\t"
+               "v_lshrrev_b32 %3, 16, %5\n\t"
+               "v_cvt_f32_f16 %0, %4\n\t"
+               "v_cvt_f32_f16 %1, %1\n\t"
+               "v_cvt_f32_f16 %2, %5\n\t"
+               "v_cvt_f32_f16 %3, %3"
+               : "=&v"(out.x1), "=&v"(out.x2), "=&v"(out.x3), "=&v"(out.x4)
+               : "v"(packed[0]), "v"(packed[1]));
+#else
   asm volatile(
       "{\n\t"
       ".reg.b16 f16_1;\n\t"
@@ -2084,11 +2124,21 @@ __device__ __forceinline__ floatx4 up_cast(const fp16x4 &in) {
       "}\n\t"
       : "=f"(out.x1), "=f"(out.x2), "=f"(out.x3), "=f"(out.x4)
       : "l"(reinterpret_cast<int64_t const &>(in)));
+#endif
   return out;
 }
 
 __device__ __forceinline__ ptx::floatx2 up_cast(const ptx::bf16x2 &in) {
   ptx::floatx2 out;
+#ifdef __HIP_PLATFORM_AMD__
+  const uint32_t packed = *reinterpret_cast<const uint32_t *>(&in);
+  // Expand each BF16 bit pattern into the upper 16 bits of an FP32 value.
+  asm volatile("v_lshlrev_b32 %0, 16, %2\n\t"
+               "v_and_b32 %1, 0xffff0000, %2"
+               : "=&v"(reinterpret_cast<uint32_t &>(out.x)),
+                 "=&v"(reinterpret_cast<uint32_t &>(out.y))
+               : "v"(packed));
+#else
   asm volatile(
       "{\n\t"
       "prmt.b32 %1, 0x0, %2, 0x7632;\n\t"
@@ -2096,11 +2146,25 @@ __device__ __forceinline__ ptx::floatx2 up_cast(const ptx::bf16x2 &in) {
       "}\n\t"
       : "=r"(reinterpret_cast<int32_t &>(out.x)), "=r"(reinterpret_cast<int32_t &>(out.y))
       : "r"(reinterpret_cast<int32_t const &>(in)));
+#endif
   return out;
 }
 
 __device__ __forceinline__ floatx4 up_cast(const bf16x4 &in) {
   floatx4 out;
+#ifdef __HIP_PLATFORM_AMD__
+  const uint32_t *packed = reinterpret_cast<const uint32_t *>(&in);
+  // Expand each BF16 bit pattern into the upper 16 bits of an FP32 value.
+  asm volatile("v_lshlrev_b32 %0, 16, %4\n\t"
+               "v_and_b32 %1, 0xffff0000, %4\n\t"
+               "v_lshlrev_b32 %2, 16, %5\n\t"
+               "v_and_b32 %3, 0xffff0000, %5"
+               : "=&v"(reinterpret_cast<uint32_t &>(out.x1)),
+                 "=&v"(reinterpret_cast<uint32_t &>(out.x2)),
+                 "=&v"(reinterpret_cast<uint32_t &>(out.x3)),
+                 "=&v"(reinterpret_cast<uint32_t &>(out.x4))
+               : "v"(packed[0]), "v"(packed[1]));
+#else
   int32_t const *in2 = reinterpret_cast<int32_t const *>(&in);
   asm volatile(
       "{\n\t"
@@ -2112,31 +2176,77 @@ __device__ __forceinline__ floatx4 up_cast(const bf16x4 &in) {
       : "=r"(reinterpret_cast<int32_t &>(out.x1)), "=r"(reinterpret_cast<int32_t &>(out.x2)),
         "=r"(reinterpret_cast<int32_t &>(out.x3)), "=r"(reinterpret_cast<int32_t &>(out.x4))
       : "r"(in2[0]), "r"(in2[1]));
+#endif
   return out;
 }
 
 // Loads single BF16/FP16 element from shared memory state space
 __device__ __forceinline__ bf16 ld_shared_b16(const bf16 *__restrict__ src_smem) {
+#if defined(__HIP_PLATFORM_AMD__)
+  using lds_byte = unsigned char __attribute__((address_space(3)));
+  // Convert the generic pointer to an LDS pointer before extracting its 32-bit address.
+  const lds_byte *src_lds = (const lds_byte *)src_smem;
+  const uint32_t src_smem_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src_lds));
+  uint32_t bits;
+  asm volatile("ds_read_u16 %0, %1\n\ts_waitcnt lgkmcnt(0)"
+               : "=v"(bits)
+               : "v"(src_smem_ptr)
+               : "memory");
+  bf16 dst;
+  reinterpret_cast<uint16_t &>(dst) = static_cast<uint16_t>(bits);
+  return dst;
+#else
   const uint32_t src_smem_ptr = __cvta_generic_to_shared(src_smem);
   bf16 dst;
   asm volatile("ld.shared.b16 %0, [%1];"
                : "=h"(reinterpret_cast<uint16_t &>(dst))
                : "r"(src_smem_ptr));
   return dst;
+#endif
 }
 
 // Loads pair of BF16/FP16 values from shared memory state space
 __device__ __forceinline__ bf16x2 ld_shared_b32(const bf16x2 *__restrict__ src_smem) {
+#if defined(__HIP_PLATFORM_AMD__)
+  using lds_byte = unsigned char __attribute__((address_space(3)));
+  // Convert the generic pointer to an LDS pointer before extracting its 32-bit address.
+  const lds_byte *src_lds = (const lds_byte *)src_smem;
+  const uint32_t src_smem_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src_lds));
+  uint32_t bits;
+  asm volatile("ds_read_b32 %0, %1\n\ts_waitcnt lgkmcnt(0)"
+               : "=v"(bits)
+               : "v"(src_smem_ptr)
+               : "memory");
+  bf16x2 dst;
+  reinterpret_cast<uint32_t &>(dst) = bits;
+  return dst;
+#else
   const uint32_t src_smem_ptr = __cvta_generic_to_shared(src_smem);
   bf16x2 dst;
   asm volatile("ld.shared.b32 %0, [%1];"
                : "=r"(reinterpret_cast<uint32_t &>(dst))
                : "r"(src_smem_ptr));
   return dst;
+#endif
 }
 
 // Loads 8x BF16 values from shared memory state space
 __device__ __forceinline__ __uint128_t ld_shared_b128(const bf16 *__restrict__ src_smem) {
+#if defined(__HIP_PLATFORM_AMD__)
+  using lds_byte = unsigned char __attribute__((address_space(3)));
+  using uint32x4 = uint32_t __attribute__((ext_vector_type(4)));
+  // Convert the generic pointer to an LDS pointer before extracting its 32-bit address.
+  const lds_byte *src_lds = (const lds_byte *)src_smem;
+  const uint32_t src_smem_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src_lds));
+  uint32x4 dst;
+  asm volatile("ds_read_b128 %0, %1\n\ts_waitcnt lgkmcnt(0)"
+               : "=v"(dst)
+               : "v"(src_smem_ptr)
+               : "memory");
+  const uint64_t elts03 = static_cast<uint64_t>(dst[0]) | (static_cast<uint64_t>(dst[1]) << 32);
+  const uint64_t elts47 = static_cast<uint64_t>(dst[2]) | (static_cast<uint64_t>(dst[3]) << 32);
+  return (static_cast<__uint128_t>(elts47) << 64) | static_cast<__uint128_t>(elts03);
+#else
   uint64_t elts03, elts47;
   const uint32_t src_smem_ptr = __cvta_generic_to_shared(src_smem);
   asm volatile(
@@ -2148,14 +2258,26 @@ __device__ __forceinline__ __uint128_t ld_shared_b128(const bf16 *__restrict__ s
       : "=l"(elts03), "=l"(elts47)
       : "r"(src_smem_ptr));
   return (static_cast<__uint128_t>(elts47) << 64) | static_cast<__uint128_t>(elts03);
+#endif
 }
 
 #if FP4_TYPE_SUPPORTED
 // Vectorized store of x8 FP4 elements into shared memory state space
 __device__ __forceinline__ void st_shared_b32(fp4e2m1x2 *__restrict__ dst_smem,
                                               uint32_t fp4_pack_x8) {
+#if defined(__HIP_PLATFORM_AMD__)
+  using lds_byte = unsigned char __attribute__((address_space(3)));
+  // Convert the generic pointer to an LDS pointer before extracting its 32-bit address.
+  lds_byte *dst_lds = (lds_byte *)dst_smem;
+  const uint32_t dst_smem_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst_lds));
+  asm volatile("ds_write_b32 %0, %1\n\ts_waitcnt lgkmcnt(0)"
+               :
+               : "v"(dst_smem_ptr), "v"(fp4_pack_x8)
+               : "memory");
+#else
   const uint32_t dst_smem_ptr = __cvta_generic_to_shared(dst_smem);
   asm volatile("st.shared.b32 [%0], %1;" : : "r"(dst_smem_ptr), "r"(fp4_pack_x8));
+#endif
 }
 #endif
 
@@ -2163,10 +2285,20 @@ __device__ __forceinline__ void st_shared_b32(fp4e2m1x2 *__restrict__ dst_smem,
 #if FP4_TYPE_SUPPORTED
 __device__ __forceinline__ void st_shared_b64(fp4e2m1x2 *__restrict__ dst_smem,
                                               uint64_t fp4_pack_x16) {
+#if defined(__HIP_PLATFORM_AMD__)
+  using lds_byte = unsigned char __attribute__((address_space(3)));
+  // Convert the generic pointer to an LDS pointer before extracting its 32-bit address.
+  lds_byte *dst_lds = (lds_byte *)dst_smem;
+  const uint32_t dst_smem_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst_lds));
+  asm volatile("ds_write_b64 %0, %1\n\ts_waitcnt lgkmcnt(0)"
+               :
+               : "v"(dst_smem_ptr), "v"(fp4_pack_x16)
+               : "memory");
+#else
   const uint32_t dst_smem_ptr = __cvta_generic_to_shared(dst_smem);
   asm volatile("st.shared.b64 [%0], %1;" : : "r"(dst_smem_ptr), "l"(fp4_pack_x16));
-}
 #endif
+}
 #endif
 }  // namespace ptx
 
