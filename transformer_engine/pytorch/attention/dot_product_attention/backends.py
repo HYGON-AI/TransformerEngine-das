@@ -8,7 +8,6 @@
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Attention Backends."""
-import ctypes
 from contextlib import nullcontext
 from importlib.metadata import version as get_pkg_version
 from importlib.metadata import PackageNotFoundError
@@ -112,16 +111,7 @@ else:
         fa_utils.is_installed = True
 
     if fa_utils.is_installed:
-        if IS_HIP_EXTENSION:
-            # FlashAttention enables CPU FTZ/DAZ while loading; preserve the caller's FP state.
-            libc = ctypes.CDLL(None)
-            fenv = ctypes.create_string_buffer(128)
-            libc.fegetenv(ctypes.byref(fenv))
-        try:
-            from flash_attn_2_cuda import varlen_bwd as flash_attn_cuda_bwd
-        finally:
-            if IS_HIP_EXTENSION:
-                libc.fesetenv(ctypes.byref(fenv))
+        from flash_attn_2_cuda import varlen_bwd as flash_attn_cuda_bwd
         from flash_attn.flash_attn_interface import flash_attn_func, flash_attn_varlen_func
         from flash_attn.flash_attn_interface import _flash_attn_forward as _flash_attn_fwd
         from flash_attn.flash_attn_interface import _flash_attn_backward as _flash_attn_bwd
@@ -828,28 +818,6 @@ class _PrepareQKVForFA(torch.autograd.Function):
         return dq, dk, dv
 
 
-class _EnsureContiguousGradForFA(torch.autograd.Function):
-    """Ensure that FlashAttention receives a contiguous last dimension in backward."""
-
-    @staticmethod
-    def forward(
-        _ctx: torch.autograd.function.FunctionCtx,  # unused
-        output: torch.Tensor,
-    ) -> torch.Tensor:
-        # pylint: disable=missing-function-docstring
-        return output
-
-    @staticmethod
-    def backward(
-        _ctx: torch.autograd.function.FunctionCtx,  # unused
-        dout: torch.Tensor,
-    ) -> torch.Tensor:
-        # pylint: disable=missing-function-docstring
-        if dout.stride(-1) != 1:
-            dout = dout.contiguous()
-        return dout
-
-
 class FlashAttention(torch.nn.Module):
     """Dot product attention, using HazyResearch flash-attn package:
     https://github.com/Dao-AILab/flash-attention
@@ -1264,8 +1232,6 @@ class FlashAttention(torch.nn.Module):
                         causal="causal" in attn_mask_type,
                         **fa_optional_forward_kwargs,
                     )
-                    if IS_HIP_EXTENSION:
-                        output = _EnsureContiguousGradForFA.apply(output)
                 else:
                     fa_3_optional_forward_kwargs = {}
                     fa_3_optional_forward_kwargs["window_size"] = window_size
