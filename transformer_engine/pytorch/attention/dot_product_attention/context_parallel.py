@@ -7,7 +7,6 @@
 """Context Parallelism."""
 import os
 from typing import List, Union, Tuple
-from packaging.version import Version as PkgVersion
 import torch
 import transformer_engine_torch as tex
 
@@ -3783,17 +3782,7 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
         dv_per_step = [None, None]
 
         # create two streams to resolve wave quantization issue of Flash Attn in each step
-        current_stream = torch.cuda.current_stream()
-        flash_attn_streams = [current_stream, ctx.cp_stream]
-        if (
-            dpa_utils.IS_HIP_EXTENSION
-            and fa_utils.version == PkgVersion("2.8.3")
-            and not ctx.use_fused_attention
-            and not ctx.use_flash_attn_3
-            and q.shape[-2] != k.shape[-2]
-        ):
-            # HIP FA 2.8.3 GQA backward is not safe across streams.
-            flash_attn_streams[1] = current_stream
+        flash_attn_streams = [torch.cuda.current_stream(), ctx.cp_stream]
         # synchronize dkv update across steps
         dkv_update_done = torch.cuda.Event()
 
