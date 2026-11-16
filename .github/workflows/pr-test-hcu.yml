@@ -43,10 +43,24 @@ env:
 jobs:
     build-and-test:
         name: Build and Test
-        runs-on: hygon-bw1100-8card
+        runs-on:
+            group: ci-general
+            labels: [self-hosted, ci, bw1100]
         timeout-minutes: 720
         container:
             image: ${{ inputs.image || vars.IMAGE }}
+            volumes:
+                - /public/opendas/ArchivedFile:/ArchivedFile:ro
+                - /public5:/public5:ro
+                - /opt/hyhal/:/opt/hyhal/:ro
+            options: >-
+                --privileged
+                --shm-size=16g
+                --device=/dev/kfd
+                --device=/dev/dri
+                --group-add=video
+                --cap-add=SYS_PTRACE
+                --security-opt seccomp=unconfined
         steps:
             # PR runs test against the latest base branch; manual runs use the branch picked in the UI.
             - name: Checkout base branch
@@ -82,8 +96,12 @@ jobs:
               shell: bash
               run: |
                 set -eu
-                yum install -y libaio-devel
-                yum install -y libaio
+                # libaio 是 libaio-devel 的依赖, 一次装齐; 单独再装 libaio 必然是空事务,
+                # 而 dnf 在 CI 管道下偶发于空事务("Nothing to do")收尾时收到 SIGPIPE, 以 141 退出,
+                # set -e 会把成功的安装误判为失败(事务已提交, rpm 事务是原子的)。
+                # 因此对 141 放行, 其余退出码照常报错; rpm -q 兜底校验包确实装上了。
+                yum install -y libaio libaio-devel || { rc=$?; [ "$rc" -eq 141 ] || exit "$rc"; }
+                rpm -q libaio libaio-devel
                 bash .github/scripts/hcu_llvm_installer.sh
 
             - name: install torch
@@ -95,9 +113,17 @@ jobs:
                 fi
                 pip install torch==${TORCH_VERSION}
 
+            - name: replace hipsolvermp
+              shell: bash
+              run: |
+                wget http://42.228.13.241:18000/others/hipsolvermp-1.0.0-dtk26.10-6arch-4aad824.tar.gz
+                tar -xzf hipsolvermp-1.0.0-dtk26.10-6arch-4aad824.tar.gz -C /home
+                
             - name: Build whl
               shell: bash
               run: |
+                export NVTE_WITH_CUSOLVERMP=1
+                export LD_LIBRARY_PATH="/home/hipsolverMP-install/lib:/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
                 bash .github/scripts/compile.sh
 
             # Skip on PR runs so wheels built from unreviewed code are never uploaded.
