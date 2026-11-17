@@ -49,7 +49,7 @@ jobs:
             hw: [bw1100, bw1000]
         runs-on:
             group: ci-general
-            labels: [self-hosted, ci, ${{ matrix.hw }}]
+            labels: [self-hosted, ci, "${{ matrix.hw }}"]
         timeout-minutes: 720
         container:
             image: ${{ inputs.image || vars.IMAGE }}
