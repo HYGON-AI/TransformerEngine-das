@@ -2284,20 +2284,10 @@ def test_transformer_layer_hidden_states_format(dtype, bs, model):
     torch.manual_seed(0)
     y_bshd = block_bshd(x_bshd)
 
-    # Check that results match
-    if IS_HIP_EXTENSION and dtype in (torch.float16, torch.bfloat16):
-        tols = dtype_tols(dtype)
-        tols["atol"] = 4e-3
-        torch.testing.assert_close(
-            y_bshd,
-            y_sbhd.transpose(0, 1).contiguous(),
-            **tols,
-        )
-    else:
-        torch.testing.assert_close(
-            y_bshd,
-            y_sbhd.transpose(0, 1).contiguous(),
-        )
+    torch.testing.assert_close(
+        y_bshd,
+        y_sbhd.transpose(0, 1).contiguous(),
+    )
 
     # THD is not supported in float32 and on GPUs older than Ampere, skip the test here
     if dtype != torch.float32 and sm_80plus:

@@ -54,6 +54,7 @@
 #include "../util/handle_manager.h"
 #include "../util/logging.h"
 #ifdef __HIP_PLATFORM_AMD__
+#include "../util/math.h"
 #include "../util/vectorized_pointwise.h"
 #endif
 #include "../util/multi_stream.h"
@@ -208,6 +209,17 @@ __global__ void te_gemm_add_bias_kernel(T *dst, const BiasType *bias, size_t m, 
   const size_t row = idx % m;
   const size_t offset = (idx / m) * ldd + row;
   dst[offset] = static_cast<T>(static_cast<float>(dst[offset]) + static_cast<float>(bias[row]));
+}
+
+__global__ void te_gemm_dgelu_kernel(transformer_engine::bf16 *dst,
+                                    const transformer_engine::bf16 *aux, size_t m, size_t n,
+                                    size_t ldd) {
+  using namespace transformer_engine;
+  const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= m * n) return;
+  const size_t offset = (idx / m) * ldd + idx % m;
+  dst[offset] = static_cast<bf16>(static_cast<float>(dst[offset]) *
+                                 dgelu<float, float>(static_cast<float>(aux[offset]), Empty{}));
 }
 
 template <typename T>
@@ -1416,12 +1428,21 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
              "FP8 input to GEMM requires inverse of scale!");
   NVTE_CHECK(!is_fp8_dtype(inputB->data.dtype) || B_scale_inverse != nullptr,
              "FP8 input to GEMM requires inverse of scale!");
-  // check consistency of arguments:
-  // if fp8 is desired, context cannot be null
-  // fp8 + gelu fusion + fp8 aux is unavailable right now.
-  if (use_fp8) {
+  const bool use_blockwise_dgelu_workaround =
+      use_fp8 && gelu && is_block_scaling(inputA->scaling_mode) &&
+      is_block_scaling(inputB->scaling_mode);
+  if (use_blockwise_dgelu_workaround) {
+    // Preserve the cuBLAS blockwise epilogue restrictions before allocating scratch space.
+    NVTE_CHECK(grad && !bias,
+               "Epilogue requested outside of the available and tested cuBLAS functionality for "
+               "float8 block scaled GEMM");
+    NVTE_CHECK(D_type == HIP_R_16BF && outputPreGelu->data.dtype == DType::kBFloat16,
+               "an unsupported value or parameter was passed: "
+               "blockwise FP8 DGELU requires bfloat16 output and auxiliary input");
+  } else if (use_fp8) {
     NVTE_CHECK(!gelu, "fp8 gemm + gelu fusion is unavailable right now!");
   }
+  const bool fused_gelu = gelu && !use_blockwise_dgelu_workaround;
   float one = 1.0;
   float zero = 0.0;
   float beta = (accumulate) ? one : zero;
@@ -1434,6 +1455,19 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
       NVTE_CHECK(a_is_blockwise && b_is_blockwise,
                  "hipBLASLt blockwise FP8 GEMM requires both inputs to use block scaling, got A=",
                  to_string(inputA->scaling_mode), " and B=", to_string(inputB->scaling_mode));
+      // Match cuBLAS blockwise FP8 input restrictions before querying algorithms.
+      NVTE_CHECK(!(inputA->scaling_mode == NVTE_BLOCK_SCALING_2D &&
+                   inputB->scaling_mode == NVTE_BLOCK_SCALING_2D),
+                 "Only 1D by 1D, 1D by 2D, and 2D by 1D block scaling GEMM is supported, "
+                 "but got 2D by 2D");
+      // Keep the cuBLAS error spelling through hipify for the shared constraint tests.
+      NVTE_CHECK(inputA->data.dtype != DType::kFloat8E5M2 ||
+                     inputB->data.dtype != DType::kFloat8E5M2,
+                 "CUBLAS_STATUS_" "NOT_SUPPORTED");
+      // Match cuBLAS blockwise FP8's split-accumulator requirement and error text.
+      // hipBLASLt has no FAST_ACCUM attribute, so reject fast accumulation here.
+      // Split the string literal to prevent hipify from rewriting the error text.
+      NVTE_CHECK(use_split_accumulator, "CUBLAS_STATUS_" "NOT_SUPPORTED");
 
       const bool layout_tn = transa == HIPBLAS_OP_T && transb == HIPBLAS_OP_N;
       const bool layout_nn = transa == HIPBLAS_OP_N && transb == HIPBLAS_OP_N;
@@ -1592,7 +1626,7 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
           operationDesc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)));
     }
   }
-  if (fused_bias && gelu) {
+  if (fused_bias && fused_gelu) {
     if (grad) {
       epilogue = HIPBLASLT_EPILOGUE_DGELU_BGRAD;
     } else {
@@ -1615,7 +1649,7 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
     NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
         operationDesc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)));
 
-  } else if (gelu) {
+  } else if (fused_gelu) {
     if (grad) {
       epilogue = HIPBLASLT_EPILOGUE_DGELU;
     } else {
@@ -1626,6 +1660,15 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
                                                          &pre_gelu_out, sizeof(pre_gelu_out)));
     NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
         operationDesc, HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &ld_gelumat, sizeof(ld_gelumat)));
+  }
+
+  if (is_blockwise_fp8) {
+    // Match the cuBLAS blockwise FP8 epilogue whitelist. gfx938 kernels may
+    // accept unsupported epilogues without producing their auxiliary outputs.
+    NVTE_CHECK((epilogue == HIPBLASLT_EPILOGUE_DEFAULT || epilogue == HIPBLASLT_EPILOGUE_BIAS ||
+                epilogue == HIPBLASLT_EPILOGUE_DGELU),
+               "Epilogue requested outside of the available and tested cuBLAS functionality for "
+               "float8 block scaled GEMM");
   }
 
   NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
@@ -1864,6 +1907,17 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
             hipLaunchKernelGGL((te_gemm_add_bias_kernel<OType, BiasType>), dim3(blocks),
                                dim3(threads), 0, stream, static_cast<OType *>(D),
                                static_cast<const BiasType *>(bias_ptr), m, n, ldd);););
+    NVTE_CHECK_CUDA(hipGetLastError());
+  }
+
+  if (use_blockwise_dgelu_workaround) {
+    // gfx938 blockwise kernels may accept DGELU but only compute GEMM. Apply the
+    // derivative after restoring beta * C, reusing the standalone TE DGELU math.
+    constexpr int threads = 256;
+    const size_t size = static_cast<size_t>(m) * static_cast<size_t>(n);
+    const int blocks = static_cast<int>((size + threads - 1) / threads);
+    hipLaunchKernelGGL(te_gemm_dgelu_kernel, dim3(blocks), dim3(threads), 0, stream,
+                       static_cast<bf16 *>(D), static_cast<const bf16 *>(pre_gelu_out), m, n, ldd);
     NVTE_CHECK_CUDA(hipGetLastError());
   }
 
