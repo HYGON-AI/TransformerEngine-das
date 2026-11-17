@@ -123,7 +123,7 @@ jobs:
               shell: bash
               run: |
                 export NVTE_WITH_CUSOLVERMP=1
-                export LD_LIBRARY_PATH="/home/hipsolverMP-install/lib:/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
+                export LD_LIBRARY_PATH="/home/hipsolvermp-install/lib:/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
                 bash .github/scripts/compile.sh
 
             # Skip on PR runs so wheels built from unreviewed code are never uploaded.
