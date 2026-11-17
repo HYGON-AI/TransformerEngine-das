@@ -43,9 +43,13 @@ env:
 jobs:
     build-and-test:
         name: Build and Test
+        strategy:
+          fail-fast: false
+          matrix:
+            hw: [bw1100, bw1000]
         runs-on:
             group: ci-general
-            labels: [self-hosted, ci, bw1100]
+            labels: [self-hosted, ci, "${{ matrix.hw }}"]
         timeout-minutes: 720
         container:
             image: ${{ inputs.image || vars.IMAGE }}
