@@ -122,12 +122,12 @@ jobs:
               run: |
                 wget http://42.228.13.241:18000/others/hipsolvermp-1.0.0-dtk26.10-6arch-4aad824.tar.gz
                 tar -xzf hipsolvermp-1.0.0-dtk26.10-6arch-4aad824.tar.gz -C /home
-                
+                mv /home/hipsolvermp-install /home/hipsolverMP-install
             - name: Build whl
               shell: bash
               run: |
                 export NVTE_WITH_CUSOLVERMP=1
-                export LD_LIBRARY_PATH="/home/hipsolvermp-install/lib:/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
+                export LD_LIBRARY_PATH="/home/hipsolverMP-install/lib:/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
                 bash .github/scripts/compile.sh
 
             # Skip on PR runs so wheels built from unreviewed code are never uploaded.
