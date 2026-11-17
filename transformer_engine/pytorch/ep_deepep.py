@@ -126,18 +126,6 @@ def _save_dispatch_kernel(
     # Stream dependencies publish all metadata after the complete kernel ends.
 
 
-@triton.jit
-def _gather_topk_grad_kernel(grad, index, ids, sparse, unit, n: tl.constexpr, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    active = offsets < n
-    row = tl.load(index + offsets, active, other=-1)
-    expert = tl.load(ids + offsets, active, other=-1)
-    valid = active & (row >= 0) & (expert >= 0)
-    value = tl.load(grad + row, valid, other=0.0)
-    tl.store(sparse + offsets, value, active)
-    tl.store(unit + offsets, 1.0, active)
-
-
 class _RouteField(NamedTuple):
     """One field: byte location, reserved Tensor shape, and source-row slicing policy."""
 
@@ -640,22 +628,13 @@ def dispatch_bwd(
     num_recv_rows = handle[3].size(0)
     gather_index = state.scatter_output_index[:num_recv_rows]
     gather_topk_ids = state.received_idx[:num_recv_rows]
-    # The weight gradients already exist in the caller's expert layout. Restore
-    # the received top-k columns for DeepEP's independent FP32 side channel.
-    sparse_weights = torch.empty_like(gather_index, dtype=torch.float32)
-    # Token gradients already include the local expert computation's derivative.
-    # Unit gather coefficients sum them without another routing-weight multiply.
-    gather_weights = torch.empty_like(sparse_weights)
-    n = gather_index.numel()
-    if n:
-        _gather_topk_grad_kernel[(triton.cdiv(n, 256),)](
-            g_recv_topk_weights, gather_index, gather_topk_ids,
-            sparse_weights, gather_weights, n, BLOCK=256,
-        )
+    # Native reads expert-major FP32 weight gradients through gather_index.
+    # Unit coefficients avoid weighting token gradients again.
+    gather_weights = torch.ones_like(gather_index, dtype=torch.float32)
     buffer.combine_gather(
         grad.reshape(-1, hidden_dim), handle,
         gather_index, gather_topk_ids, gather_weights,
-        topk_weights=sparse_weights, out=grad_tokens, out_topk_weights=grad_topk_weights,
+        topk_weights=g_recv_topk_weights, out=grad_tokens, out_topk_weights=grad_topk_weights,
         config=context.combine_config,
     )
 
