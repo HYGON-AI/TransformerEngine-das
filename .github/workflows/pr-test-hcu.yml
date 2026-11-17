@@ -128,7 +128,6 @@ jobs:
 
             # Skip on PR runs so wheels built from unreviewed code are never uploaded.
             - name: repair whl
-              if: github.event_name != 'pull_request_target'
               shell: bash
               run: |
                 bash .github/scripts/repair_manylinux.sh
