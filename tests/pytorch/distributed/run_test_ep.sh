@@ -3,6 +3,7 @@
 #
 # See LICENSE for license information.
 #
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 # Launcher for tests/pytorch/distributed/run_ep.py. Auto-detects GPU count.
 # Short timeout by default to surface hangs early.
 
