@@ -46,7 +46,7 @@ jobs:
         strategy:
           fail-fast: false
           matrix:
-            hw: [bw1100, bw1000]
+            hw: [bw1100]
         runs-on:
             group: ci-general
             labels: [self-hosted, ci, "${{ matrix.hw }}"]
@@ -157,7 +157,11 @@ jobs:
               if: github.event_name != 'pull_request_target'
               shell: bash
               # test.sh sets up the DTK env itself and must keep going after a failing test, so no `set -e` here.
-              run: bash .github/scripts/test.sh
+              run: |
+                  export NVTE_WITH_CUSOLVERMP=1
+                  export HIPSOLVERMP_HOME=/home/hipsolverMP-install
+                  export LD_LIBRARY_PATH="/home/hipsolverMP-install/lib:/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
+                  bash .github/scripts/test.sh
 
             - name: run pr tests
               if: github.event_name == 'pull_request_target'

@@ -9,7 +9,7 @@ TORCH_PATH=$(python -c "import torch, os; print(os.path.dirname(torch.__file__))
 export LD_LIBRARY_PATH="${TORCH_PATH}/lib:${LD_LIBRARY_PATH}"
 
 auditwheel repair --plat "${PLATFORM}" --strip \
-  --exclude 'libgalaxyhip.so*' \
+    --exclude 'libgalaxyhip.so*' \
     --exclude 'libMIOpen.so*' \
     --exclude 'librccl.so*' \
     --exclude 'libhipblas.so*' \
@@ -54,6 +54,10 @@ auditwheel repair --plat "${PLATFORM}" --strip \
     --exclude 'libhipblaslt.so*' \
     --exclude 'libmpi.so*' \
     --exclude 'libpmix.so*' \
+    --exclude 'libroctx64.so*' \
+    --exclude 'libhipprof_tracer.so*' \
+    --exclude 'libhipprof_utils.so*' \
+    --exclude 'lib*solverMp.so*' \
   -w ${WORK_SPACE}/dist/ \
   ${WORK_SPACE}/dist/*.whl
 cd ${WORK_SPACE}/dist/
