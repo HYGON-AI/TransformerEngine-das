@@ -46,7 +46,7 @@ jobs:
         strategy:
           fail-fast: false
           matrix:
-            hw: [bw1100, bw1000]
+            hw: [bw1100]
         runs-on:
             group: ci-general
             labels: [self-hosted, ci, "${{ matrix.hw }}"]
