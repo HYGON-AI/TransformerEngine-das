@@ -182,6 +182,7 @@ jobs:
         name: Test L0
         needs: [build]
         strategy:
+          fail-fast: false
           matrix:
             hw: [ 'hygon-bw1100-1card', 'hygon-bw1000-1card']
         runs-on: ['${{ matrix.hw }}']
@@ -335,6 +336,7 @@ jobs:
         needs: [build]
         if: github.event_name != 'pull_request_target'
         strategy:
+          fail-fast: false
           matrix:
             hw: [ 'hygon-bw1100-8card','hygon-bw1000-8card']
         runs-on: ['${{ matrix.hw }}']
