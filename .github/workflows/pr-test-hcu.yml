@@ -82,6 +82,12 @@ jobs:
                     fetch "https://github.com/${GITHUB_REPOSITORY}.git" "pull/${PR_NUMBER}/head:pr"
                 git merge --no-ff --no-edit pr
 
+            # checkout 默认不拉 submodule, 而 tests/cpp 的 cmake 需要 hipify_torch(Hipify 模块)
+            # 和 googletest, 这里只拉这两个, 避免把 cutlass/nccl-extensions 也拉下来
+            - name: Init test submodules
+              shell: bash
+              run: git submodule update --init --recursive 3rdparty/hipify_torch 3rdparty/googletest
+
             - name: install dtk and aicc
               shell: bash
               run: |
@@ -216,6 +222,12 @@ jobs:
                 git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
                     fetch "https://github.com/${GITHUB_REPOSITORY}.git" "pull/${PR_NUMBER}/head:pr"
                 git merge --no-ff --no-edit pr
+
+            # checkout 默认不拉 submodule, 而 tests/cpp 的 cmake 需要 hipify_torch(Hipify 模块)
+            # 和 googletest, 这里只拉这两个, 避免把 cutlass/nccl-extensions 也拉下来
+            - name: Init test submodules
+              shell: bash
+              run: git submodule update --init --recursive 3rdparty/hipify_torch 3rdparty/googletest
 
             - name: install dtk and aicc
               shell: bash
@@ -363,6 +375,12 @@ jobs:
                 git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
                     fetch "https://github.com/${GITHUB_REPOSITORY}.git" "pull/${PR_NUMBER}/head:pr"
                 git merge --no-ff --no-edit pr
+
+            # checkout 默认不拉 submodule, 而 tests/cpp 的 cmake 需要 hipify_torch(Hipify 模块)
+            # 和 googletest, 这里只拉这两个, 避免把 cutlass/nccl-extensions 也拉下来
+            - name: Init test submodules
+              shell: bash
+              run: git submodule update --init --recursive 3rdparty/hipify_torch 3rdparty/googletest
 
             - name: install dtk and aicc
               shell: bash
