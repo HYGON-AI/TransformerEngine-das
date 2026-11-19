@@ -1,10 +1,19 @@
 #!/bin/bash
+# 用法:
+#   compile.sh              构建 wheel
+#   compile.sh --deps-only  只安装最新 BLAS 与 Python 依赖, 不编译(测试 job 用,
+#                           保证测试环境和构建环境跑在同一套库上)
 set -e
 source /opt/dtk/env.sh
 
 export WORK_SPACE=${GITHUB_WORKSPACE}
 echo "Workspace: ${WORK_SPACE}"
 export DTK_PATH=""
+
+DEPS_ONLY=0
+if [[ "${1:-}" == "--deps-only" ]]; then
+    DEPS_ONLY=1
+fi
 
 check_torch() {
    if ! python3 -c "import torch; print(torch.__version__)" 2>/dev/null; then
@@ -70,29 +79,36 @@ download_blas(){
     DL_TOOL="${DL_TOOL:-curl}"
     # ----------------------------
 
-    # 1. 拉取目录索引页
-    echo "[1/3] 拉取目录列表: ${BASE_URL}"
-    if ! INDEX_HTML=$(curl -sS --fail --connect-timeout 15 "${BASE_URL}"); then
-        echo "错误：无法获取目录列表 ${BASE_URL}" >&2
-        return 1
-    fi
+    # 指定 BLAS_FILE 时直接使用该包, 跳过索引解析。测试 job 用它复用 build job
+    # 当时选中的包, 避免两个 job 在不同时间点各自取到不同日期的 nightly。
+    if [ -n "${BLAS_FILE:-}" ]; then
+        LATEST="${BLAS_FILE}"
+        echo "[1/3] 使用指定的 BLAS 包: ${LATEST}"
+    else
+        # 1. 拉取目录索引页
+        echo "[1/3] 拉取目录列表: ${BASE_URL}"
+        if ! INDEX_HTML=$(curl -sS --fail --connect-timeout 15 "${BASE_URL}"); then
+            echo "错误：无法获取目录列表 ${BASE_URL}" >&2
+            return 1
+        fi
 
-    # 2. 从 HTML 中解析出目标文件名，并按日期后缀取最大者
-    echo "[2/3] 解析最新包（变体: ${VARIANT}）..."
-    LATEST=$(printf '%s\n' "$INDEX_HTML" \
-    | grep -oE 'href="[^"]+"' \
-    | sed 's/^href="//; s/"$//' \
-    | grep -E "blas-nightly-[0-9]+-${VARIANT}\.tar\.gz$" \
-    | sort \
-    | tail -n 1) || true
+        # 2. 从 HTML 中解析出目标文件名，并按日期后缀取最大者
+        echo "[2/3] 解析最新包（变体: ${VARIANT}）..."
+        LATEST=$(printf '%s\n' "$INDEX_HTML" \
+        | grep -oE 'href="[^"]+"' \
+        | sed 's/^href="//; s/"$//' \
+        | grep -E "blas-nightly-[0-9]+-${VARIANT}\.tar\.gz$" \
+        | sort \
+        | tail -n 1) || true
 
-    if [ -z "$LATEST" ]; then
-    echo "错误：目录中未找到匹配变体 '${VARIANT}' 的 tar.gz 文件" >&2
-    echo "可用文件（请检查 VARIANT 拼写）：" >&2
-    printf '%s\n' "$INDEX_HTML" | grep -oE 'href="[^"]+"' | sed 's/^href="//; s/"$//' | grep -E '\.tar\.gz$' | sed 's/^/  /' >&2 || true
-    return 1
+        if [ -z "$LATEST" ]; then
+            echo "错误：目录中未找到匹配变体 '${VARIANT}' 的 tar.gz 文件" >&2
+            echo "可用文件（请检查 VARIANT 拼写）：" >&2
+            printf '%s\n' "$INDEX_HTML" | grep -oE 'href="[^"]+"' | sed 's/^href="//; s/"$//' | grep -E '\.tar\.gz$' | sed 's/^/  /' >&2 || true
+            return 1
+        fi
+        echo "  匹配到最新包: ${LATEST}"
     fi
-    echo "  匹配到最新包: ${LATEST}"
 
     # 3. 下载（断点续传）——保存到 DEST_DIR（默认当前目录）
     FILENAME="$(basename "${LATEST}")"
@@ -173,6 +189,12 @@ cd "${WORK_SPACE}"
 BLAS_DTK_VERSION="${BLAS_DTK_VERSION:-dtk-26.10}"
 install_latest_blas "${BLAS_DTK_VERSION}"
 install_dependencies
+
+if [[ "${DEPS_ONLY}" -eq 1 ]]; then
+    echo "依赖准备完成 (--deps-only), 跳过编译。"
+    exit 0
+fi
+
 export NVTE_FRAMEWORK=pytorch
 export NVTE_BUILD_SUPPRESS_UNUSED_WARNING=1
 export NVTE_BUILD_SUPPRESS_RETURN_TYPE_WARNING=1
