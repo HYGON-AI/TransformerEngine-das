@@ -157,8 +157,9 @@ class DelayedScalingRequest(QuantizerRequest):
 def _compute_fp8_support() -> Tuple[bool, str]:
     """Return if fp8 support is available"""
     if IS_HIP_EXTENSION:
-        if is_gfx938():
+        if is_gfx938() or is_gfx92a() or is_gfx946():
             return True, ""
+        return False, "HCU not support FP8 GEMM for now"
     if get_device_compute_capability() >= (9, 0):  # hopper and above
         return True, ""
     if get_device_compute_capability() < (8, 9):  # pre-ada
@@ -197,7 +198,7 @@ def _compute_nvfp4_support() -> Tuple[bool, str]:
 def _compute_fp8_block_scaling_support() -> Tuple[bool, str]:
     """Return if fp8 block scaling support is available"""
     if IS_HIP_EXTENSION:
-        if is_gfx938():
+        if is_gfx938() or is_gfx92a() or is_gfx946():
             return True, ""
         return False, "HCU not support block_scaling fp8 for now"
     if get_device_compute_capability() >= (9, 0) and float(torch.version.cuda) >= 12.9:
@@ -771,6 +772,8 @@ class FP8GlobalStateManager:
         """Set state and tracking variables for entry into FP8 region."""
 
         fp8_recipe = get_default_fp8_recipe() if fp8_recipe is None else fp8_recipe
+        if enabled and IS_HIP_EXTENSION and is_gfx936():
+            check_recipe_support(fp8_recipe)
         autocast_key = cls.get_unique_autocast_key(fp8_recipe, fp8_group)
         qstate = cls.quantization_state
         qstate.autocast_arguments[autocast_key] = (
@@ -789,8 +792,9 @@ class FP8GlobalStateManager:
         qstate.autocast_depth += 1
 
         if enabled:
-            fp8_available, reason_for_no_fp8 = cls.is_fp8_available()
-            assert fp8_available, reason_for_no_fp8
+            if not (IS_HIP_EXTENSION and is_gfx936()):
+                fp8_available, reason_for_no_fp8 = cls.is_fp8_available()
+                assert fp8_available, reason_for_no_fp8
             if isinstance(fp8_recipe, MXFP8BlockScaling):
                 mxfp8_available, reason_for_no_mxfp8 = cls.is_mxfp8_available()
                 assert mxfp8_available, reason_for_no_mxfp8
