@@ -227,7 +227,7 @@ def setup_common_extension() -> CMakeExtension:
         cmake_flags.append("-DNVTE_WITH_CUSOLVERMP=ON")
         if rocm_build():
             hipsolvermp_dir = os.getenv(
-                "HIPSOLVERMP_HOME", current_file_path.parent / "hipsolverMP-install"
+                "HIPSOLVERMP_HOME", current_file_path.parent / "hipsolvermp-install"
             )
             cmake_flags.append(f"-DHIPSOLVERMP_DIR={hipsolvermp_dir}")
         else:

@@ -763,6 +763,8 @@ if (NVTE_WITH_CUSOLVERMP)
                      PATHS ${HIPSOLVERMP_DIR}/lib/cmake/hipsolvermp
                      NO_DEFAULT_PATH)
         target_link_libraries(transformer_engine PRIVATE roc::hipsolvermp)
+        set_property(TARGET transformer_engine APPEND PROPERTY
+             INSTALL_RPATH "$<TARGET_FILE_DIR:roc::hipsolvermp>")
         message(STATUS "Using hipSolverMP at: ${HIPSOLVERMP_DIR}")
     else()
         target_include_directories(transformer_engine PRIVATE ${CUSOLVERMP_DIR}/include)
