@@ -36,8 +36,13 @@ def _status(case: ET.Element) -> str:
 def _message(case: ET.Element) -> str:
     for child in case:
         if child.tag in FAILED_STATUSES:
-            text = child.get("message") or child.text or ""
-            return " ".join(text.split())[:MESSAGE_LIMIT]
+            # 断言消息的开头往往是子进程 stderr 里的无关 warning(例如 jax 扩展缺失),
+            # 真正的异常类型和原因在 traceback 末尾, 所以超长时保留结尾。
+            parts = [child.get("message") or "", child.text or ""]
+            text = " ".join(" ".join(p.split()) for p in parts if p)
+            if len(text) > MESSAGE_LIMIT:
+                return "..." + text[-MESSAGE_LIMIT:]
+            return text
     return ""
 
 
@@ -48,7 +53,7 @@ def _rel(path: Path, base: Path) -> str:
         return str(path)
 
 
-def collect(reports_dir: Path, limit: int):
+def collect(reports_dir: Path):
     files = sorted(reports_dir.rglob("*.xml"))
     rows = []
     failed = []
@@ -81,12 +86,17 @@ def collect(reports_dir: Path, limit: int):
             total[key] += counts[key]
         total["time"] += elapsed
 
-    if limit and len(failed) > limit:
-        failed = failed[:limit]
     return files, rows, failed, broken, total
 
 
-def render_markdown(rows, failed, broken, total, base: Path) -> str:
+def select_failures(failed, limit: int):
+    """按 limit 截取失败列表, 返回 (要展示的条目, 被省略的条数)。"""
+    if limit and len(failed) > limit:
+        return failed[:limit], len(failed) - limit
+    return failed, 0
+
+
+def render_markdown(rows, failed, broken, total, base: Path, limit: int) -> str:
     lines = ["## JUnit 测试结果", ""]
     if rows:
         lines.append("| 报告 | 用例 | 通过 | 失败 | 错误 | 跳过 | 耗时(s) |")
@@ -104,8 +114,15 @@ def render_markdown(rows, failed, broken, total, base: Path) -> str:
     )
 
     if failed:
-        lines += ["", "<details><summary>失败用例</summary>", ""]
-        for path, name, status, message in failed:
+        shown, omitted = select_failures(failed, limit)
+        lines += ["", f"<details><summary>失败用例 ({len(failed)})</summary>", ""]
+        if omitted:
+            lines.append(
+                f"> 仅列出前 {len(shown)} 条, 另有 {omitted} 条未列出 "
+                f"(用 `--max-failures 0` 输出全部)。"
+            )
+            lines.append("")
+        for path, name, status, message in shown:
             suffix = f": {message}" if message else ""
             lines.append(f"- `{_rel(path, base)}` — `{name}` ({status}){suffix}")
         lines += ["", "</details>"]
@@ -119,7 +136,7 @@ def render_markdown(rows, failed, broken, total, base: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_text(files, rows, failed, broken, total, base: Path) -> str:
+def render_text(files, rows, failed, broken, total, base: Path, limit: int) -> str:
     lines = ["================ JUnit 测试结果 ================"]
     if not files:
         lines.append("没有找到任何 junit XML")
@@ -136,10 +153,16 @@ def render_text(files, rows, failed, broken, total, base: Path) -> str:
         f"skipped={total['skipped']} time={total['time']:.1f}s"
     )
     if failed:
-        lines.append("失败用例:")
-        for path, name, status, message in failed:
+        shown, omitted = select_failures(failed, limit)
+        lines.append(f"失败用例 (共 {len(failed)} 条):")
+        for path, name, status, message in shown:
             suffix = f" - {message}" if message else ""
             lines.append(f"  [{_rel(path, base)}] {name} ({status}){suffix}")
+        if omitted:
+            lines.append(
+                f"  ... 仅列出前 {len(shown)} 条, 另有 {omitted} 条未列出 "
+                f"(--max-failures 0 输出全部)"
+            )
     if broken:
         lines.append("无法解析的报告:")
         for path, error in broken:
@@ -154,8 +177,9 @@ def main() -> int:
                         help="junit XML 所在目录 (默认 XML_LOG_DIR 或 reports/junit)")
     parser.add_argument("--summary", default=os.getenv("GITHUB_STEP_SUMMARY"),
                         help="markdown 汇总写入的文件 (默认 GITHUB_STEP_SUMMARY)")
-    parser.add_argument("--max-failures", type=int, default=50,
-                        help="最多列出多少条失败用例 (0 表示不限, 默认 50)")
+    parser.add_argument("--max-failures", type=int, default=0,
+                        help="最多列出多少条失败用例 (0 表示全部列出, 默认 0); "
+                             "超限时汇总里会标明省略了多少条")
     parser.add_argument("--no-fail", action="store_true",
                         help="即使有失败/错误也返回 0")
     args = parser.parse_args()
@@ -165,13 +189,15 @@ def main() -> int:
         print(f"[parse_junit] 目录不存在, 跳过: {reports_dir}", file=sys.stderr)
         return 0
 
-    files, rows, failed, broken, total = collect(reports_dir, args.max_failures)
-    print(render_text(files, rows, failed, broken, total, reports_dir))
+    files, rows, failed, broken, total = collect(reports_dir)
+    print(render_text(files, rows, failed, broken, total, reports_dir, args.max_failures))
 
     if args.summary:
         try:
             with open(args.summary, "a", encoding="utf-8") as handle:
-                handle.write(render_markdown(rows, failed, broken, total, reports_dir))
+                handle.write(
+                    render_markdown(rows, failed, broken, total, reports_dir, args.max_failures)
+                )
         except OSError as exc:
             print(f"[parse_junit] 写入 step summary 失败: {exc}", file=sys.stderr)
 
