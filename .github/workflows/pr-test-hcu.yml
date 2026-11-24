@@ -5,7 +5,7 @@ on:
     pull_request_target:
         branches:
          - main
-        types: [ opened, synchronize, reopened, ready_for_review ]
+        types: [ labeled ]
     workflow_dispatch:
         inputs:
             pr-number:
@@ -43,10 +43,12 @@ env:
 jobs:
     build:
         name: Build
+        if: github.event_name != 'pull_request_target' || github.event.label.name == 'run-ci'
         # 测试 job 按这里记录的版本安装 aicc / BLAS, 保证两个 job 环境完全一致
         outputs:
             aicc_version: ${{ steps.pin.outputs.aicc_version }}
             blas_file: ${{ steps.pin.outputs.blas_file }}
+            wheel_dir: ${{ steps.stage.outputs.wheel_dir }}
         runs-on: hygon-build
         timeout-minutes: 720
         container:
@@ -159,18 +161,19 @@ jobs:
             # repair 产物在 dist/repair (repair 步骤先 `cd dist`)。这里不再回退到原始
             # wheel: 所有运行都必须拿到 repair 后的产物, 缺失就让构建直接失败。
             - name: Stage wheel
+              id: stage
               shell: bash
               run: |
-                mkdir -p wheel-out
-                cp dist/repair/*.whl wheel-out/
-
-            - name: Upload wheel
-              uses: actions/upload-artifact@v4
-              with:
-                name: te-wheel
-                path: wheel-out/*.whl
-                if-no-files-found: error
-                retention-days: 1
+                GIT_COMMIT="$(git rev-parse --short=6 HEAD)"
+                REPO_NAME="${GITHUB_REPOSITORY#*/}"
+                STAGING_ROOT="/ci_public/TransformerEngine-das/hcu-wheel-staging"
+                STAGING_DIR="${STAGING_ROOT}/${GITHUB_REPOSITORY_OWNER}_${REPO_NAME}/run-${GITHUB_RUN_ID}/${GIT_COMMIT}"
+                WHEEL_DIR="${STAGING_DIR}/wheels"
+                # 单独重跑 build 时先清掉上一次的 whl，免得目录里同名包有两个版本
+                rm -rf "$WHEEL_DIR" && mkdir -p "$WHEEL_DIR"
+                cp dist/repair/*.whl "$WHEEL_DIR"/
+                ls -l "$WHEEL_DIR"
+                echo "wheel_dir=$WHEEL_DIR" >> "$GITHUB_OUTPUT"
                 
     test_l0:
         name: Test L0
@@ -187,6 +190,7 @@ jobs:
           HIP_VISIBLE_DEVICES: 0
           CUDA_VISIBLE_DEVICES: 0
           AICC_VERSION: ${{ needs.build.outputs.aicc_version }}
+          WHEEL_DIR: ${{ needs.build.outputs.wheel_dir }}
         steps:
           # PR runs test against the latest base branch; manual runs use the branch picked in the UI.
             - name: Checkout base branch
@@ -269,19 +273,13 @@ jobs:
                 mv /home/hipsolvermp-install /home/hipsolverMP-install
                 ls /home
 
-            - name: Download wheel
-              uses: actions/download-artifact@v4
-              with:
-                name: te-wheel
-                path: repair
-
             - name: install test deps
               shell: bash
               run: |
                  bash .github/scripts/install_with_torch.sh triton ${TORCH_VERSION}
                  bash .github/scripts/install_with_torch.sh flash_attn ${TORCH_VERSION}
                  bash .github/scripts/install_with_torch.sh deep-ep ${TORCH_VERSION}
-                 pip install --force-reinstall --no-deps repair/*.whl
+                 pip install --force-reinstall --no-deps ${WHEEL_DIR}/*.whl
             
             
             - name: run full tests
@@ -341,6 +339,7 @@ jobs:
           HIP_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
           CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
           AICC_VERSION: ${{ needs.build.outputs.aicc_version }}
+          WHEEL_DIR: ${{ needs.build.outputs.wheel_dir }}
         steps:
           # PR runs test against the latest base branch; manual runs use the branch picked in the UI.
             - name: Checkout base branch
@@ -423,19 +422,13 @@ jobs:
                 mv /home/hipsolvermp-install /home/hipsolverMP-install
                 ls /home
 
-            - name: Download wheel
-              uses: actions/download-artifact@v4
-              with:
-                name: te-wheel
-                path: repair
-
             - name: install test deps
               shell: bash
               run: |
                  bash .github/scripts/install_with_torch.sh triton ${TORCH_VERSION}
                  bash .github/scripts/install_with_torch.sh flash_attn ${TORCH_VERSION}
                  bash .github/scripts/install_with_torch.sh deep-ep ${TORCH_VERSION}
-                 pip install --force-reinstall --no-deps repair/*.whl
+                 pip install --force-reinstall --no-deps ${WHEEL_DIR}/*.whl
             
             
             - name: run full tests

@@ -1,5 +1,9 @@
 #!/bin/bash
 source /opt/dtk/env.sh
+# wheel 只构建了 pytorch 扩展, 但 transformer_engine 里自带 jax 子包, 不设置
+# NVTE_FRAMEWORK 时每个进程 import 都会打印 "Detected a Jax installation..." 的
+# RuntimeWarning(与实际是否安装 jax 无关), 这里显式声明框架避免误导读日志。
+export NVTE_FRAMEWORK=pytorch
 export WORK_SPACE=${GITHUB_WORKSPACE}
 cd ${WORK_SPACE}/tests
 pip install numpy==2.1.0
