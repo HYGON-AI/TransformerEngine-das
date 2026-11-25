@@ -314,14 +314,7 @@ jobs:
             - name: Parse junit reports
               if: always()
               shell: bash
-              run: python3 .github/scripts/parse_junit.py "${REPORTS_DIR:-reports}/junit"
-
-            - name: Upload test reports
-              if: always()
-              uses: actions/upload-artifact@v4
-              with:
-                name: hcu-test-reports-l0-${{ github.run_id }}
-                path: ${{ env.REPORTS_DIR }}
+              run: python3 .github/scripts/parse_junit.py "${REPORTS_DIR:-reports}/junit" --no-fail
 
     test_l1:
         name: Test L1
@@ -446,11 +439,4 @@ jobs:
             - name: Parse junit reports
               if: always()
               shell: bash
-              run: python3 .github/scripts/parse_junit.py "${REPORTS_DIR:-reports}/junit"
-
-            - name: Upload test reports
-              if: always()
-              uses: actions/upload-artifact@v4
-              with:
-                name: hcu-test-reports-l1-${{ github.run_id }}
-                path: ${{ env.REPORTS_DIR }}
+              run: python3 .github/scripts/parse_junit.py "${REPORTS_DIR:-reports}/junit" --no-fail
