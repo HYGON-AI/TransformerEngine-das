@@ -829,31 +829,12 @@ if __name__ == "__main__":
     name_filter = os.environ.get("NVTE_EP_TEST_FILTER")
     if name_filter:
         loader.testMethodPrefix = name_filter
-    # HIP can finalize and rebootstrap between modes. Reuse the workers to
-    # avoid importing Torch/TE and initializing the device four times.
-    all_modes = IS_HIP_EXTENSION and os.environ.get("NVTE_EP_ALL_MODES", "0") == "1"
-    modes = (
-        (
-            ("default", False, False, False),
-            ("zero_copy", True, False, False),
-            ("eager", False, True, False),
-            ("overflow", False, False, True),
-        )
-        if all_modes else (("single", ZERO_COPY, EAGER, OVERFLOW),)
-    )
+    suite = loader.loadTestsFromTestCase(TestEP)
     runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=2)
-    success = True
-    for label, ZERO_COPY, EAGER, OVERFLOW in modes:
-        if all_modes:
-            print(f"=== EP mode: {label}, rank={dist.get_rank()} ===", flush=True)
-        suite = loader.loadTestsFromTestCase(TestEP)
-        result = runner.run(suite)
-        success = result.wasSuccessful() and success
-        dist.barrier()
-        ep_finalize()
-        # Deregister symm-mem windows while the comm is still valid.
-        release_symm_mem_pool()
-        if all_modes:
-            dist.destroy_process_group(TestEP.ep_group)
+    result = runner.run(suite)
+    dist.barrier()
+    ep_finalize()
+    # Deregister symm-mem windows while the comm is still valid.
+    release_symm_mem_pool()
     dist.destroy_process_group()
-    sys.exit(0 if success else 1)
+    sys.exit(0 if result.wasSuccessful() else 1)

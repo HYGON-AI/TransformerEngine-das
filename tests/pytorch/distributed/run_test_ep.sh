@@ -46,8 +46,6 @@ SCRIPT="${SCRIPT_DIR}/run_ep.py"
 
 RET=0
 
-# CUDA uses one worker group per IO mode. HIP workers can finalize and
-# rebootstrap between modes, sharing the Torch/TE import and device startup.
 run_pass() {
   local label="$1"
   local zc="$2"
@@ -80,14 +78,10 @@ run_pass() {
   if [ -z "${KEEP_EP_LOGS:-}" ]; then rm -f "${log}"; fi
 }
 
-if [ -n "${HIP_PATH:-}" ]; then
-  NVTE_EP_ALL_MODES=1 run_pass "hip_all_modes" 0
-else
-  run_pass "default" 0
-  run_pass "zero_copy" 1
-  run_pass "eager" 0 1
-  run_pass "overflow" 0 0 1
-fi
+run_pass "default" 0
+run_pass "zero_copy" 1
+run_pass "eager" 0 1
+run_pass "overflow" 0 0 1
 # MXFP8 grouped dispatch pins the per-expert alignment to 128, which the backend caches
 # process-wide, so its tests get their own passes (normal + zero-copy + eager IO). mxfp8 is the
 # 5th arg; eager is the 3rd.
