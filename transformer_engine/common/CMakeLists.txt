@@ -518,6 +518,7 @@ else()
       fused_attn/fused_attn.cpp
       gemm/config.cpp
       normalization/common.cpp
+      normalization/rtc_dispatch.cpp
       normalization/layernorm/ln_api.cpp
       normalization/rmsnorm/rmsnorm_api.cpp
       newton_schulz/newton_schulz.cpp
@@ -552,7 +553,6 @@ else()
       fused_attn/utils.cu
       gemm/cublaslt_gemm.cu
       gemm/cublaslt_grouped_gemm.cu
-      gemm/cutlass_grouped_gemm.cu
       normalization/layernorm/ln_bwd_semi_cuda_kernel.cu
       normalization/layernorm/ln_fwd_cuda_kernel.cu
       normalization/rmsnorm/rmsnorm_bwd_semi_cuda_kernel.cu
@@ -588,6 +588,9 @@ else()
       activation/relu_dbias.cu
       activation/relu_grouped.cu
       activation/relu_grouped_dbias.cu
+      activation/scaled_activation.cu
+      activation/scaled_srelu.cu
+      activation/scaled_swiglu.cu
       activation/swiglu.cu
       activation/swiglu_dbias.cu
       activation/swiglu_grouped.cu
@@ -760,6 +763,8 @@ if (NVTE_WITH_CUSOLVERMP)
                      PATHS ${HIPSOLVERMP_DIR}/lib/cmake/hipsolvermp
                      NO_DEFAULT_PATH)
         target_link_libraries(transformer_engine PRIVATE roc::hipsolvermp)
+        set_property(TARGET transformer_engine APPEND PROPERTY
+             INSTALL_RPATH "$<TARGET_FILE_DIR:roc::hipsolvermp>")
         message(STATUS "Using hipSolverMP at: ${HIPSOLVERMP_DIR}")
     else()
         target_include_directories(transformer_engine PRIVATE ${CUSOLVERMP_DIR}/include)
@@ -1004,8 +1009,6 @@ if(USE_CUDA)
   make_string_header_from_file(utils.cuh
                                string_code_utils_cuh)
 else()
-  make_string_header_from_file(utils_hip.cuh
-                               string_code_utils_cuh)
   make_string_header_from_file(transpose/rtc/cast_transpose_fusion.hip
                               string_code_transpose_rtc_cast_transpose_fusion_cu)
   make_string_header_from_file(transpose/rtc/cast_transpose.hip
@@ -1014,12 +1017,14 @@ else()
                               string_code_transpose_rtc_transpose_cu)
   make_string_header_from_file(transpose/rtc/swap_first_dims.hip
                               string_code_transpose_rtc_swap_first_dims_cu)
-  make_string_header_from_file(fused_softmax/scaled_masked_softmax.cu
+  make_string_header_from_file(fused_softmax/scaled_masked_softmax.hip
                                string_code_fused_softmax_scaled_masked_softmax_cu)
-  make_string_header_from_file(fused_softmax/scaled_upper_triang_masked_softmax.cu
+  make_string_header_from_file(fused_softmax/scaled_upper_triang_masked_softmax.hip
                                string_code_fused_softmax_scaled_upper_triang_masked_softmax_cu)
-  make_string_header_from_file(fused_softmax/scaled_aligned_causal_masked_softmax.cu
+  make_string_header_from_file(fused_softmax/scaled_aligned_causal_masked_softmax.hip
                                string_code_fused_softmax_scaled_aligned_causal_masked_softmax_cu)
+  make_string_header_from_file(utils_hip.cuh
+                               string_code_utils_cuh)
 endif()
 
 make_string_header_from_file(util/math.h
@@ -1028,24 +1033,45 @@ make_string_header_from_file(util/math.h
 # Norm NVRTC bundled headers + RTC source files
 make_string_header_from_file(normalization/kernel_params.h
                              string_code_normalization_kernel_params_h)
-make_string_header_from_file(normalization/kernel_traits.h
-                             string_code_normalization_kernel_traits_h)
-make_string_header_from_file(normalization/layernorm/ln_fwd_kernels.cuh
-                             string_code_normalization_layernorm_ln_fwd_kernels_cuh)
-make_string_header_from_file(normalization/layernorm/ln_bwd_kernels.cuh
-                             string_code_normalization_layernorm_ln_bwd_kernels_cuh)
-make_string_header_from_file(normalization/rmsnorm/rmsnorm_fwd_kernels.cuh
-                             string_code_normalization_rmsnorm_rmsnorm_fwd_kernels_cuh)
-make_string_header_from_file(normalization/rmsnorm/rmsnorm_bwd_kernels.cuh
-                             string_code_normalization_rmsnorm_rmsnorm_bwd_kernels_cuh)
-make_string_header_from_file(normalization/layernorm/rtc/ln_fwd_kernel.cu
-                             string_code_normalization_layernorm_rtc_ln_fwd_kernel_cu)
-make_string_header_from_file(normalization/layernorm/rtc/ln_bwd_kernel.cu
-                             string_code_normalization_layernorm_rtc_ln_bwd_kernel_cu)
-make_string_header_from_file(normalization/rmsnorm/rtc/rmsnorm_fwd_kernel.cu
-                             string_code_normalization_rmsnorm_rtc_rmsnorm_fwd_kernel_cu)
-make_string_header_from_file(normalization/rmsnorm/rtc/rmsnorm_bwd_kernel.cu
-                             string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu)
+if(USE_CUDA)
+  make_string_header_from_file(normalization/kernel_traits.h
+                               string_code_normalization_kernel_traits_h)
+  make_string_header_from_file(normalization/layernorm/ln_fwd_kernels.cuh
+                               string_code_normalization_layernorm_ln_fwd_kernels_cuh)
+  make_string_header_from_file(normalization/layernorm/ln_bwd_kernels.cuh
+                               string_code_normalization_layernorm_ln_bwd_kernels_cuh)
+  make_string_header_from_file(normalization/rmsnorm/rmsnorm_fwd_kernels.cuh
+                               string_code_normalization_rmsnorm_rmsnorm_fwd_kernels_cuh)
+  make_string_header_from_file(normalization/rmsnorm/rmsnorm_bwd_kernels.cuh
+                               string_code_normalization_rmsnorm_rmsnorm_bwd_kernels_cuh)
+  make_string_header_from_file(normalization/layernorm/rtc/ln_fwd_kernel.cu
+                               string_code_normalization_layernorm_rtc_ln_fwd_kernel_cu)
+  make_string_header_from_file(normalization/layernorm/rtc/ln_bwd_kernel.cu
+                               string_code_normalization_layernorm_rtc_ln_bwd_kernel_cu)
+  make_string_header_from_file(normalization/rmsnorm/rtc/rmsnorm_fwd_kernel.cu
+                               string_code_normalization_rmsnorm_rtc_rmsnorm_fwd_kernel_cu)
+  make_string_header_from_file(normalization/rmsnorm/rtc/rmsnorm_bwd_kernel.cu
+                               string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu)
+else()
+  make_string_header_from_file(normalization/kernel_traits_hip.h
+                               string_code_normalization_kernel_traits_h)
+  make_string_header_from_file(normalization/layernorm/ln_fwd_kernels_hip.cuh
+                               string_code_normalization_layernorm_ln_fwd_kernels_cuh)
+  make_string_header_from_file(normalization/layernorm/ln_bwd_kernels_hip.cuh
+                               string_code_normalization_layernorm_ln_bwd_kernels_cuh)
+  make_string_header_from_file(normalization/rmsnorm/rmsnorm_fwd_kernels_hip.cuh
+                               string_code_normalization_rmsnorm_rmsnorm_fwd_kernels_cuh)
+  make_string_header_from_file(normalization/rmsnorm/rmsnorm_bwd_kernels_hip.cuh
+                               string_code_normalization_rmsnorm_rmsnorm_bwd_kernels_cuh)
+  make_string_header_from_file(normalization/layernorm/rtc/ln_fwd_kernel.hip
+                               string_code_normalization_layernorm_rtc_ln_fwd_kernel_cu)
+  make_string_header_from_file(normalization/layernorm/rtc/ln_bwd_kernel.hip
+                               string_code_normalization_layernorm_rtc_ln_bwd_kernel_cu)
+  make_string_header_from_file(normalization/rmsnorm/rtc/rmsnorm_fwd_kernel.hip
+                               string_code_normalization_rmsnorm_rtc_rmsnorm_fwd_kernel_cu)
+  make_string_header_from_file(normalization/rmsnorm/rtc/rmsnorm_bwd_kernel.hip
+                               string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu)
+endif()
 target_include_directories(transformer_engine PRIVATE
                            "${CMAKE_CURRENT_BINARY_DIR}/string_headers")
 

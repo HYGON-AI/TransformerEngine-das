@@ -24,9 +24,7 @@
 #include "../core/common.cuh"
 #include "../fp8/group_quantize_fp8.cuh"
 #include "../fp8/quantize_fp8.cuh"
-#ifndef __HIP_PLATFORM_AMD__
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
-#endif
 #include "../mxfp8/group_quantize_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
 #include "../nvfp4/group_quantize_transpose_mxfp4.cuh"
@@ -157,14 +155,10 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       // Columnwise-only is supported on the optimized path only for 2D scaling; rowwise-only and
       // both-directions keep their existing routing. Columnwise-only 1D and non-bf16 fall back to
       // quantize_transpose_vector_blockwise_fp4.
-#ifdef __HIP_PLATFORM_AMD__
-      bool use_optimized_kernel = false;
-#else
       bool use_optimized_kernel =
           (dtype == DType::kBFloat16) && (rows % 32 == 0) && (cols % 32 == 0) &&
           (output_tensor->has_data() ||
            (output_tensor->has_columnwise_data() && quant_config_cpp.nvfp4_2d_quantization));
-#endif
       // Launch NVFP4 quantize kernel
       if (nvfp4_use_4over6) {
         if (quant_config_cpp.nvfp4_2d_quantization) {
@@ -364,14 +358,10 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       // Columnwise-only is supported on the optimized path only for 2D scaling; rowwise-only and
       // both-directions keep their existing routing. Columnwise-only 1D and non-bf16 fall back to
       // quantize_transpose_vector_blockwise_fp4.
-#ifdef __HIP_PLATFORM_AMD__
-      bool use_optimized_kernel = false;
-#else
       bool use_optimized_kernel =
           (dtype == DType::kBFloat16) && (rows % 32 == 0) && (cols % 32 == 0) &&
           (output_tensor->has_data() ||
            (output_tensor->has_columnwise_data() && quant_config_cpp.nvfp4_2d_quantization));
-#endif
 
       // Launch NVFP4 quantize kernel
       if (nvfp4_use_4over6) {
@@ -572,26 +562,18 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
       break;
     }
     case NVTE_BLOCK_SCALING_1D: {
-#ifdef __HIP_PLATFORM_AMD__
-      NVTE_ERROR("Grouped FP8 block-scaling quantization is not supported on ROCm.");
-#else
       NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_1D.");
       fp8_blockwise::group_quantize_blockwise_1d(input_tensor, output_tensor, noop_tensor,
                                                  quant_config_cpp.amax_epsilon,
                                                  quant_config_cpp.force_pow_2_scales, stream);
       break;
-#endif
     }
     case NVTE_BLOCK_SCALING_2D: {
-#ifdef __HIP_PLATFORM_AMD__
-      NVTE_ERROR("Grouped FP8 block-scaling quantization is not supported on ROCm.");
-#else
       NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_2D.");
       fp8_blockwise::group_quantize_blockwise_2d(input_tensor, output_tensor, noop_tensor,
                                                  quant_config_cpp.amax_epsilon,
                                                  quant_config_cpp.force_pow_2_scales, stream);
       break;
-#endif
     }
     default:
       NVTE_ERROR("Not implemented scaling mode: " + to_string(scaling_mode) + ".");
@@ -636,9 +618,6 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
     }
     case NVTE_BLOCK_SCALING_1D:
     case NVTE_BLOCK_SCALING_2D: {
-#ifdef __HIP_PLATFORM_AMD__
-      NVTE_ERROR("Grouped FP8 block-scaling quantization is not supported on ROCm.");
-#else
       NVTE_CHECK(!IS_DACT, "IS_DACT is not implemented for grouped FP8 block scaling.");
       // dbias is computed in-kernel and reduced per-expert inside group_quantize_blockwise_{1d,2d}
       // (mirrors MXFP8); those also handle the two-call workspace sizing protocol.
@@ -653,7 +632,6 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
             grad_tensor, output_tensor, noop_tensor, quant_config_cpp.amax_epsilon,
             quant_config_cpp.force_pow_2_scales, stream, dbias_arg, workspace_arg);
       }
-#endif
       break;
     }
     default:

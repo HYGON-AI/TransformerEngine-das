@@ -17,7 +17,7 @@
 
 #include <algorithm>
 
-#include "../cast/nvfp4/core_nvfp4.cuh"
+#include "hadamard_transform_utils.cuh"
 #include "common/common.h"
 #include "common/util/curanddx.hpp"
 #include "common/utils.cuh"
@@ -80,111 +80,11 @@ enum ShapeRepresentation {
 #if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
 constexpr size_t kGraphSafeGroupMaxBlocksPerTensor = 4096;
 
-struct GraphSafeGroupNVFP4Scale {
-  fp8e4m3 decode_scale;
-  float reciprocal;
-};
-
-__device__ __forceinline__ GraphSafeGroupNVFP4Scale graph_safe_group_nvfp4_scale(
-    const float block_amax, const float global_amax) {
-  using transformer_engine::detail::TypeExtrema;
-  constexpr float kFP4MaxInv = 1.0f / TypeExtrema<fp4e2m1>::max;
-  const float global_encode_scale =
-      dispatch::nvfp4::core::compute_global_encode_scaling_factor_FP4(global_amax);
-  const volatile float global_encode_scale_multiplier = global_encode_scale * kFP4MaxInv;
-  const fp8e4m3 decode_scale =
-      static_cast<fp8e4m3>(block_amax * global_encode_scale_multiplier);
-  const float decode_scale_float = static_cast<float>(decode_scale);
-  const volatile float global_decode_scale = 1.0f / global_encode_scale;
-  const volatile float denominator = decode_scale_float * global_decode_scale;
-  const float reciprocal = decode_scale_float == 0.0f ? 0.0f : 1.0f / denominator;
-  return {decode_scale, reciprocal};
-}
-
-__device__ __forceinline__ uint8_t graph_safe_group_float_to_e2m1_stochastic(
-    const float value, const uint32_t random_bits) {
-  union FloatBits {
-    float f;
-    uint32_t u;
-  };
-  const FloatBits bits = {value};
-  if ((bits.u & 0x7fffffffu) > 0x7f800000u) {
-    return 0x7;
-  }
-
-  const bool negative = (bits.u & 0x80000000u) != 0;
-  const float magnitude = fabsf(value);
-  if (magnitude == 0.0f) {
-    return negative ? 0x8 : 0x0;
-  }
-  if (magnitude >= 6.0f) {
-    return static_cast<uint8_t>(0x7 | (negative ? 0x8 : 0x0));
-  }
-
-  constexpr float kValues[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-  uint8_t upper_code = 1;
-  while (upper_code < 7 && magnitude > kValues[upper_code]) {
-    ++upper_code;
-  }
-  const uint8_t lower_code = upper_code - 1;
-  if (magnitude == kValues[lower_code]) {
-    return static_cast<uint8_t>(lower_code | (negative ? 0x8 : 0x0));
-  }
-  if (magnitude == kValues[upper_code]) {
-    return static_cast<uint8_t>(upper_code | (negative ? 0x8 : 0x0));
-  }
-
-  const float probability_upper =
-      (magnitude - kValues[lower_code]) / (kValues[upper_code] - kValues[lower_code]);
-  const float random_value = static_cast<float>(random_bits) * 0x1.0p-32f;
-  const uint8_t magnitude_code = random_value < probability_upper ? upper_code : lower_code;
-  return static_cast<uint8_t>(magnitude_code | (negative ? 0x8 : 0x0));
-}
-
-template <bool kUseStochasticRounding>
-__device__ __forceinline__ uint8_t graph_safe_group_pack_fp4(float first, float second,
-                                                             uint32_t first_random_bits,
-                                                             uint32_t second_random_bits) {
-  if constexpr (kUseStochasticRounding) {
-    return static_cast<uint8_t>(
-        (graph_safe_group_float_to_e2m1_stochastic(second, second_random_bits) << 4) |
-        graph_safe_group_float_to_e2m1_stochastic(first, first_random_bits));
-  } else {
-    return fp4e2m1x2_storage(fp4e2m1x2(make_float2(first, second)));
-  }
-}
-
-__device__ __forceinline__ size_t graph_safe_group_swizzled_scale_offset(
-    const size_t row, const size_t column, const size_t columns) {
-  constexpr size_t kRowsPerBaseBlock = 128;
-  constexpr size_t kRowsPerColumnBlock = 32;
-  constexpr size_t kColumnsPerBlock = 4;
-  const size_t row_block = row / kRowsPerBaseBlock;
-  const size_t row_remainder = row % kRowsPerBaseBlock;
-  const size_t row_quadrant = row_remainder / kRowsPerColumnBlock;
-  const size_t row_in_quadrant = row_remainder % kRowsPerColumnBlock;
-  const size_t column_block = column / kColumnsPerBlock;
-  const size_t column_in_block = column % kColumnsPerBlock;
-  const size_t column_block_count = DIVUP(columns, kColumnsPerBlock);
-  return ((row_block * column_block_count + column_block) * kRowsPerColumnBlock +
-          row_in_quadrant) *
-             16 +
-         row_quadrant * kColumnsPerBlock + column_in_block;
-}
-
-__device__ __forceinline__ bf16 graph_safe_group_float_to_bf16_rne(float value) {
-  union {
-    float f;
-    uint32_t u32;
-  } input = {value};
-  const uint32_t lsb = (input.u32 >> 16) & 1u;
-  const uint32_t rounded = input.u32 + 0x7fffu + lsb;
-  union {
-    uint16_t u16;
-    bf16 value;
-  } output = {static_cast<uint16_t>(rounded >> 16)};
-  return output.value;
-}
+using detail::hadamard::GraphSafeGroupNVFP4Scale;
+using detail::hadamard::float_to_bf16_rne;
+using detail::hadamard::graph_safe_group_nvfp4_scale;
+using detail::hadamard::graph_safe_group_pack_fp4;
+using detail::hadamard::graph_safe_group_swizzled_scale_offset;
 
 #endif  // defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
 
@@ -467,7 +367,7 @@ __global__ void GraphSafeGroupNVFP4ColumnwiseRHTQuantizeKernel(
       sum += static_cast<double>(input_value) * static_cast<double>(hadamard_value);
     }
     const float transformed_value = static_cast<float>(
-        graph_safe_group_float_to_bf16_rne(static_cast<float>(sum)));
+        float_to_bf16_rne(static_cast<float>(sum)));
     transformed_values[thread_id] = transformed_value;
     block_amax[thread_id] = fabsf(transformed_value);
     __syncthreads();
@@ -1677,18 +1577,11 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
                                                      QuantizationConfig &quant_config,
                                                      Tensor &quant_workspace, cudaStream_t stream) {
   NVTE_API_CALL(group_hadamard_transform_cast_fusion_graph_safe);
-#ifdef __HIP_PLATFORM_AMD__
-#if !TE_USE_FP4_FALLBACK
-  NVTE_ERROR("NVFP4 fallback support is disabled on HIP.");
-#endif  // !TE_USE_FP4_FALLBACK
-#endif  // __HIP_PLATFORM_AMD__
 
   using transformer_engine::detail::kMaxTensorsPerKernel;
   using transformer_engine::detail::ShapeRepresentation;
-#ifndef __HIP_PLATFORM_AMD__
   void *input_base_ptr = reinterpret_cast<void *>(input->data.dptr);
   // TODO(zhongbo): add input sanity checks here
-#endif
   bool all_has_row_quant = output->has_data();
   bool all_has_col_quant = output->has_columnwise_data();
 
@@ -1705,9 +1598,7 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
                "Shape of the RNG state should be [2], but got ", rng_state_tensor.data.shape);
     rng_state = reinterpret_cast<const size_t *>(rng_state_tensor.data.dptr);
   }
-#ifndef __HIP_PLATFORM_AMD__
   uint32_t *tile_scheduler_workspace = nullptr;
-#endif
   NVTE_CHECK(quant_workspace.data.dptr != nullptr, "Quantization workspace must be provided.");
   NVTE_CHECK(quant_workspace.data.buffer_size_bytes() >= sizeof(uint32_t),
              "Quantization workspace must be at least 4 bytes.");
@@ -1731,15 +1622,11 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
   NVTE_CHECK(hadamard_matrix_.dtype() == transformer_engine::DType::kBFloat16,
              "Hadamard matrix must be BF16 tensor, but dtype is ",
              to_string(hadamard_matrix_.dtype()), ".");
-#ifndef __HIP_PLATFORM_AMD__
   const SimpleTensor &hadamard_matrix = hadamard_matrix_.data;
-#endif
   NVTE_CHECK((hadamard_matrix_.shape() == Shape{kHadamardDimension, kHadamardDimension}),
              "Hadamard matrix must have shape=", Shape{kHadamardDimension, kHadamardDimension},
              ", but got shape=", hadamard_matrix_.shape(), ".");
-#ifndef __HIP_PLATFORM_AMD__
   const size_t hadamard_dimension = hadamard_matrix.shape[0];
-#endif
 
   const size_t num_tensors = input->num_tensors;
   const size_t first_logical_dim = input->logical_shape.data[0];
@@ -1754,6 +1641,7 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
 
   ShapeRepresentation shape_rep = ShapeRepresentation::VARYING_FIRST_DIM;
 #ifdef __HIP_PLATFORM_AMD__
+#if TE_USE_FP4_FALLBACK
   if (output->all_same_shape()) {
     shape_rep = ShapeRepresentation::SAME_BOTH_DIMS;
   } else {
@@ -1761,20 +1649,7 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
                "Currently we only support const last dimension for graph safe hadamard "
                "transform.");
   }
-#else
-  if (output->all_same_shape()) {
-    shape_rep = ShapeRepresentation::SAME_BOTH_DIMS;
-  } else if (output->all_same_first_dim()) {
-    shape_rep = ShapeRepresentation::VARYING_LAST_DIM;
-  } else if (output->all_same_last_dim()) {
-    shape_rep = ShapeRepresentation::VARYING_FIRST_DIM;
-  } else if (output->varying_both_dims()) {
-    shape_rep = ShapeRepresentation::VARYING_BOTH_DIMS;
-  }
-#endif
 
-#ifdef __HIP_PLATFORM_AMD__
-#if TE_USE_FP4_FALLBACK
   const int64_t *const offsets_ptr =
       reinterpret_cast<const int64_t *>(output->tensor_offsets.dptr);
   if (shape_rep != ShapeRepresentation::SAME_BOTH_DIMS) {
@@ -1826,8 +1701,20 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
     NVTE_ERROR("Invalid kernel configuration (kEnableRHTColQuant=", all_has_col_quant,
                ", kEnableRowQuant=", all_has_row_quant, ").");
   }
-#endif  // TE_USE_FP4_FALLBACK
 #else
+  NVTE_ERROR("NVFP4 fallback support is disabled on HIP.");
+#endif
+#else
+  if (output->all_same_shape()) {
+    shape_rep = ShapeRepresentation::SAME_BOTH_DIMS;
+  } else if (output->all_same_first_dim()) {
+    shape_rep = ShapeRepresentation::VARYING_LAST_DIM;
+  } else if (output->all_same_last_dim()) {
+    shape_rep = ShapeRepresentation::VARYING_FIRST_DIM;
+  } else if (output->varying_both_dims()) {
+    shape_rep = ShapeRepresentation::VARYING_BOTH_DIMS;
+  }
+
   TQA *const rowwise_data_base_ptr = reinterpret_cast<TQA *>(output->data.dptr);
   TSFA *const rowwise_scale_inv_base_ptr = reinterpret_cast<TSFA *>(output->scale_inv.dptr);
   TQA *const colwise_data_base_ptr = reinterpret_cast<TQA *>(output->columnwise_data.dptr);

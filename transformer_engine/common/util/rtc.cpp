@@ -143,11 +143,13 @@ void Kernel::set_function_cache_config(int device_id, CUfunc_cache cache_config)
   NVTE_CALL_CHECK_CUDA_DRIVER(cuFuncSetCacheConfig, get_function(device_id), cache_config);
 }
 
-#ifndef USE_ROCM
-void Kernel::set_function_attribute(int device_id, CUfunction_attribute attr, int value) {
+void Kernel::set_function_attribute(int device_id, FunctionAttribute attr, int value) {
+#ifdef USE_ROCM
+  NVTE_CALL_CHECK_CUDA_DRIVER(hipDrvFuncSetAttribute, get_function(device_id), attr, value);
+#else
   NVTE_CALL_CHECK_CUDA_DRIVER(cuFuncSetAttribute, get_function(device_id), attr, value);
-}
 #endif
+}
 
 int Kernel::occupancy_max_active_blocks_per_sm(int device_id, int block_size,
                                                std::size_t dynamic_smem_bytes) {
@@ -197,8 +199,8 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
     opts.push_back(concat_strings("--gpu-architecture=sm_", compile_sm_arch));
   }
   opts.push_back(concat_strings("-I", cuda::include_directory(true)));
-  opts.insert(opts.end(), extra_options.begin(), extra_options.end());
 #endif //USE_ROCM
+  opts.insert(opts.end(), extra_options.begin(), extra_options.end());
   std::vector<const char*> opts_ptrs;
   for (const auto& opt : opts) {
     opts_ptrs.push_back(opt.c_str());
@@ -319,16 +321,14 @@ void KernelManager::set_cache_config(const std::string& kernel_label, CUfunc_cac
   kernel_cache_.at(key).set_function_cache_config(device_id, cache_config);
 }
 
-#ifndef USE_ROCM
 void KernelManager::set_function_attribute(const std::string& kernel_label,
-                                           CUfunction_attribute attr, int value) {
+                                           FunctionAttribute attr, int value) {
   const int device_id = cuda::current_device();
   const auto key = get_kernel_cache_key(kernel_label, device_id);
   std::shared_lock<std::shared_mutex> lock_guard_(lock_);
   NVTE_CHECK(kernel_cache_.count(key) > 0, "Attempted to configure RTC kernel before compilation");
   kernel_cache_.at(key).set_function_attribute(device_id, attr, value);
 }
-#endif
 
 int KernelManager::occupancy_max_active_blocks_per_sm(const std::string& kernel_label,
                                                       int block_size,

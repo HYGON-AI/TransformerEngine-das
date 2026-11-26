@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 from __future__ import annotations
 
@@ -11,6 +13,7 @@ import pathlib
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from typing import Optional
 
@@ -98,6 +101,10 @@ class TestLoadCheckpoint:
     @staticmethod
     def _save_checkpoint(name: str, checkpoint_dir: Optional[pathlib.Path] = None) -> None:
         """Save a module's checkpoint file"""
+
+        if (IS_HIP_EXTENSION and not mxfp8_available and name in ("linear.mxfp8", "ops_linear.mxfp8")):
+            print(f"Skipping checkpoint for {name} ({reason_for_no_mxfp8})")
+            return
 
         # Path to save checkpoint
         if checkpoint_dir is None:

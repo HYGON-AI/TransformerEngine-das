@@ -2,6 +2,9 @@
 #
 # See LICENSE for license information.
 #
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import functools
@@ -13,6 +16,7 @@ from string import Template
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import nvdlfw_inspect.api as debug_api
 import transformer_engine.debug
@@ -217,6 +221,15 @@ def _init_debug(config_name, log_dir, feature_dirs):
     )
 
 
+def _run_with_hipblaslt_algo1(_rank, test_name, feature_dirs, test_args):
+    # Isolate the algorithm cache as well as the environment from other tests.
+    os.environ["TE_HIPBLASLT_ALGO_SELECTION"] = "1"
+    os.environ["TE_HIPBLASLT_TUNING_RUN_COUNT"] = "0"
+    os.environ.pop("TE_HIPBLASLT_ALGO_LOAD", None)
+    os.environ.pop("TE_HIPBLASLT_ALGO_SAVE", None)
+    globals()[test_name](feature_dirs, *test_args)
+
+
 def create_config_file(func):
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
@@ -313,6 +326,13 @@ def test_logging_zero_numel_tensor(feature_dirs):
 def test_disable_fp8_gemms(feature_dirs, fprop_fp8, dgrad_fp8, wgrad_fp8):
     if not fp8_available:
         pytest.skip(reason_for_no_fp8)
+    if IS_HIP_EXTENSION and not fprop_fp8:
+        torch.multiprocessing.spawn(
+            _run_with_hipblaslt_algo1,
+            args=("run_disable_fp8_gemms", feature_dirs, (fprop_fp8, dgrad_fp8, wgrad_fp8)),
+            nprocs=1,
+        )
+        return
     run_disable_fp8_gemms(feature_dirs, fprop_fp8, dgrad_fp8, wgrad_fp8)
 
 
@@ -354,6 +374,13 @@ def run_disable_fp8_gemms(feature_dirs, fprop_fp8, dgrad_fp8, wgrad_fp8, **kwarg
 def test_disable_fp8_layer(feature_dirs):
     if not fp8_available:
         pytest.skip(reason_for_no_fp8)
+    if IS_HIP_EXTENSION:
+        torch.multiprocessing.spawn(
+            _run_with_hipblaslt_algo1,
+            args=("run_disable_fp8_layer", feature_dirs, ()),
+            nprocs=1,
+        )
+        return
     run_disable_fp8_layer(feature_dirs)
 
 
@@ -666,6 +693,17 @@ def test_fake_quant_fp8(
 ):
     if not fp8_available:
         pytest.skip(reason_for_no_fp8)
+    if IS_HIP_EXTENSION and (fprop_inp is not None or fprop_weight is not None):
+        torch.multiprocessing.spawn(
+            _run_with_hipblaslt_algo1,
+            args=(
+                "run_fake_quant_fp8",
+                feature_dirs,
+                (fprop_inp, fprop_weight, dgrad_weight, dgrad_grad, wgrad_input, wgrad_grad),
+            ),
+            nprocs=1,
+        )
+        return
     run_fake_quant_fp8(
         feature_dirs, fprop_inp, fprop_weight, dgrad_weight, dgrad_grad, wgrad_input, wgrad_grad
     )

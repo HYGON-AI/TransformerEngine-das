@@ -3,6 +3,9 @@
  *
  * See LICENSE for license information.
  *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
  * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
@@ -16,6 +19,8 @@
 #ifdef __HIP_PLATFORM_AMD__
 #include <hip/hip_runtime.h>
 #include <hip/hip_runtime_api.h>
+#include "../../hadamard_transform/hadamard_transform_utils.cuh"
+#include "../../util/curanddx.hpp"
 #else
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -39,7 +44,7 @@ using namespace quantization_and_transposition_SF;
 using namespace core;
 using namespace ptx;
 
-#if FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
+#if FP4_TYPE_SUPPORTED
 
 constexpr int kMaxTensorsPerKernel = 64;  // Args must be <4 KB, expand 64 if needed
 struct MultiAmaxCastTransposeFusionArgs {
@@ -173,6 +178,73 @@ constexpr size_t TOTAL_BANKS_WIDTH = (32 * 4 * 8) / 4;  // 256
 // Number of threads (rowwise scaling) that span 32 banks (4-byte banks) of shared memory
 constexpr size_t THREADS_PER_BANK = TOTAL_BANKS_WIDTH / SCALE_DIM;  // 8 = 128 / 16
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+template <bool kEnableStochasticRounding>
+__launch_bounds__(THREADS_NUM) __global__ void group_quantize_nvfp4_kernel_hip(
+    const bf16 *input, uint8_t *output, const float *noop, size_t rows, size_t cols,
+    size_t scale_stride, const size_t *rng_state, MultiAmaxCastTransposeFusionArgs args) {
+  if (noop != nullptr && noop[0] == 1.0f) {
+    return;
+  }
+  const size_t row_base = blockIdx.y * CHUNK_DIM_Y + threadIdx.x / THREADS_X_ROWWISE;
+  const size_t tile_col =
+      blockIdx.x * CHUNK_DIM_X + (threadIdx.x % THREADS_X_ROWWISE) * SCALE_DIM;
+  if (tile_col >= cols) {
+    return;
+  }
+
+  transformer_engine::curanddx::detail::philox4x32_native_state<
+      NVTE_BUILD_NUM_PHILOX_ROUNDS> rng;
+  if constexpr (kEnableStochasticRounding) {
+    const size_t sequence =
+        threadIdx.x + blockIdx.x * THREADS_NUM + blockIdx.y * gridDim.x * THREADS_NUM;
+    rng.init(rng_state != nullptr ? rng_state[0] : 0, sequence,
+             rng_state != nullptr ? rng_state[1] : 0);
+  }
+
+  // Match NV's 16 row lanes and 8 horizontal scaling blocks per row.
+  for (size_t it = 0; it < CHUNK_DIM_Y / THREADS_Y_ROWWISE; ++it) {
+    const size_t row = row_base + it * THREADS_Y_ROWWISE;
+    if (row >= rows) {
+      break;
+    }
+    // A 128-row tile may contain multiple splits, each with its own amax and scale padding.
+    const int tensor_id = GetTensorId(&args, static_cast<int>(row));
+    const size_t local_row = row - args.split_sections_range[tensor_id];
+    const size_t input_offset = row * cols + tile_col;
+    float values[SCALE_DIM];
+    float block_amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < SCALE_DIM; ++k) {
+      values[k] = static_cast<float>(input[input_offset + k]);
+      block_amax = fmaxf(block_amax, fabsf(values[k]));
+    }
+    const auto scale = transformer_engine::detail::hadamard::compute_nvfp4_block_scale_hip(
+        block_amax, reinterpret_cast<const float *>(args.rowwise_amax_list[tensor_id]));
+    const size_t scale_index = local_row * scale_stride + tile_col / SCALE_DIM;
+    reinterpret_cast<fp8e4m3 *>(args.output_rowwise_scale_inv_list[tensor_id])[scale_index] =
+        scale.decode_scale;
+
+#pragma unroll
+    for (int k = 0; k < SCALE_DIM; k += 4) {
+      uint4 random = {0, 0, 0, 0};
+      if constexpr (kEnableStochasticRounding) {
+        random = rng.generate4();
+      }
+      const auto packed01 =
+          transformer_engine::detail::hadamard::pack_fp4e2m1x2_hip<kEnableStochasticRounding>(
+              values[k] * scale.scale_reciprocal, values[k + 1] * scale.scale_reciprocal,
+              random.x, random.y);
+      const auto packed23 =
+          transformer_engine::detail::hadamard::pack_fp4e2m1x2_hip<kEnableStochasticRounding>(
+              values[k + 2] * scale.scale_reciprocal, values[k + 3] * scale.scale_reciprocal,
+              random.z, random.w);
+      output[(input_offset + k) / 2] = fp4e2m1x2_storage(packed01);
+      output[(input_offset + k) / 2 + 1] = fp4e2m1x2_storage(packed23);
+    }
+  }
+}
+#else
 template <bool COMPUTE_ACTIVATIONS, typename ParamOP, float (*OP)(float, const ParamOP &),
           typename IType, bool USE_STOCHASTIC_ROUNDING, bool RETURN_TRANSPOSE>
 __global__ void __launch_bounds__(THREADS_NUM)
@@ -738,8 +810,8 @@ __global__ void __launch_bounds__(THREADS_NUM)
   NVTE_DEVICE_ERROR("sm_100 or higher is required.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
-
-#endif  // FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
+#endif  // defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+#endif  // FP4_TYPE_SUPPORTED
 }  // namespace group_quantize_transpose_kernel
 
 template <bool use_2d_quantization>
@@ -747,7 +819,7 @@ void group_quantize_transpose(const Tensor &input, const Tensor *noop,
                               std::vector<Tensor *> &output_list, const size_t *split_sections,
                               size_t num_tensors, const QuantizationConfig *quant_config,
                               cudaStream_t stream) {
-#if FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
+#if FP4_TYPE_SUPPORTED
   using namespace group_quantize_transpose_kernel;
   using namespace ptx;
   bool use_stochastic_rounding = quant_config ? quant_config->stochastic_rounding : false;
@@ -844,6 +916,26 @@ void group_quantize_transpose(const Tensor &input, const Tensor *noop,
     rng_state = reinterpret_cast<const size_t *>(rng_state_te_tensor.data.dptr);
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+#if TE_USE_FP4_FALLBACK
+  NVTE_CHECK(!use_2d_quantization, "2D quantization is not supported for group quantize transpose.");
+  NVTE_CHECK(input.dtype() == DType::kBFloat16, "Grouped NVFP4 quantization requires BF16 input.");
+  NVTE_CHECK(static_cast<size_t>(kernel_args.split_sections_range[kernel_args.num_tensors]) == rows,
+             "Sum of split_sections must match the input row count.");
+  if (rows == 0 || cols == 0) {
+    return;
+  }
+  TRANSFORMER_ENGINE_SWITCH_CONDITION(use_stochastic_rounding, USE_STOCHASTIC_ROUNDING, {
+    group_quantize_nvfp4_kernel_hip<USE_STOCHASTIC_ROUNDING><<<grid, block_size, 0, stream>>>(
+        reinterpret_cast<const bf16 *>(input.data.dptr),
+        reinterpret_cast<uint8_t *>(output_contiguous.dptr), noop_ptr, rows, cols, scale_stride,
+        rng_state, kernel_args);
+  });
+  NVTE_CHECK_CUDA(cudaGetLastError());
+#else
+  NVTE_ERROR("NVFP4 group quantize transpose requires TE_USE_FP4_FALLBACK on HIP.");
+#endif
+#else
   using IType = bf16;
 
   alignas(64) CUtensorMap tensor_map_input{};
@@ -896,11 +988,10 @@ void group_quantize_transpose(const Tensor &input, const Tensor *noop,
                                                           scale_stride, rng_state, kernel_args);
         NVTE_CHECK_CUDA(cudaGetLastError());
       }););
-#elif defined(__HIP_PLATFORM_AMD__)
-  NVTE_ERROR("NVFP4 group quantize transpose is not supported on HIP.");
+#endif  // __HIP_PLATFORM_AMD__
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
-#endif  // FP4_TYPE_SUPPORTED && !defined(__HIP_PLATFORM_AMD__)
+#endif  // FP4_TYPE_SUPPORTED
 }
 
 }  // namespace nvfp4

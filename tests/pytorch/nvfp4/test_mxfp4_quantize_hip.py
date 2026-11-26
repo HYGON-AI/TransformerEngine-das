@@ -13,11 +13,11 @@ import torch
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 from transformer_engine.pytorch import NVFP4Quantizer
-from transformer_engine.pytorch.custom_recipes.quantization_ref_nvfp4 import (
+from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import (
     NVFP4QuantizerRef,
     cast_from_fp4x2,
 )
-from transformer_engine.pytorch.custom_recipes import utils
+from transformer_engine.pytorch.custom_recipes import reference_utils
 
 
 pytestmark = pytest.mark.skipif(
@@ -164,7 +164,7 @@ def check_mxfp4_rowwise_versus_reference(
     sx = x_nvfp4_sut._rowwise_scale_inv
 
     ref_quantizer = NVFP4QuantizerRef(
-        dtype=utils.Fp4Formats.E2M1,
+        dtype=reference_utils.Fp4Formats.E2M1,
         rowwise=True,
         columnwise=False,
         pow_2_scales=True,
@@ -228,7 +228,7 @@ def check_mxfp4_quantize_transpose_versus_reference(
     sx_t = x_nvfp4_sut._columnwise_scale_inv
 
     ref_quantizer = NVFP4QuantizerRef(
-        dtype=utils.Fp4Formats.E2M1,
+        dtype=reference_utils.Fp4Formats.E2M1,
         rowwise=True,
         columnwise=True,
         pow_2_scales=True,
@@ -299,7 +299,7 @@ def check_mxfp4_columnwise_dequantize_versus_reference(
     sx_t = x_nvfp4_sut._columnwise_scale_inv
 
     ref_quantizer = NVFP4QuantizerRef(
-        dtype=utils.Fp4Formats.E2M1,
+        dtype=reference_utils.Fp4Formats.E2M1,
         rowwise=False,
         columnwise=True,
         pow_2_scales=True,

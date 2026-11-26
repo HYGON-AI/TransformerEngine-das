@@ -112,8 +112,8 @@ def reset_global_fp8_state():
         ("2.8.3", True),
         ("2.8.3+local_version", True),
         ("2.8.3.post1", True),
-        ("2.8.4", False),
-        ("2.8.4+local_version", False),
+        ("2.8.4", True if IS_HIP_EXTENSION else False),
+        ("2.8.4+local_version", True if IS_HIP_EXTENSION else False),
         ("2.9.0", False),
     ),
 )
@@ -133,7 +133,7 @@ def test_flash_attention_supported_version_message():
         _get_supported_versions(
             FlashAttentionUtils.version_required, FlashAttentionUtils.max_version
         )
-        == ">= 2.1.1, < 2.8.4"
+        == f">= 2.1.1, < {'2.9.0' if IS_HIP_EXTENSION else '2.8.4'}"
     )
 
 

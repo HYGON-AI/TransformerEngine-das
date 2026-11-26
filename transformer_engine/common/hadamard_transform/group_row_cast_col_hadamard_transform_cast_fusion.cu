@@ -3,20 +3,26 @@
  *
  * See LICENSE for license information.
  *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
  * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifdef __HIP_PLATFORM_AMD__
+#include "common/common.h"
+#include "hadamard_transform_utils.cuh"
+#include "common/util/cuda_runtime.h"
+#include "common/util/curanddx.hpp"
 #include <transformer_engine/hadamard_transform.h>
-
-#include "../util/logging.h"
-
-#ifndef __HIP_PLATFORM_AMD__
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 #include <cutlass/arch/barrier.h>
+#include <transformer_engine/hadamard_transform.h>
 
 #include <cuda/barrier>
 #include <cute/tensor.hpp>
@@ -45,15 +51,16 @@
 #include "cutlass/util/print_error.hpp"
 #endif
 
-#ifndef __HIP_PLATFORM_AMD__
 namespace transformer_engine {
 namespace detail {
 namespace {
 
+#ifndef __HIP_PLATFORM_AMD__
 using namespace cute;
 
 using cute::Shape;   // Avoid conflict with transformer_engine::Shape
 using cute::Tensor;  // Avoid conflict with transformer_engine::Tensor
+#endif
 
 constexpr int kMaxTensorsPerKernel = 64;
 
@@ -89,6 +96,157 @@ __device__ __forceinline__ int GetGroupIdx(MultiAmaxHadamardCastFusionArgs *kern
   return group_idx;
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+template <class ElementA, class ElementB, int TileRows, int TileCols>
+struct SharedStorage {
+  alignas(16) ElementA input[TileRows][TileCols];
+  alignas(16) ElementB hadamard[TileRows][TileRows];
+  alignas(16) float rht_output[TileRows][TileCols];
+  alignas(16) float rowwise_scale_reciprocal[TileRows];
+  alignas(16) float columnwise_scale_reciprocal[TileCols];
+};
+
+using hadamard::compute_nvfp4_block_scale_hip;
+using hadamard::float_to_bf16_rne;
+using hadamard::nvfp4_scale_index_hip;
+using hadamard::pack_fp4e2m1x2_hip;
+
+template <int SFVecSize, int RhtTensorSize, int ThreadsPerBlock,
+          bool kEnableStochasticRounding, bool kEnableRHTColQuant, bool kEnableRowQuant,
+          bool kEnableSwizzleSFOutput, class TA, class TB, class TQA, class TSFA,
+          class TD, class TSFD, bool kUseFastMath>
+__launch_bounds__(ThreadsPerBlock) __global__ void group_row_col_rht_gemm_device(
+    int hidden_size, int packed_sequence_length, const TA *A, const TB *B, TQA *QA, TSFA *SFA,
+    MultiAmaxHadamardCastFusionArgs args, const size_t *rng_state) {
+  constexpr int kThreadsPerTile = SFVecSize * RhtTensorSize;
+  constexpr int kTilesPerBlock = ThreadsPerBlock / kThreadsPerTile;
+  static_assert(sizeof(TQA) == 1 && sizeof(TD) == 1, "FP4 storage must use one-byte containers.");
+  static_assert(sizeof(TSFA) == 1 && sizeof(TSFD) == 1, "NVFP4 scales must use one byte.");
+  static_assert(kEnableRowQuant || kEnableRHTColQuant, "At least one output is required.");
+
+  const int tile_id = threadIdx.x / kThreadsPerTile;
+  const int tile_x = blockIdx.x * kTilesPerBlock + tile_id;
+  const int tile_row = blockIdx.y * RhtTensorSize;
+  const int tile_col = tile_x * SFVecSize;
+  if (tile_row >= packed_sequence_length || args.num_tensors == 0) {
+    return;
+  }
+
+  const int x = threadIdx.x % SFVecSize;
+  const int y = (threadIdx.x % kThreadsPerTile) / SFVecSize;
+  const int row = tile_row + y;
+  const int col = tile_col + x;
+  const int group_idx = GetGroupIdx(&args, tile_row);
+  const int group_rows = args.split_sections[group_idx];
+  const int local_tile_row = tile_row - args.split_sections_range[group_idx];
+
+  extern __shared__ __align__(16) unsigned char shared_storage_bytes[];
+  auto &storage = reinterpret_cast<SharedStorage<TA, TB, RhtTensorSize, SFVecSize> *>(
+      shared_storage_bytes)[tile_id];
+  storage.input[y][x] = row < packed_sequence_length && col < hidden_size
+                            ? A[static_cast<size_t>(row) * hidden_size + col]
+                            : static_cast<TA>(0.0f);
+  if constexpr (kEnableRHTColQuant) {
+    storage.hadamard[y][x] = B[y * RhtTensorSize + x];
+  }
+  __syncthreads();
+
+  if constexpr (kEnableRHTColQuant) {
+    double sum = 0.0;
+#pragma unroll
+    for (int k = 0; k < RhtTensorSize; ++k) {
+      sum += static_cast<double>(static_cast<float>(storage.input[k][x])) *
+             static_cast<double>(static_cast<float>(storage.hadamard[k][y]));
+    }
+    const float transformed = static_cast<float>(sum);
+    if constexpr (kUseFastMath) {
+      storage.rht_output[y][x] = transformed;
+    } else {
+      // Match the BF16 intermediate produced by the unfused RHT path.
+      storage.rht_output[y][x] = static_cast<float>(float_to_bf16_rne(transformed));
+    }
+  }
+  __syncthreads();
+
+  if constexpr (kEnableRowQuant) {
+    if (x == 0 && row < packed_sequence_length && tile_col < hidden_size) {
+      float block_amax = 0.0f;
+#pragma unroll
+      for (int k = 0; k < SFVecSize; ++k) {
+        block_amax = fmaxf(block_amax, fabsf(static_cast<float>(storage.input[y][k])));
+      }
+      const auto block_scale = compute_nvfp4_block_scale_hip(
+          block_amax, reinterpret_cast<const float *>(args.global_a_amax_list[group_idx]));
+      storage.rowwise_scale_reciprocal[y] = block_scale.scale_reciprocal;
+      const size_t scale_index =
+          nvfp4_scale_index_hip<kEnableSwizzleSFOutput>(row, tile_x, hidden_size / SFVecSize);
+      SFA[scale_index] = block_scale.decode_scale;
+    }
+  }
+  if constexpr (kEnableRHTColQuant) {
+    if (y == 0 && col < hidden_size) {
+      float block_amax = 0.0f;
+#pragma unroll
+      for (int k = 0; k < RhtTensorSize; ++k) {
+        block_amax = fmaxf(block_amax, fabsf(storage.rht_output[k][x]));
+      }
+      const auto block_scale = compute_nvfp4_block_scale_hip(
+          block_amax, reinterpret_cast<const float *>(args.global_d_amax_list[group_idx]));
+      storage.columnwise_scale_reciprocal[x] = block_scale.scale_reciprocal;
+      const size_t scale_index = nvfp4_scale_index_hip<kEnableSwizzleSFOutput>(
+          col, local_tile_row / RhtTensorSize, group_rows / RhtTensorSize);
+      reinterpret_cast<TSFD *>(args.output_colwise_scale_inv_list[group_idx])[scale_index] =
+          block_scale.decode_scale;
+    }
+  }
+  __syncthreads();
+
+  // Keep each logical tile's RNG sequence unchanged when two tiles share one block.
+  const size_t tiles_in_x = DIVUP(hidden_size, SFVecSize);
+  const size_t thread_sequence =
+      (static_cast<size_t>(blockIdx.y) * tiles_in_x + tile_x) * kThreadsPerTile +
+      y * SFVecSize + x;
+  if constexpr (kEnableRowQuant) {
+    if (x < SFVecSize / 2 && row < packed_sequence_length && tile_col < hidden_size) {
+      uint4 random = {0, 0, 0, 0};
+      if constexpr (kEnableStochasticRounding) {
+        transformer_engine::curanddx::detail::philox4x32_native_state<
+            NVTE_BUILD_NUM_PHILOX_ROUNDS> rng;
+        rng.init(rng_state[0], thread_sequence, rng_state[1]);
+        random = rng.generate4();
+      }
+      const float scale = storage.rowwise_scale_reciprocal[y];
+      const auto packed = pack_fp4e2m1x2_hip<kEnableStochasticRounding>(
+          static_cast<float>(storage.input[y][2 * x]) * scale,
+          static_cast<float>(storage.input[y][2 * x + 1]) * scale, random.x, random.y);
+      const size_t output_index =
+          (static_cast<size_t>(row) * hidden_size + tile_col + 2 * x) / 2;
+      reinterpret_cast<uint8_t *>(QA)[output_index] = fp4e2m1x2_storage(packed);
+    }
+  }
+  if constexpr (kEnableRHTColQuant) {
+    if (y < RhtTensorSize / 2 && col < hidden_size) {
+      uint4 random = {0, 0, 0, 0};
+      if constexpr (kEnableStochasticRounding) {
+        const size_t columnwise_sequence =
+            thread_sequence + tiles_in_x * gridDim.y * kThreadsPerTile;
+        transformer_engine::curanddx::detail::philox4x32_native_state<
+            NVTE_BUILD_NUM_PHILOX_ROUNDS> rng;
+        rng.init(rng_state[0], columnwise_sequence, rng_state[1]);
+        random = rng.generate4();
+      }
+      const float scale = storage.columnwise_scale_reciprocal[x];
+      const auto packed = pack_fp4e2m1x2_hip<kEnableStochasticRounding>(
+          storage.rht_output[2 * y][x] * scale, storage.rht_output[2 * y + 1][x] * scale,
+          random.x, random.y);
+      const size_t output_index =
+          (static_cast<size_t>(col) * group_rows + local_tile_row + 2 * y) / 2;
+      reinterpret_cast<uint8_t *>(args.output_colwise_list[group_idx])[output_index] =
+          fp4e2m1x2_storage(packed);
+    }
+  }
+}
+#else
 CUTLASS_DEVICE
 cutlass::Array<cutlass::float_e2m1_t, 8> StochasticNumericConverterBase(
     cutlass::Array<float, 8> const &input, cutlass::Array<uint32_t, 2> const &rbits) {
@@ -1104,6 +1262,7 @@ __launch_bounds__(512, 1) __global__ static void group_row_col_rht_gemm_device(
     }
   }  // sm100 compile guard end
 }  // NOLINT(readability/fn_size)
+#endif
 
 template <bool kEnableStochasticRounding, bool kEnableRHTColQuant, bool kEnableRowQuant,
           bool kEnableSwizzleSFOutput, class TA, class TB, class TQA, class TSFA, class TD = TQA,
@@ -1114,9 +1273,19 @@ void group_row_col_rht_gemm_ntt_w_sfc(int packed_sequence_length, int hidden_siz
                                       const size_t *rng_state, uint32_t *tile_scheduler_workspace,
                                       uint32_t sm_count, cudaStream_t stream,
                                       int k_tile_size = 1024) {
+#ifndef __HIP_PLATFORM_AMD__
   using namespace cute;
+#endif
   static int constexpr SFVecSize = 16;
   static int constexpr RhtTensorSize = 16;
+#ifdef __HIP_PLATFORM_AMD__
+  static int constexpr ThreadsPerBlock = 512;
+  static int constexpr TilesPerBlock = ThreadsPerBlock / (SFVecSize * RhtTensorSize);
+  const int M = hidden_size;
+  const int N = packed_sequence_length;
+  dim3 dimBlock(ThreadsPerBlock);
+  dim3 dimGrid(DIVUP(M, TilesPerBlock * SFVecSize), DIVUP(N, RhtTensorSize));
+#else
 
   static_assert(RhtTensorSize == 16, "RhtTensorSize must be 16");
   using LinearSFALayout = decltype(make_layout(make_shape(make_shape(Int<SFVecSize>{}, 0), 0),
@@ -1266,7 +1435,19 @@ void group_row_col_rht_gemm_ntt_w_sfc(int packed_sequence_length, int hidden_siz
   dim3 dimBlock(512);
   dim3 dimCluster(size<0>(cluster_shape), size<1>(cluster_shape), size<2>(cluster_shape));
   dim3 dimGrid(sm_count, 1, 1);
+#endif
 
+#ifdef __HIP_PLATFORM_AMD__
+  int smem_size = sizeof(SharedStorage<TA, TB, RhtTensorSize, SFVecSize>) * TilesPerBlock;
+  if (M == 0 || N == 0 || args.num_tensors == 0) {
+    return;
+  }
+  group_row_col_rht_gemm_device<SFVecSize, RhtTensorSize, ThreadsPerBlock,
+                                kEnableStochasticRounding, kEnableRHTColQuant, kEnableRowQuant,
+                                kEnableSwizzleSFOutput, TA, TB, TQA, TSFA, TD, TSFD, kUseFastMath>
+      <<<dimGrid, dimBlock, smem_size, stream>>>(M, N, A, B, QA, SFA, args, rng_state);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+#else
   int smem_size = sizeof(
       SharedStorage<TA, TB, decltype(sA), decltype(sB), ClusterShape, AccumulatorPipelineStageCount,
                     EpilogueUnrollFactor, SchedulerPipelineStageCount>);
@@ -1294,6 +1475,7 @@ void group_row_col_rht_gemm_ntt_w_sfc(int packed_sequence_length, int hidden_siz
       tile_scheduler_workspace, mma, rng_state);
   NVTE_CHECK_CUDA(cudaGetLastError());
   NVTE_CHECK(status == cutlass::Status::kSuccess, "Kernel launch failed.");
+#endif
 }
 
 }  // namespace
@@ -1305,6 +1487,9 @@ void group_hadamard_transform_cast_fusion(const Tensor &input_, std::vector<Tens
                                           QuantizationConfig &quant_config, Tensor &quant_workspace,
                                           cudaStream_t stream) {
   NVTE_API_CALL(group_hadamard_transform_cast_fusion);
+#if defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
+  NVTE_ERROR("Grouped row/column RHT cast fusion requires the HIP FP4 fallback.");
+#else
 
   using transformer_engine::detail::kMaxTensorsPerKernel;
   using transformer_engine::detail::MultiAmaxHadamardCastFusionArgs;
@@ -1391,10 +1576,17 @@ void group_hadamard_transform_cast_fusion(const Tensor &input_, std::vector<Tens
   tile_scheduler_workspace = reinterpret_cast<uint32_t *>(quant_workspace.data.dptr);
 
   // Template arguments
+#ifdef __HIP_PLATFORM_AMD__
+  using TA = bf16;
+  using TB = bf16;
+  using TD = fp4e2m1;
+  using TSFD = fp8e4m3;
+#else
   using TA = cute::bfloat16_t;
   using TB = cute::bfloat16_t;
   using TD = cutlass::float_e2m1_t;
   using TSFD = cutlass::float_ue4m3_t;
+#endif
   using TQA = TD;
   using TSFA = TSFD;
 
@@ -1473,11 +1665,10 @@ void group_hadamard_transform_cast_fusion(const Tensor &input_, std::vector<Tens
                       }
 
                   );););););
+#endif
 }
 
 }  // namespace transformer_engine
-
-#endif  // !__HIP_PLATFORM_AMD__
 
 void nvte_group_hadamard_transform_cast_fusion(const NVTETensor input, NVTETensor *outputs,
                                                const NVTETensor hadamard_matrix,
@@ -1485,9 +1676,6 @@ void nvte_group_hadamard_transform_cast_fusion(const NVTETensor input, NVTETenso
                                                const size_t num_tensors,
                                                const NVTEQuantizationConfig quant_config,
                                                NVTETensor quant_workspace, cudaStream_t stream) {
-#ifdef __HIP_PLATFORM_AMD__
-  NVTE_ERROR("nvte_group_hadamard_transform_cast_fusion is not supported on ROCm.");
-#else
   NVTE_API_CALL(nvte_group_hadamard_transform_cast_fusion);
   using namespace transformer_engine;
   NVTE_CHECK(num_tensors > 0, "Number of tensors should be greater than 0.");
@@ -1509,5 +1697,4 @@ void nvte_group_hadamard_transform_cast_fusion(const NVTETensor input, NVTETenso
   group_hadamard_transform_cast_fusion(*input_tensor, output_list, split_sections, num_tensors,
                                        *convertNVTETensorCheck(hadamard_matrix), quant_config_cpp,
                                        *quant_workspace_tensor, stream);
-#endif
 }

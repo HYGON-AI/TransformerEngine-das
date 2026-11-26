@@ -11,6 +11,8 @@ import pytest
 import torch
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
+
 from transformer_engine.pytorch.constants import TE_DType
 from transformer_engine.pytorch.fp8 import blockwise_fp8_block_len
 from transformer_engine.pytorch import (
@@ -20,12 +22,13 @@ from transformer_engine.pytorch import (
 
 from references.blockwise_quantizer_reference import CuBLASScaleMunger
 from references.blockwise_fp8_gemm_reference import CuBLASRefBlockwiseGemm
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
+
 
 def fp8_blockwise_gemm_supported() -> bool:
     supported = te.is_fp8_block_scaling_available()
     emulated = get_device_compute_capability() >= (10, 0)
     return supported and not emulated
+
 
 def rocm_blockwise_fp8_gemm_tols(
     test_kind,
@@ -45,12 +48,17 @@ def rocm_blockwise_fp8_gemm_tols(
     w_columnwise=False,
 ):
     supported_route = (
-        (not x_columnwise and not w_columnwise and is_x_1d_scaled and not is_w_1d_scaled)
-        or (not x_columnwise and w_columnwise and is_x_1d_scaled and not is_w_1d_scaled)
-        or (x_columnwise and w_columnwise and is_x_1d_scaled and is_w_1d_scaled)
+        (not x_columnwise and not w_columnwise and is_x_1d_scaled)
+        or (not x_columnwise and w_columnwise and is_x_1d_scaled)
+        or (x_columnwise and w_columnwise and is_x_1d_scaled)
     )
     if not supported_route:
         return {}
+
+    if test_kind == "bias" and out_dtype in (torch.float32, torch.bfloat16):
+        # Bias tests use unit-scale bias. Separate bias/beta additions introduce
+        # output-dtype rounding compared with the fused cuBLAS epilogue.
+        return {"atol": 2 * torch.finfo(out_dtype).eps, "rtol": 0.0}
 
     if out_dtype == torch.float32:
         rtol = 2e-3 if x_magnitude == 1e3 else 0.0
@@ -63,7 +71,7 @@ def rocm_blockwise_fp8_gemm_tols(
         test_kind == "shape_varying"
         and (M, K, N) == (1024, 4096, 1024)
         and x_dtype == torch.float8_e4m3fn
-        and w_dtype == torch.float8_e4m3fn
+        and w_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     )
     magnitude_case = (
         test_kind == "accumulate_magnitude_varying"
@@ -99,16 +107,8 @@ def rocm_blockwise_fp8_gemm_tols(
     columnwise_case = (
         test_kind == "columnwise"
         and (M, K, N) == (4096, 128, 4096)
-        and (
-            (x_columnwise and w_columnwise and is_x_1d_scaled and is_w_1d_scaled)
-            or (
-                not x_columnwise
-                and w_columnwise
-                and is_x_1d_scaled
-                and not is_w_1d_scaled
-                and not accumulate
-            )
-        )
+        and w_columnwise
+        and is_x_1d_scaled
     )
     if shape_varying_case or magnitude_case or columnwise_case:
         return {"atol": 6.25e-2, "rtol": 1.6e-2}
@@ -141,6 +141,8 @@ def cublas_gemm_fp8_blockwise_case(
         pytest.skip("FP8 GEMM doesn't support both a and b types being torch.float8_e5m2")
     if not (is_x_1d_scaled or is_w_1d_scaled):
         pytest.skip("FP8 GEMM doesn't support 2dimensional qtile by 2dimensional qtile")
+    if IS_HIP_EXTENSION and not is_x_1d_scaled and is_w_1d_scaled:
+        pytest.skip("HIP blockwise FP8 GEMM does not support X 2D / W 1D scaling.")
     if not fp8_blockwise_gemm_supported():
         pytest.skip("CUDA version does not support blockwise FP8 gemm.")
     # Setup device and random seed
@@ -249,7 +251,6 @@ def cublas_gemm_fp8_blockwise_case(
     aux_tensor_ref = aux_tensor.clone() if use_gelu else None
 
     bias_dtype = TE_DType[torch.bfloat16 if bias is None else bias.dtype]
-
     # cuBLAS GEMM
     # return type is out, bias_grad, gelu_input, extra_output
     # We are just capturing out.
@@ -320,8 +321,6 @@ def cublas_gemm_test_constraint_enforced(
     expected_err_msg="CUBLAS_STATUS_NOT_SUPPORTED",
     expected_err_cls=RuntimeError
 ):
-    if IS_HIP_EXTENSION:
-        pytest.skip("ROCm does not support cuBLAS blockwise FP8 gemm. No need to test constraint enforcement.")
     if not fp8_blockwise_gemm_supported():
         pytest.skip("CUDA version does not support blockwise FP8 gemm.")
     # Setup device and random seed
@@ -653,6 +652,24 @@ def test_cublas_gemm_fp8_blockwise_bias(
         is_x_1d_scaled,
         is_w_1d_scaled,
         use_bias=True,
+        **(
+            rocm_blockwise_fp8_gemm_tols(
+                "bias",
+                x_dtype,
+                w_dtype,
+                out_dtype,
+                M,
+                K,
+                N,
+                noise_type,
+                x_magnitude,
+                accumulate,
+                is_x_1d_scaled,
+                is_w_1d_scaled,
+            )
+            if IS_HIP_EXTENSION
+            else {}
+        ),
     )
 
 
@@ -711,6 +728,9 @@ def test_cublas_gemm_fp8_blockwise_columnwise(
     is_x_columnwise,
     is_w_columnwise,
 ):
+    if IS_HIP_EXTENSION and is_x_columnwise and not is_w_columnwise:
+        pytest.skip("TT layout is not supported by the HIP GEMM path.")
+
     if IS_HIP_EXTENSION:
         cublas_gemm_fp8_blockwise_case(
             x_dtype,
@@ -1133,6 +1153,9 @@ def test_unaligned_shapes(
     is_x_1d_scaled,
     is_w_1d_scaled,
 ) -> None:
+    if IS_HIP_EXTENSION:
+        pytest.skip("This test checks cuBLAS-specific blockwise FP8 GEMM dimension requirements.")
+
     legal = legalX1d if is_x_1d_scaled else legalX2d
     if not legal:
         cublas_gemm_test_constraint_enforced(

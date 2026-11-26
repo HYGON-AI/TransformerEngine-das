@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file group_dequantize_fp8_blockwise.cuh
@@ -78,7 +80,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                             const size_t num_tensors,
                                             const size_t common_first_dim_blocks, const size_t K,
                                             const size_t total_row_blocks, const size_t R_total) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if defined(__HIP_PLATFORM_AMD__) || (__CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000)
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
   const auto info = resolve_tile_expert<kSameBothDims>(
@@ -154,7 +156,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                             const size_t num_tensors,
                                             const size_t common_first_dim_blocks, const size_t K,
                                             const size_t total_row_blocks, const size_t R_total) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if defined(__HIP_PLATFORM_AMD__) || (__CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000)
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
   const auto info = resolve_tile_expert<kSameBothDims>(
@@ -232,7 +234,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                             const size_t num_tensors,
                                             const size_t common_first_dim_blocks, const size_t K,
                                             const size_t total_row_blocks, const size_t R_total) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if defined(__HIP_PLATFORM_AMD__) || (__CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000)
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
   const auto info = resolve_tile_expert<kSameBothDims>(
@@ -298,7 +300,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                             const size_t num_tensors,
                                             const size_t common_first_dim_blocks, const size_t K,
                                             const size_t total_row_blocks, const size_t R_total) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if defined(__HIP_PLATFORM_AMD__) || (__CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000)
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
   const auto info = resolve_tile_expert<kSameBothDims>(
@@ -380,11 +382,13 @@ inline void group_dequantize(const GroupedTensor* input, GroupedTensor* output,
                              cudaStream_t stream) {
   using namespace group_dequantize_kernel;
 
+#ifndef __HIP_PLATFORM_AMD__
   const int sm = transformer_engine::cuda::sm_arch();
   NVTE_CHECK(sm >= 90 && sm < 100,
              "Grouped FP8 block-scaling dequantize is only supported on Hopper (SM90-SM99); "
              "got SM",
              sm, ".");
+#endif
   NVTE_CHECK(
       input->scaling_mode == NVTE_BLOCK_SCALING_1D || input->scaling_mode == NVTE_BLOCK_SCALING_2D,
       "Grouped FP8 block-scaling dequantize requires 1D or 2D block scaling "
