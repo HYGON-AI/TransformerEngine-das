@@ -45,6 +45,7 @@ from transformer_engine.pytorch.quantization import (
     get_align_size_for_quantization,
 )
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+from transformer_engine.pytorch.utils import is_gfx936
 import transformer_engine_torch as tex
 from utils import (
     ModelConfig,
@@ -1319,10 +1320,11 @@ def test_grouped_gemm_grouped_tensor_zero_work(layout, accumulate, quant_type) -
     For wgrad (NT layout) the output should be zero when not accumulating,
     or unchanged when accumulating with beta=1.
     """
-    if IS_HIP_EXTENSION and quant_type == "fp8_block_scaling":
-        pytest.skip("Grouped FP8 block-scaling GEMM is not supported on HIP yet.")
     if not is_bf16_available():
         pytest.skip("bfloat16 is required for grouped GEMM test.")
+
+    if IS_HIP_EXTENSION and quant_type == "fp8_block_scaling":
+        pytest.skip("HIP FP8 blockwise grouped GEMM empty-input handling is not supported yet.")
 
     z = 4
     k, n = 256, 256
@@ -1693,6 +1695,9 @@ _nvfp4_available, _reason_for_no_nvfp4 = nvfp4_available, reason_for_no_nvfp4
 _fp8_block_scaling_available, _reason_for_no_fp8_block_scaling = te.is_fp8_block_scaling_available(
     return_reason=True
 )
+if is_gfx936():
+    _fp8_block_scaling_available = False
+    _reason_for_no_fp8_block_scaling = "Grouped FP8 block-scaling GEMM tests are disabled on gfx936."
 
 
 @pytest.fixture(autouse=True)
@@ -1758,8 +1763,6 @@ def test_single_grouped_weight_rejects_host_m_splits(monkeypatch, m_splits, exce
 )
 def test_single_grouped_weight_matches_discrete_grouped_tensor_path(monkeypatch, fp8_recipe):
     """Match single and discrete weights while both use CUDA m_splits and grouped GEMM."""
-    if IS_HIP_EXTENSION and fp8_recipe is not None and fp8_recipe.float8_block_scaling():
-        pytest.skip("Grouped FP8 block-scaling GEMM is not supported on HIP yet.")
     if not is_module_grouped_tensor_path_supported(
         fp8_recipe,
         torch.bfloat16,
@@ -2152,13 +2155,18 @@ def test_grouped_parameter_layout_matches_cpu_m_splits(
     fuse_wgrad_accumulation,
 ):
     """Match CUDA m_splits and all meaningful parameter layouts against the legacy path."""
-    if IS_HIP_EXTENSION and fp8_recipe is not None and fp8_recipe.float8_block_scaling():
-        pytest.skip("Grouped FP8 block-scaling GEMM is not supported on HIP yet.")
     if not is_module_grouped_tensor_path_supported(
         fp8_recipe,
         torch.bfloat16,
     ):
         pytest.skip("Recipe is not supported by the module GroupedTensor path on this system.")
+    if (
+        IS_HIP_EXTENSION
+        and fp8_recipe is not None
+        and fp8_recipe.float8_block_scaling()
+        and fuse_wgrad_accumulation
+    ):
+        pytest.skip("HIP FP8 blockwise grouped GEMM with FP32 main_grad awaits hipBLASLt support.")
     FP8GlobalStateManager.reset()
 
     torch.manual_seed(1234)
@@ -2263,8 +2271,6 @@ def test_grouped_tensor_save_original_input_matches_saved_grouped_input(
     single_grouped_weight,
 ):
     """Saving raw input must preserve native grouped forward, dgrad, and wgrad numerics."""
-    if IS_HIP_EXTENSION and fp8_recipe is not None and fp8_recipe.float8_block_scaling():
-        pytest.skip("Grouped FP8 block-scaling GEMM is not supported on HIP yet.")
     if not is_module_grouped_tensor_path_supported(fp8_recipe, torch.bfloat16):
         pytest.skip("Recipe is not supported by the module GroupedTensor path on this system.")
     if single_grouped_weight and fp8_recipe is not None and fp8_recipe.nvfp4():
@@ -2438,8 +2444,6 @@ def _run_grouped_linear_path(
 def test_grouped_linear_grouped_tensor_path_matches_legacy(
     fp8_recipe, bias, fp8_model_params, delay_wgrad_compute, monkeypatch
 ):
-    if IS_HIP_EXTENSION and fp8_recipe is not None and fp8_recipe.float8_block_scaling():
-        pytest.skip("Grouped FP8 block-scaling GEMM is not supported on HIP yet.")
     use_fp8 = fp8_recipe is not None
     dtype = torch.bfloat16
     if not is_module_grouped_tensor_path_supported(
@@ -2859,8 +2863,6 @@ def test_grouped_linear_delay_wgrad_rejects_implicit_fallback(monkeypatch):
 @pytest.mark.parametrize("bias", _ALL_BOOLEAN)
 def test_grouped_linear_fused_path_cuda_graph_safe(fp8_recipe, bias, monkeypatch):
     """Fused GroupedTensor GEMM path should be CUDA graph capturable."""
-    if IS_HIP_EXTENSION and fp8_recipe is not None and fp8_recipe.float8_block_scaling():
-        pytest.skip("Grouped FP8 block-scaling GEMM is not supported on HIP yet.")
     use_fp8 = fp8_recipe is not None
     dtype = torch.bfloat16
     if not is_module_grouped_tensor_path_supported(
