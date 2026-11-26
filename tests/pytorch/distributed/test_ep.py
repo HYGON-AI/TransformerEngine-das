@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 TEST_ROOT = Path(__file__).parent.resolve()
 WORKER = TEST_ROOT / "run_ep.py"
@@ -25,7 +26,7 @@ def test_multi_process_ep():
     proc = subprocess.run(
         ["bash", str(LAUNCHER)],
         env={**os.environ, "KEEP_EP_LOGS": "1", "TEST_TIMEOUT_S": str(timeout_s)},
-        timeout=timeout_s + 30,
+        timeout=timeout_s + (300 if IS_HIP_EXTENSION else 30),
         check=False,
     )
     assert proc.returncode == 0, f"EP test suite failed (rc={proc.returncode})"

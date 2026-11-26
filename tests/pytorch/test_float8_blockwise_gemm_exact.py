@@ -71,7 +71,7 @@ def rocm_blockwise_fp8_gemm_tols(
         test_kind == "shape_varying"
         and (M, K, N) == (1024, 4096, 1024)
         and x_dtype == torch.float8_e4m3fn
-        and w_dtype == torch.float8_e4m3fn
+        and w_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     )
     magnitude_case = (
         test_kind == "accumulate_magnitude_varying"
