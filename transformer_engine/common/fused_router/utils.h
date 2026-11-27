@@ -485,16 +485,26 @@ __device__ inline void naive_topk_and_mask_smallk(CompType *scores, int data_siz
       }
     }
     for (int s = kThreadsPerWarp / 2; s > 0; s /= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+      auto shuffled_val = __shfl_xor_sync((unsigned long long)0xffffffff, val, s, kThreadsPerWarp);
+      auto shuffled_index = __shfl_xor_sync((unsigned long long)0xffffffff, index, s, kThreadsPerWarp);
+#else
       auto shuffled_val = __shfl_xor_sync((unsigned long long)0xffffffff, val, s);
       auto shuffled_index = __shfl_xor_sync((unsigned long long)0xffffffff, index, s);
+#endif
       if (shuffled_val > val) {
         val = shuffled_val;
         index = shuffled_index;
       }
     }
 
+#ifdef __HIP_PLATFORM_AMD__
+    CompType chosen_val = __shfl_sync((unsigned long long)0xffffffff, val, 0, kThreadsPerWarp);
+    int chosen_index = __shfl_sync((unsigned long long)0xffffffff, index, 0, kThreadsPerWarp);
+#else
     CompType chosen_val = __shfl_sync((unsigned long long)0xffffffff, val, 0);
     int chosen_index = __shfl_sync((unsigned long long)0xffffffff, index, 0);
+#endif
     if (lane_id == 0) {
       topk_indices[k] = chosen_index;
       topk_scores[k] = chosen_val;
