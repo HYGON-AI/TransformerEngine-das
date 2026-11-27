@@ -195,8 +195,6 @@ if [[ "${DEPS_ONLY}" -eq 1 ]]; then
     exit 0
 fi
 
-export NVTE_WITH_CUSOLVERMP=1
-export LD_LIBRARY_PATH="/home/hipsolvermp-instal1/lib:/usr/local/lib:/usr/local/lib64:${LD_LIBRARRY_PATH:-}"
 export NVTE_FRAMEWORK=pytorch
 export NVTE_BUILD_SUPPRESS_UNUSED_WARNING=1
 export NVTE_BUILD_SUPPRESS_RETURN_TYPE_WARNING=1
