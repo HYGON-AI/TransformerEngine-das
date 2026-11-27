@@ -2,12 +2,18 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "transformer_engine/comm_gemm.h"
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <string>
@@ -19,6 +25,20 @@
 
 #include "../common.h"
 #include "../util/logging.h"
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+#include <transformer_engine/flux_comm_gemm.h>
+#include <torch/version.h>
+#include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
+#include <torch/csrc/distributed/c10d/TCPStore.hpp>
+#if __has_include(<torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>) && defined(USE_C10D_NCCL)
+#include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>
+#define TE_FLUX_HAS_PG_NCCL 1
+#else
+#define TE_FLUX_HAS_PG_NCCL 0
+#endif
+#include <chrono>
+#include <cstdlib>
+#endif
 
 #ifdef NVTE_WITH_CUBLASMP
 
@@ -26,7 +46,36 @@
 
 using namespace transformer_engine;
 
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+// Set NVTE_LOG_COMM_GEMM_FLUX=1 to print Flux dispatch trace to stderr (all ranks).
+#define NVTE_COMM_GEMM_FLUX_LOG(fmt, ...)                                                         \
+  do {                                                                                           \
+    const char* _nvte_flux_log_env = std::getenv("NVTE_LOG_COMM_GEMM_FLUX");                       \
+    if (_nvte_flux_log_env != nullptr && _nvte_flux_log_env[0] != '\0' &&                        \
+        _nvte_flux_log_env[0] != '0') {                                                          \
+      fprintf(stderr, "[NVTE comm_gemm][Flux] " fmt, ##__VA_ARGS__);                             \
+      fflush(stderr);                                                                            \
+    }                                                                                            \
+  } while (0)
+#endif
+
+#if defined(NVTE_WITH_CUBLASMP)
+#define NVTE_ENABLE_CUBLASMP 1
+#else
+#define NVTE_ENABLE_CUBLASMP 0
+#endif
+
 namespace {
+
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+#if !defined(TORCH_VERSION_MAJOR) || !defined(TORCH_VERSION_MINOR)
+#define TE_FLUX_C10D_LEGACY_TCPSTORE 1
+#elif (TORCH_VERSION_MAJOR > 2) || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 7)
+#define TE_FLUX_C10D_LEGACY_TCPSTORE 0
+#else
+#define TE_FLUX_C10D_LEGACY_TCPSTORE 1
+#endif
+#endif
 
 // TODO: log warnings on failures of the *Destroy calls below, once TE has such ability.
 // For now, just silently ignoring the errors, since the only diag available in TE is throwing
@@ -66,6 +115,7 @@ auto CreateWithCublasMpCheck(CreateFn create_fn, DestroyFn destroy_fn, Args&&...
   return std::unique_ptr<Handle, DestroyFn>(raw, destroy_fn);
 }
 
+#if NVTE_ENABLE_CUBLASMP
 using CublasMp =
     std::unique_ptr<std::remove_pointer_t<cublasMpHandle_t>, decltype(&cublasMpDestroy)>;
 
@@ -100,15 +150,96 @@ CublasMpMatmulDesc CublasMpMatmulDescCreate(cublasComputeType_t compute_type) {
   return CreateWithCublasMpCheck<false, cublasMpMatmulDescriptor_t>(
       cublasMpMatmulDescriptorCreate, cublasMpMatmulDescriptorDestroy, compute_type);
 }
+#endif
+
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+// Process-wide cache for the flux ProcessGroup.  Reused across every
+// nvte_comm_gemm_ctx_create call so we only pay the TCPStore + ProcessGroupNCCL
+// rendezvous cost once per process (otherwise repeated test fixtures, multi-ctx
+// users, or training loops would re-bind port 29501 and stall).  May be set
+// externally via nvte_comm_gemm_set_flux_process_group() so callers that have
+// already initialised torch.distributed (e.g. torchrun + python) can hand TE
+// their existing PG instead of TE creating a second one.
+// Not thread-safe: TE expects single-threaded setup, like the rest of the API.
+c10::intrusive_ptr<c10d::ProcessGroup>& flux_process_group_cache() {
+  static c10::intrusive_ptr<c10d::ProcessGroup> pg;
+  return pg;
+}
+
+c10::intrusive_ptr<c10d::ProcessGroup> create_flux_process_group(int rank, int world_size) {
+  auto& cached = flux_process_group_cache();
+  if (cached) {
+    NVTE_CHECK(static_cast<int>(cached->getRank()) == rank &&
+                   static_cast<int>(cached->getSize()) == world_size,
+               "Flux: cached ProcessGroup has rank/size (",
+               static_cast<int>(cached->getRank()), "/",
+               static_cast<int>(cached->getSize()),
+               ") different from requested (", rank, "/", world_size,
+               ").  Either reset it via nvte_comm_gemm_set_flux_process_group(nullptr) "
+               "or call nvte_comm_gemm_ctx_create with matching dimensions.");
+    NVTE_COMM_GEMM_FLUX_LOG("create_flux_process_group: reusing cached PG rank=%d world=%d\n",
+                            rank, world_size);
+    return cached;
+  }
+
+  const char* addr_env = std::getenv("MASTER_ADDR");
+  std::string master_addr = addr_env ? addr_env : "127.0.0.1";
+  const char* port_env = std::getenv("MASTER_PORT");
+  int master_port = port_env ? std::stoi(port_env) : 29501;
+  c10::intrusive_ptr<c10d::Store> store;
+  c10::intrusive_ptr<c10d::ProcessGroup> pg;
+
+#if TE_FLUX_C10D_LEGACY_TCPSTORE
+  store = c10::make_intrusive<c10d::TCPStore>(master_addr, master_port, world_size,
+                                               /*isServer=*/(rank == 0));
+  auto options = c10::make_intrusive<c10d::ProcessGroup::Options>(
+      "nccl", std::chrono::milliseconds(1800 * 1000));
+  pg = c10::make_intrusive<c10d::ProcessGroup>(store, rank, world_size, options);
+#else
+  c10d::TCPStoreOptions store_opts{};
+  store_opts.port = static_cast<std::uint16_t>(master_port);
+  store_opts.isServer = (rank == 0);
+  store_opts.numWorkers = static_cast<std::size_t>(world_size);
+  store_opts.useLibUV = false;
+  store = c10::make_intrusive<c10d::TCPStore>(master_addr, store_opts);
+  pg = c10::make_intrusive<c10d::ProcessGroup>(store, rank, world_size);
+#endif
+#if TE_FLUX_HAS_PG_NCCL
+  auto nccl_backend = c10::make_intrusive<c10d::ProcessGroupNCCL>(store, rank, world_size);
+  pg->setBackend(c10::DeviceType::CUDA, c10d::ProcessGroup::BackendType::NCCL, nccl_backend);
+  NVTE_COMM_GEMM_FLUX_LOG("create_flux_process_group: ProcessGroupNCCL attached rank=%d world=%d\n",
+                          rank, world_size);
+#else
+  NVTE_ERROR("NVTE_WITH_FLUX requires torch ProcessGroupNCCL support, "
+             "but ProcessGroupNCCL header is unavailable in this PyTorch build.");
+#endif
+  cached = pg;
+  return pg;
+}
+#endif
 
 }  // namespace
+
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+namespace transformer_engine {
+void nvte_comm_gemm_set_flux_process_group(c10::intrusive_ptr<c10d::ProcessGroup> pg) {
+  NVTE_API_CALL(nvte_comm_gemm_set_flux_process_group);
+  flux_process_group_cache() = std::move(pg);
+}
+}  // namespace transformer_engine
+#endif
 
 struct NVTECommGemmCtx {
   int64_t nranks;
   int64_t rank;
   ncclComm_t comm;
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+  c10::intrusive_ptr<c10d::ProcessGroup> flux_pg;
+  NVTEFluxCommGemmCtx* flux_ctx = nullptr;
+#endif
   CudaStream stream;
   CudaEvent event;
+#if NVTE_ENABLE_CUBLASMP
   CublasMp cublas_mp;
   CublasMpGrid grid_col_major;
   CublasMpGrid grid_row_major;
@@ -118,6 +249,7 @@ struct NVTECommGemmCtx {
   CublasMpMatmulDesc matmul_desc;
   void* workspace;
   size_t workspace_size;
+#endif
 };
 
 namespace {
@@ -127,6 +259,7 @@ int64_t block_size(NVTECommGemmCtx* ctx, int64_t global_size) {
   return (global_size + ctx->nranks - 1) / ctx->nranks;
 }
 
+#if NVTE_ENABLE_CUBLASMP
 void AgGemmInitMatrices(NVTECommGemmCtx* ctx, int64_t* ldd, int64_t m, int64_t n, int64_t k,
                         const Tensor* a, const Tensor* b, const Tensor* d, bool transa,
                         bool transb) {
@@ -475,6 +608,7 @@ void cublasmp_gemm(InitMatricesFn init_matrices_fn, NVTECommGemmCtx* ctx, NVTECo
                  std::tuple_cat(args, std::tuple{ctx->workspace, ctx->workspace_size,
                                                  workspace_host.data(), workspace_host.size()})));
 }
+#endif
 
 }  // namespace
 
@@ -482,6 +616,7 @@ NVTECommGemmCtx* nvte_comm_gemm_ctx_create(ncclComm_t comm, int nranks, int rank
   NVTE_API_CALL(nvte_comm_gemm_ctx_create);
   auto stream = CudaStreamCreate();
   auto event = CudaEventCreate(cudaEventDisableTiming);
+#if NVTE_ENABLE_CUBLASMP
   auto cublas_mp = CublasMpCreate(stream.get());
 
   auto col_major = CublasMpGridCreate(nranks, 1, CUBLASMP_GRID_LAYOUT_COL_MAJOR, comm);
@@ -493,13 +628,26 @@ NVTECommGemmCtx* nvte_comm_gemm_ctx_create(ncclComm_t comm, int nranks, int rank
   auto d_desc = CublasMpMatrixDescCreate(1, 1, 1, 1, 0, 0, 1, CUDA_R_16F, row_major.get());
 
   auto matmul_desc = CublasMpMatmulDescCreate(CUBLAS_COMPUTE_32F);
+#endif
+
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+  auto flux_pg = create_flux_process_group(rank, nranks);
+  NVTEFluxCommGemmCtx* flux_ctx = nvte_flux_comm_gemm_ctx_create(flux_pg, /*nnodes=*/1);
+  NVTE_COMM_GEMM_FLUX_LOG("nvte_comm_gemm_ctx_create: flux_ctx=%p rank=%d nranks=%d",
+                          static_cast<void*>(flux_ctx), rank, nranks);
+#endif
 
   return new NVTECommGemmCtx{
       .nranks = nranks,
       .rank = rank,
       .comm = comm,
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+      .flux_pg = std::move(flux_pg),
+      .flux_ctx = flux_ctx,
+#endif
       .stream = std::move(stream),
       .event = std::move(event),
+#if NVTE_ENABLE_CUBLASMP
       .cublas_mp = std::move(cublas_mp),
       .grid_col_major = std::move(col_major),
       .grid_row_major = std::move(row_major),
@@ -509,15 +657,29 @@ NVTECommGemmCtx* nvte_comm_gemm_ctx_create(ncclComm_t comm, int nranks, int rank
       .matmul_desc = std::move(matmul_desc),
       .workspace = nullptr,
       .workspace_size = 0,
+#endif
   };
 }
 
 void nvte_comm_gemm_ctx_destroy(NVTECommGemmCtx* ctx) {
   NVTE_API_CALL(nvte_comm_gemm_ctx_destroy);
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+  if (ctx->flux_ctx != nullptr) {
+    nvte_flux_comm_gemm_ctx_destroy(ctx->flux_ctx);
+    ctx->flux_ctx = nullptr;
+  }
+  // Drop this ctx's ref to the (shared) flux ProcessGroup.  Do NOT touch the
+  // process-wide cache in flux_process_group_cache() — other ctxs (or future
+  // ctx_creates) still expect it to be alive.  The PG is released at process
+  // exit when the static cache + this ctx's ref both go away.
+  ctx->flux_pg.reset();
+#endif
+#if NVTE_ENABLE_CUBLASMP
   if (ctx->workspace) {
     NVTE_CHECK_CUBLASMP(cublasMpBufferDeregister(ctx->grid_row_major.get(), ctx->workspace));
     NVTE_CHECK_CUBLASMP(cublasMpFree(ctx->grid_col_major.get(), ctx->workspace));
   }
+#endif
   delete ctx;
 }
 
@@ -527,10 +689,36 @@ void nvte_all_gather_gemm(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_t k,
                           bool accumulate, int comm_sm_count, cudaStream_t main_stream,
                           NVTECommGemmAlgoType algo) {
   NVTE_API_CALL(nvte_all_gather_gemm);
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+  if (ctx->flux_ctx != nullptr) {
+    NVTE_COMM_GEMM_FLUX_LOG(
+        "nvte_all_gather_gemm: Flux path m=%lld n=%lld k=%lld transa=%d transb=%d grad=%d "
+        "accumulate=%d comm_sm=%d",
+        static_cast<long long>(m), static_cast<long long>(n), static_cast<long long>(k),
+        static_cast<int>(transa), static_cast<int>(transb), static_cast<int>(grad),
+        static_cast<int>(accumulate), comm_sm_count);
+    const Tensor* at = convertNVTETensorCheck(a);
+    const Tensor* bt = convertNVTETensorCheck(b);
+    const Tensor* dt = convertNVTETensorCheck(d);
+    const float* input_scale = at->scale_inv.dptr ? static_cast<const float*>(at->scale_inv.dptr) : nullptr;
+    const float* weight_scale = bt->scale_inv.dptr ? static_cast<const float*>(bt->scale_inv.dptr) : nullptr;
+    const float* output_scale = dt->scale.dptr ? static_cast<const float*>(dt->scale.dptr) : nullptr;
+    const bool fp8_in = is_fp8_dtype(at->data.dtype) && is_fp8_dtype(bt->data.dtype);
+    const int quant_mode = fp8_in ? 1 /*PerTensor*/ : 0;
+    nvte_flux_all_gather_gemm(ctx->flux_ctx, m, n, k, a, b, d, bias, pre_act_out, transa, transb,
+                              grad, accumulate, comm_sm_count, main_stream, input_scale,
+                              weight_scale, output_scale, quant_mode);
+    return;
+  }
+#endif
+#if NVTE_ENABLE_CUBLASMP
   cublasmp_gemm(AgGemmInitMatrices, ctx, algo, m, n, k, convertNVTETensorCheck(a),
                 convertNVTETensorCheck(b), convertNVTETensorCheck(d), convertNVTETensorCheck(bias),
                 convertNVTETensorCheck(pre_act_out), transa, transb, grad, accumulate,
                 comm_sm_count, main_stream);
+#else
+  NVTE_ERROR("nvte_all_gather_gemm fallback requires NVTE_WITH_CUBLASMP.");
+#endif
 }
 
 void nvte_gemm_reduce_scatter(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_t k,
@@ -539,10 +727,36 @@ void nvte_gemm_reduce_scatter(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_
                               bool transb, bool grad, bool accumulate, int comm_sm_count,
                               cudaStream_t main_stream, NVTECommGemmAlgoType algo) {
   NVTE_API_CALL(nvte_gemm_reduce_scatter);
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+  if (ctx->flux_ctx != nullptr) {
+    NVTE_COMM_GEMM_FLUX_LOG(
+        "nvte_gemm_reduce_scatter: Flux path m=%lld n=%lld k=%lld transa=%d transb=%d grad=%d "
+        "accumulate=%d comm_sm=%d",
+        static_cast<long long>(m), static_cast<long long>(n), static_cast<long long>(k),
+        static_cast<int>(transa), static_cast<int>(transb), static_cast<int>(grad),
+        static_cast<int>(accumulate), comm_sm_count);
+    const Tensor* at = convertNVTETensorCheck(a);
+    const Tensor* bt = convertNVTETensorCheck(b);
+    const Tensor* dt = convertNVTETensorCheck(d);
+    const float* input_scale = at->scale_inv.dptr ? static_cast<const float*>(at->scale_inv.dptr) : nullptr;
+    const float* weight_scale = bt->scale_inv.dptr ? static_cast<const float*>(bt->scale_inv.dptr) : nullptr;
+    const float* output_scale = dt->scale.dptr ? static_cast<const float*>(dt->scale.dptr) : nullptr;
+    const bool fp8_in = is_fp8_dtype(at->data.dtype) && is_fp8_dtype(bt->data.dtype);
+    const int quant_mode = fp8_in ? 1 /*PerTensor*/ : 0;
+    nvte_flux_gemm_reduce_scatter(ctx->flux_ctx, m, n, k, a, b, d, bias, pre_act_out, transa,
+                                  transb, grad, accumulate, comm_sm_count, main_stream,
+                                  input_scale, weight_scale, output_scale, quant_mode);
+    return;
+  }
+#endif
+#if NVTE_ENABLE_CUBLASMP
   cublasmp_gemm(GemmRsInitMatrices, ctx, algo, m, n, k, convertNVTETensorCheck(a),
                 convertNVTETensorCheck(b), convertNVTETensorCheck(d), convertNVTETensorCheck(bias),
                 convertNVTETensorCheck(pre_act_out), transa, transb, grad, accumulate,
                 comm_sm_count, main_stream);
+#else
+  NVTE_ERROR("nvte_gemm_reduce_scatter fallback requires NVTE_WITH_CUBLASMP.");
+#endif
 }
 
 void nvte_gemm_all_reduce(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_t k, const NVTETensor a,
@@ -551,15 +765,28 @@ void nvte_gemm_all_reduce(NVTECommGemmCtx* ctx, int64_t m, int64_t n, int64_t k,
                           bool accumulate, int comm_sm_count, cudaStream_t main_stream,
                           NVTECommGemmAlgoType algo) {
   NVTE_API_CALL(nvte_gemm_all_reduce);
+#if defined(USE_ROCM) && defined(NVTE_WITH_FLUX)
+  if (ctx->flux_ctx != nullptr) {
+    NVTE_WARN("Flux backend does not implement GEMM+AllReduce; falling back to cuBLASMp path.");
+  }
+#endif
+#if NVTE_ENABLE_CUBLASMP
   cublasmp_gemm(GemmArInitMatrices, ctx, algo, m, n, k, convertNVTETensorCheck(a),
                 convertNVTETensorCheck(b), convertNVTETensorCheck(d), convertNVTETensorCheck(bias),
                 convertNVTETensorCheck(pre_act_out), transa, transb, grad, accumulate,
                 comm_sm_count, main_stream);
+#else
+  NVTE_ERROR("nvte_gemm_all_reduce requires NVTE_WITH_CUBLASMP.");
+#endif
 }
 
 int64_t nvte_comm_gemm_numroc(NVTECommGemmCtx* ctx, int64_t global_size) {
   NVTE_API_CALL(nvte_comm_gemm_numroc);
+#if NVTE_ENABLE_CUBLASMP
   return cublasMpNumroc(global_size, block_size(ctx, global_size), ctx->rank, 0, ctx->nranks);
+#else
+  return block_size(ctx, global_size);
+#endif
 }
 
 #else  // NVTE_WITH_CUBLASMP

@@ -3,6 +3,7 @@
 #
 # See LICENSE for license information.
 #
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 # Launcher for tests/pytorch/distributed/run_ep.py. Auto-detects GPU count.
 # Short timeout by default to surface hangs early.
 
@@ -10,18 +11,24 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-DETECTED_GPUS=$(nvidia-smi -L 2>/dev/null | wc -l)
+if [ -n "${HIP_PATH:-}" ]; then
+  DETECTED_GPUS=$(hy-smi --showid 2>/dev/null | grep -c '^HCU\[')
+else
+  DETECTED_GPUS=$(nvidia-smi -L 2>/dev/null | wc -l)
+fi
 if [ "${DETECTED_GPUS}" -lt 4 ]; then
   echo "EP requires >= 4 GPUs (found ${DETECTED_GPUS}); SKIPPING."
   exit 0
 fi
 
-# NCCL EP requires active NVLink P2P among ranks on the node.
-# On PCIe-only nodes (no NVLink) it falls back to the network
-# transport and deadlocks, so skip cleanly there.
-if ! nvidia-smi nvlink --status 2>/dev/null | grep -qE 'Link [0-9]+:.*GB/s'; then
-  echo "No NVLink between GPUs (PCIe-only fabric); NCCL EP is unsupported here. SKIPPING."
-  exit 0
+if [ -z "${HIP_PATH:-}" ]; then
+  # NCCL EP requires active NVLink P2P among ranks on the node.
+  # On PCIe-only nodes (no NVLink) it falls back to the network
+  # transport and deadlocks, so skip cleanly there.
+  if ! nvidia-smi nvlink --status 2>/dev/null | grep -qE 'Link [0-9]+:.*GB/s'; then
+    echo "No NVLink between GPUs (PCIe-only fabric); NCCL EP is unsupported here. SKIPPING."
+    exit 0
+  fi
 fi
 
 NUM_RANKS="${NVTE_TEST_EP_NUM_RANKS:-${DETECTED_GPUS}}"
@@ -39,15 +46,16 @@ SCRIPT="${SCRIPT_DIR}/run_ep.py"
 
 RET=0
 
-# Run the suite once per IO mode. Modes can't be mixed in one process
-# (ep_bootstrap is once-per-process), so zero-copy gets its own run; only the
-# zero-copy-capable tests execute there (the rest self-skip).
 run_pass() {
   local label="$1"
   local zc="$2"
   local eager="${3:-0}"
   local overflow="${4:-0}"
   local mxfp8="${5:-0}"
+  if [ -n "${HIP_PATH:-}" ] && [ "${mxfp8}" = "1" ]; then
+    echo "[${label}] SKIP: HIP EP MXFP8 is not implemented yet"
+    return 0
+  fi
   local log="stdout_ep_${label}.txt"
   echo "=== Running ${SCRIPT} [${label}] on ${NUM_RANKS} GPUs (timeout=${TEST_TIMEOUT_S}s) ==="
   # setsid + kill-after so SIGKILL takes down the whole process group, not just torchrun.

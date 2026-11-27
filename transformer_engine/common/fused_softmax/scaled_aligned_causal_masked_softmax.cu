@@ -2,9 +2,14 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 #include "utils.cuh"
 #else
 #include <assert.h>
@@ -29,7 +34,7 @@
 
 namespace transformer_engine {
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 using fp16 = half;
 using bf16 = nv_bfloat16;
 #endif
@@ -203,31 +208,70 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_forward(output_t *dst,
     }
   }
 
-  // compute max_value
+#ifdef __HIP_PLATFORM_AMD__
+  // compute max_value — dual independent chains for ILP
   acc_t max_value[WARP_ROWS];
 #pragma unroll
   for (int w = 0; w < WARP_ROWS; ++w) {
-    max_value[w] = elements[w][0];
+    acc_t max_a = elements[w][0];
+    acc_t max_b = (WARP_ITERATIONS > 1) ? elements[w][1] : elements[w][0];
 #pragma unroll
-    for (int it = 1; it < WARP_ITERATIONS; ++it) {
-      max_value[w] = (max_value[w] > elements[w][it]) ? max_value[w] : elements[w][it];
+    for (int it = 2; it < WARP_ITERATIONS; it += 2) {
+      max_a = (max_a > elements[w][it]) ? max_a : elements[w][it];
+      if (it + 1 < WARP_ITERATIONS)
+        max_b = (max_b > elements[w][it + 1]) ? max_b : elements[w][it + 1];
     }
+    max_value[w] = (max_a > max_b) ? max_a : max_b;
   }
   warp_reduce<acc_t, WARP_ROWS, WARP_WIDTH, Max>(max_value);
 
-  acc_t sum[WARP_ROWS]{0.0f};
+  // exp + sum — dual independent accumulators for ILP; __expf for fast math
+  acc_t sum[WARP_ROWS];
 #pragma unroll
   for (int w = 0; w < WARP_ROWS; ++w) {
+    acc_t sum_a = 0.0f, sum_b = 0.0f;
 #pragma unroll
-    for (int it = 0; it < WARP_ITERATIONS; ++it) {
-      elements[w][it] = expf((elements[w][it] - max_value[w]));
-      sum[w] += elements[w][it];
+    for (int it = 0; it < WARP_ITERATIONS; it += 2) {
+      elements[w][it] = __expf(elements[w][it] - max_value[w]);
+      sum_a += elements[w][it];
+      if (it + 1 < WARP_ITERATIONS) {
+        elements[w][it + 1] = __expf(elements[w][it + 1] - max_value[w]);
+        sum_b += elements[w][it + 1];
+      }
     }
+    sum[w] = sum_a + sum_b;
   }
   warp_reduce<acc_t, WARP_ROWS, WARP_WIDTH, Add>(sum);
 
+#else
+
+   // compute max_value
+  acc_t max_value[WARP_ROWS];
+  #pragma unroll
+    for (int w = 0; w < WARP_ROWS; ++w) {
+      max_value[w] = elements[w][0];
+  #pragma unroll
+      for (int it = 1; it < WARP_ITERATIONS; ++it) {
+        max_value[w] = (max_value[w] > elements[w][it]) ? max_value[w] : elements[w][it];
+      }
+    }
+    warp_reduce<acc_t, WARP_ROWS, WARP_WIDTH, Max>(max_value);
+
+    acc_t sum[WARP_ROWS]{0.0f};
+  #pragma unroll
+    for (int w = 0; w < WARP_ROWS; ++w) {
+  #pragma unroll
+      for (int it = 0; it < WARP_ITERATIONS; ++it) {
+        elements[w][it] = expf((elements[w][it] - max_value[w]));
+        sum[w] += elements[w][it];
+      }
+    }
+    warp_reduce<acc_t, WARP_ROWS, WARP_WIDTH, Add>(sum);
+
+#endif
+
   output_t out[ELEMENTS_PER_LDG_STG]{0.0f};
-// store result
+// store result — normalize via reciprocal multiply (__frcp_rn) instead of division
 #pragma unroll
   for (int w = 0; w < WARP_ROWS; ++w) {
     const int microbatch = global_row_idx + w;
@@ -238,6 +282,9 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_forward(output_t *dst,
     if (microbatch >= microbatches) {
       break;
     }
+#ifdef __HIP_PLATFORM_AMD__
+    const acc_t inv_sum = __frcp_rn(sum[w]);
+#endif
 
 #pragma unroll
     for (int it = 0; it < WARP_ITERATIONS; it += ELEMENTS_PER_LDG_STG) {
@@ -248,7 +295,11 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_forward(output_t *dst,
 #pragma unroll
         for (int element = 0; element < ELEMENTS_PER_LDG_STG; ++element) {
           if (j + element < masked_elements) {
+#ifdef __HIP_PLATFORM_AMD__
+            out[element] = elements[w][it + element] * inv_sum;
+#else
             out[element] = elements[w][it + element] / sum[w];
+#endif
           } else {
             out[element] = (output_t)(0.0f);
           }
@@ -323,14 +374,28 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_backward(
   }
 
   acc_t sum[WARP_ROWS];
+#ifdef __HIP_PLATFORM_AMD__
 #pragma unroll
   for (int w = 0; w < WARP_ROWS; ++w) {
-    sum[w] = grad_reg[w][0];
+    acc_t sum_a = grad_reg[w][0];
+    acc_t sum_b = (WARP_ITERATIONS > 1) ? grad_reg[w][1] : 0.0f;
 #pragma unroll
-    for (int it = 1; it < WARP_ITERATIONS; ++it) {
-      sum[w] += grad_reg[w][it];
+    for (int it = 2; it < WARP_ITERATIONS; it += 2) {
+      sum_a += grad_reg[w][it];
+      if (it + 1 < WARP_ITERATIONS) sum_b += grad_reg[w][it + 1];
     }
+    sum[w] = sum_a + sum_b;
   }
+#else
+  #pragma unroll
+  for (int w = 0; w < WARP_ROWS; ++w) {
+    sum[w] = grad_reg[w][0];
+  #pragma unroll
+      for (int it = 1; it < WARP_ITERATIONS; ++it) {
+        sum[w] += grad_reg[w][it];
+      }
+    }
+#endif
 
   warp_reduce<acc_t, WARP_ROWS, WARP_WIDTH, Add>(sum);
 
@@ -341,7 +406,9 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_backward(
     if (microbatch >= microbatches) {
       break;
     }
-
+#ifdef __HIP_PLATFORM_AMD__
+    const acc_t scale_sum = scale * sum[w];
+#endif
 #pragma unroll
     for (int it = 0; it < WARP_ITERATIONS; it += ELEMENTS_PER_LDG_STG) {
       const int j = col + it * WARP_WIDTH;  // index of the first column
@@ -351,8 +418,14 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_backward(
         output_t out[ELEMENTS_PER_LDG_STG];
 #pragma unroll
         for (int element = 0; element < ELEMENTS_PER_LDG_STG; ++element) {
+#ifdef __HIP_PLATFORM_AMD__
+          out[element] = (output_t)__fmaf_rn(
+              -softmax_output_reg[w][it + element], scale_sum,
+              scale * grad_reg[w][it + element]);
+#else
           out[element] = (output_t)(scale * (grad_reg[w][it + element] -
                                              softmax_output_reg[w][it + element] * sum[w]));
+#endif
         }
         copy_vector<output_t, ELEMENTS_PER_LDG_STG>(gradInput + itr_idx, out);
       }
@@ -360,7 +433,7 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_backward(
   }
 }
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 
 #else
 
@@ -494,8 +567,13 @@ void dispatch_scaled_aligned_causal_masked_softmax_forward(output_t *dst, const 
   // value computed inside scaled_aligned_causal_masked_softmax_warp_forward.
   int microbatches_per_warp = (next_power_of_two <= 128) ? 2 : 1;
 
+#ifdef __HIP_PLATFORM_AMD__
+  // 256 threads/block: 4 warps instead of 2, increases CU occupancy
+  constexpr int threads_per_block = 256;
+#else
   // use 128 threads per block to maximimize gpu utilization
   constexpr int threads_per_block = 128;
+#endif
 
   int warps_per_block = threads_per_block / warp_width;
   int microbatches_per_block = warps_per_block * microbatches_per_warp;
@@ -513,7 +591,11 @@ void dispatch_scaled_aligned_causal_masked_softmax_forward(output_t *dst, const 
                           make_softmax_rtc_kernel_name<input_t>(
                               "scaled_aligned_causal_masked_softmax_warp_forward", log2_elements),
                           make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                          {"-ffast-math"});
+#else
                           {"--use_fast_math"});
+#endif
     }
     const acc_t rtc_scale = static_cast<acc_t>(scale);
     rtc_manager.launch(kernel_label, grid_size, block_size, 0, stream, dst, src, rtc_scale,
@@ -560,8 +642,13 @@ void dispatch_scaled_aligned_causal_masked_softmax_backward(
   // value computed inside scaled_aligned_causal_masked_softmax_warp_forward.
   int microbatches_per_warp = (next_power_of_two <= 128) ? 2 : 1;
 
+#ifdef __HIP_PLATFORM_AMD__
+  // 256 threads/block: 4 wavefronts instead of 2, increases CU occupancy
+  constexpr int threads_per_block = 256;
+#else
   // use 128 threads per block to maximimize gpu utilization
   constexpr int threads_per_block = 128;
+#endif
 
   int warps_per_block = threads_per_block / warp_width;
   int microbatches_per_block = warps_per_block * microbatches_per_warp;
@@ -579,7 +666,11 @@ void dispatch_scaled_aligned_causal_masked_softmax_backward(
                           make_softmax_rtc_kernel_name<input_t>(
                               "scaled_aligned_causal_masked_softmax_warp_backward", log2_elements),
                           make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                          {"-ffast-math"});
+#else
                           {"--use_fast_math"});
+#endif
     }
     rtc_manager.launch(kernel_label, grid_size, block_size, 0, stream, grad_input, grad, output,
                        scale, microbatches, query_seq_len, key_seq_len);
@@ -639,11 +730,11 @@ void scaled_aligned_causal_masked_softmax_backward(Tensor output_grads, const Te
           query_seq_len, key_seq_len, batches, attn_heads, stream););
 }
 
-#endif  // __CUDACC_RTC__
+#endif  // __CUDACC_RTC__ || __HIPCC_RTC__
 
 }  // end namespace transformer_engine
 
-#ifndef __CUDACC_RTC__
+#if !defined(__CUDACC_RTC__) && !defined(__HIPCC_RTC__)
 
 void nvte_scaled_aligned_causal_masked_softmax_forward(const NVTETensor input,
                                                        NVTETensor softmax_results,
@@ -666,4 +757,4 @@ void nvte_scaled_aligned_causal_masked_softmax_backward(const NVTETensor incomin
       *convertNVTETensorCheck(softmax_results), scale_factor, stream);
 }
 
-#endif  // __CUDACC_RTC__
+#endif  // !__CUDACC_RTC__ && !__HIPCC_RTC__

@@ -2,11 +2,20 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  **************************************************************************************************/
 
+#include "../common.h"
+#include "../util/logging.h"
+
+#ifndef __HIP_PLATFORM_AMD__
 #include "cutlass/bfloat16.h"
 #include "cutlass/cutlass.h"
 #include "cutlass_grouped_gemm.cuh"
+#endif
+
+#ifndef __HIP_PLATFORM_AMD__
 
 namespace transformer_engine {
 namespace grouped_gemm {
@@ -39,9 +48,14 @@ template void CutlassGroupedGemm<false, true, cutlass::bfloat16_t>(const NVTETen
 }  // namespace grouped_gemm
 }  // namespace transformer_engine
 
+#endif
+
 void cutlass_grouped_gemm(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int num_gemms,
                           bool transa, bool transb, bool grad, NVTETensor* workspace,
                           bool accumulate, int device, int math_sm_count, cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("cutlass_grouped_gemm is not supported on ROCm.");
+#else
   using namespace transformer_engine;
   auto* inputA = convertNVTETensorCheck(A[0]);
   auto* inputB = convertNVTETensorCheck(B[0]);
@@ -74,4 +88,5 @@ void cutlass_grouped_gemm(const NVTETensor* A, const NVTETensor* B, NVTETensor* 
   } else {
     NVTE_ERROR("Unsupported dtype: only BF16(FP16) are supported.");
   }
+#endif
 }

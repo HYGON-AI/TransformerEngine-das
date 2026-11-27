@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #pragma once
@@ -11,10 +13,17 @@
 #include <optional>
 #include <random>
 #include <vector>
-
+#ifdef __HIP_PLATFORM_AMD__
+#define FP4_TYPE_SUPPORTED 1
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <amd_detail/te_fp4.h>
+#else
 #include <cudaTypedefs.h>
 #define FP4_TYPE_SUPPORTED (CUDA_VERSION >= 12080)
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -22,12 +31,25 @@
 #include <cuda_fp4.h>
 #endif
 #include <cuda_runtime_api.h>
+#endif
 
 #include <transformer_engine/transformer_engine.h>
 #include "util/logging.h"
 
 namespace test {
 using namespace transformer_engine;
+
+inline int blockwise_fp8_block_len() {
+  const char *env = std::getenv("NVTE_BLOCKWISE_FP8_BLOCK_LEN");
+  if (env == nullptr || env[0] == '\0') {
+    return 128;
+  }
+  int value;
+  std::istringstream iss(env);
+  iss >> value;
+  NVTE_CHECK(iss, "Invalid environment variable value");
+  return value;
+}
 
 size_t typeToNumBits(DType type);
 size_t product(const NVTEShape &shape);
@@ -68,9 +90,15 @@ using fp8e4m3 = __nv_fp8_e4m3;
 using fp8e5m2 = __nv_fp8_e5m2;
 using fp8e8m0 = uint8_t;
 #if FP4_TYPE_SUPPORTED
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+using fp4e2m1 = ::transformer_engine::amd_detail::__te_fp4_e2m1;
+using fp4e2m1x2 = ::transformer_engine::amd_detail::__te_fp4x2_e2m1;
+using fp4e2m1x4 = ::transformer_engine::amd_detail::__te_fp4x4_e2m1;
+#else
 using fp4e2m1 = __nv_fp4_e2m1;
 using fp4e2m1x2 = __nv_fp4x2_e2m1;
 using fp4e2m1x4 = __nv_fp4x4_e2m1;
+#endif
 #endif
 
 template <typename T>
@@ -100,7 +128,9 @@ struct TypeInfo {
     struct Helper {
         constexpr static DType getType() {
             constexpr int i = static_cast<int>(current);
-            if (std::is_same<U, typename std::tuple_element<i, types>::type>::value) {
+	    if constexpr (i >= std::tuple_size_v<types>) {
+                return DType::kNumTypes;
+	    } else if (std::is_same<U, typename std::tuple_element<i, types>::type>::value) {
                 return current;
             } else {
                 return Helper<U, static_cast<DType>(i + 1)>::getType();

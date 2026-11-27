@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <transformer_engine/recipe.h>
@@ -103,7 +105,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   }
 
   for (int delta = kThreadsPerWarp / 2; delta > 0; delta /= 2) {
-    float other_amax = __shfl_down_sync(0xFFFFFFFF, amax, delta);
+    float other_amax = __shfl_down_sync(NVTE_WARP_FULL_MASK, amax, delta);
     __builtin_assume(amax >= 0);
     __builtin_assume(other_amax >= 0);
     amax = fmaxf(amax, other_amax);
@@ -133,7 +135,11 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                  const float *global_scale_ptr, const size_t h, const size_t w,
                                  const size_t start_offset, const size_t len) {
   constexpr int kNumOutputElemsPerBank = 4;
+#ifdef __HIP_PLATFORM_AMD__
+  constexpr int kThreadsPerWarp = 64;
+#else
   constexpr int kThreadsPerWarp = 32;
+#endif
   constexpr int kLoopsPerRow = (kTileDim + kThreadsPerWarp - 1) / kThreadsPerWarp;
   constexpr int kNumWarps = kThreadsPerBlock / kThreadsPerWarp;
   constexpr int kRowsPerWarp = (kTileDim + kNumWarps - 1) / kNumWarps;
@@ -149,13 +155,23 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   if (global_encode_scale <= 0.f) {
     global_encode_scale = 1.f;
   }
+#ifdef __HIP_PLATFORM_AMD__
+  const volatile float global_decode_scale = 1.0f / global_encode_scale;
+#else
   const float global_decode_scale = 1.0f / global_encode_scale;
+#endif
 
   float tile_decode_scale = decode_scale_ptr[tile_h * scale_stride_h + tile_w * scale_stride_w];
   tile_decode_scale = static_cast<float>(static_cast<fp8e4m3>(tile_decode_scale));
   constexpr float kFp32Max = 3.402823466e+38F;
+#ifdef __HIP_PLATFORM_AMD__
+  const volatile float denominator = tile_decode_scale * global_decode_scale;
+  float tile_encode_val =
+      (tile_decode_scale > 0.f) ? 1.0f / denominator : kFp32Max;
+#else
   float tile_encode_val =
       (tile_decode_scale > 0.f) ? 1.0f / (tile_decode_scale * global_decode_scale) : kFp32Max;
+#endif
   tile_encode_val = fminf(tile_encode_val, kFp32Max);
   const float2 scale_vec = make_float2(tile_encode_val, tile_encode_val);
 
@@ -179,10 +195,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   }
 
   for (int delta = kThreadsPerWarp / 2; delta > 0; delta /= 2) {
-    bool other = __shfl_down_sync(0xFFFFFFFF, skip_store, delta);
+    bool other = __shfl_down_sync(NVTE_WARP_FULL_MASK, skip_store, delta);
     skip_store = skip_store && other;
   }
-  skip_store = __shfl_sync(0xFFFFFFFF, skip_store, 0);
+  skip_store = __shfl_sync(NVTE_WARP_FULL_MASK, skip_store, 0);
   if (skip_store) {
     return;
   }
@@ -223,8 +239,13 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 
     const float2 in01 = make_float2(vals[0], vals[1]);
     const float2 in23 = make_float2(vals[2], vals[3]);
+#ifdef __HIP_PLATFORM_AMD__
+    const auto packed = fp4e2m1x4(make_float4(vals[0] * scale_vec.x, vals[1] * scale_vec.y,
+                                              vals[2] * scale_vec.x, vals[3] * scale_vec.y));
+#else
     const auto packed =
         transformer_engine::ptx::mul_cvt_fp32_to_fp4_4x<false>(in01, in23, scale_vec, 0);
+#endif
     const uint16_t packed_bits = reinterpret_cast<const uint16_t &>(packed);
 
     for (int pair = 0; pair < 2; ++pair) {

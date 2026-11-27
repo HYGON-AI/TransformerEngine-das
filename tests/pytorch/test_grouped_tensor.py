@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Tests for GroupedTensor class"""
 
@@ -43,8 +45,8 @@ reason_for_no_fp8_block_scaling_grouped = (
     reason_for_no_fp8_block_scaling
     if not fp8_block_scaling_available
     else (
-        "Fused grouped FP8 block-scaling quantize/dequantize is only supported on Hopper"
-        " (SM90-SM99)."
+        "Fused grouped FP8 block-scaling quantize/dequantize on CUDA is only supported"
+        " on Hopper (SM90-SM99)."
     )
 )
 

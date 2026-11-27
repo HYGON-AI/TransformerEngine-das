@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <assert.h>
@@ -376,7 +381,11 @@ int create_communicator_grouped2(communicator **comm, int myrank, int numranks, 
       cudaMalloc(reinterpret_cast<void **>(&(*comm)->flags_baseptr), 2 * GPU_PAGE_SIZE));
   NVTE_CHECK_CUDA(cudaMemset((*comm)->flags_baseptr, 0, 2 * GPU_PAGE_SIZE));
   (*comm)->flags = reinterpret_cast<int *>(
+#ifdef USE_ROCM
+      (reinterpret_cast<uintptr_t>((*comm)->flags_baseptr) + GPU_PAGE_SIZE - 1) & GPU_PAGE_MASK);
+#else
       ((CUdeviceptr)(*comm)->flags_baseptr + GPU_PAGE_SIZE - 1) & GPU_PAGE_MASK);
+#endif
 
   using namespace std;
 
@@ -657,7 +666,12 @@ int register_user_buffer_collective(void **gpubuff, size_t bytes, communicator *
   } else {
 #endif
     if (alloc) {
+#ifdef USE_ROCM
+      // Ref to RCCL
+      NVTE_CHECK_CUDA(hipExtMallocWithFlags(gpubuff, bytes, hipDeviceMallocFinegrained));
+#else
       NVTE_CHECK_CUDA(cudaMalloc(gpubuff, bytes));
+#endif
       NVTE_CHECK_CUDA(cudaMemset(*gpubuff, 0, bytes));
     }
 

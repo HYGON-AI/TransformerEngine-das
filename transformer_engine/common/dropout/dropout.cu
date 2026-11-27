@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <curand.h>
@@ -21,7 +26,13 @@ namespace {
 constexpr size_t rng_chunk_size = 16;
 
 // CUDA block size
+#ifdef __HIP_PLATFORM_AMD__
+constexpr size_t block_size = 256;
+// Chunks processed per thread per grid-stride step (thread coarsening)
+constexpr size_t fwd_coarsen = 2;
+#else
 constexpr size_t block_size = 128;
+#endif
 
 // Vector class to help with vectorized memory accesses
 template <typename T, size_t kSize>
@@ -43,7 +54,21 @@ __device__ __forceinline__ uint32_t bytewise_less_than(uint32_t a, uint32_t b) {
 
   // Bitwise logical op to get answer in MSBs
   // Equivalent logic: result = (a == b) ? !result : b
+#ifdef __HIP_PLATFORM_AMD__
+  // Use HIP vector types for byte-wise parallel comparison
+  union { uint32_t u32; uint8_t bytes[4]; } a_union, b_union;
+  a_union.u32 = a;
+  b_union.u32 = b;
+
+  uint32_t mask = 0;
+  mask |= (a_union.bytes[0] < b_union.bytes[0]) ? 0x80000000U : 0;
+  mask |= (a_union.bytes[1] < b_union.bytes[1]) ? 0x00800000U : 0;
+  mask |= (a_union.bytes[2] < b_union.bytes[2]) ? 0x00008000U : 0;
+  mask |= (a_union.bytes[3] < b_union.bytes[3]) ? 0x00000080U : 0;
+  result = mask;
+#else
   asm("lop3.b32 %0, %1, %2, %3, 0x4D;\n\t" : "=r"(result) : "r"(a), "r"(b), "r"(result));
+#endif
 
   // Mask out everything except MSBs and return
   result &= 0x80808080;
@@ -80,7 +105,56 @@ __device__ __forceinline__ uint16_t make_16bit_mask(uint64_t chunk_idx, uint64_t
 
   return result;
 }
+#ifdef __HIP_PLATFORM_AMD__
+// Dropout forward with FP16/BF16 input and output.
+// Optimizations vs original:
+//   - block_size 128→256, fwd_coarsen=2 chunks/thread: amortizes hiprand_init overhead
+//   - __launch_bounds__(block_size, 4): guides occupancy hint to compiler
+//   - branchless mask apply: eliminates per-element wavefront divergence
+template <typename T>
+__global__ void __launch_bounds__(block_size, 4)
+    dropout_kernel_fwd_f16(const T *__restrict__ input_ptr, T *__restrict__ output_ptr,
+                           uint8_t *__restrict__ mask_ptr,
+                           const uint64_t *__restrict__ rng_state_ptr, size_t num_chunks,
+                           uint32_t bytewise_drop_prob, float scale) {
+  static_assert(sizeof(T) == 2);
 
+  const uint64_t rng_seed = rng_state_ptr[0];
+  const uint64_t rng_offset = rng_state_ptr[1];
+  const size_t gid = threadIdx.x + blockIdx.x * block_size;
+  const size_t nthreads = gridDim.x * block_size;
+
+  // Each thread processes fwd_coarsen chunks per grid-stride step
+  for (size_t base = gid * fwd_coarsen; base < num_chunks; base += nthreads * fwd_coarsen) {
+#pragma unroll
+    for (size_t c = 0; c < fwd_coarsen; c++) {
+      const size_t chunk_idx = base + c;
+      if (chunk_idx >= num_chunks) break;
+
+      // Generate dropout mask
+      auto local_mask =
+          make_16bit_mask(chunk_idx, rng_seed, rng_offset, bytewise_drop_prob);
+      reinterpret_cast<uint16_t *>(mask_ptr)[chunk_idx] = local_mask;
+
+      // Read input data
+      using VectorType = Vector<T, rng_chunk_size>;
+      VectorType local_data;
+      local_data = reinterpret_cast<const VectorType *>(input_ptr)[chunk_idx];
+
+      // Apply dropout: branchless multiply avoids per-element wavefront divergence
+#pragma unroll
+      for (size_t i = 0; i < rng_chunk_size; i++) {
+        float val = static_cast<float>(local_data.entries[i]);
+        val *= scale * static_cast<float>((local_mask >> i) & 1u);
+        local_data.entries[i] = static_cast<T>(val);
+      }
+
+      // Write output data
+      reinterpret_cast<VectorType *>(output_ptr)[chunk_idx] = local_data;
+    }
+  }
+}
+#else
 // Dropout forward with FP16/BF16 input and output.
 template <typename T>
 __global__ void __launch_bounds__(block_size)
@@ -120,6 +194,7 @@ __global__ void __launch_bounds__(block_size)
     reinterpret_cast<VectorType *>(output_ptr)[chunk_idx] = local_data;
   }
 }
+#endif
 
 // Dropout forward with FP8 input and FP16/BF16 output.
 template <typename InputType, typename OutputType>
@@ -249,7 +324,11 @@ void dropout_fwd(const Tensor &input, Tensor &output, Tensor &mask, Tensor &rng_
 
   // CUDA config
   const size_t num_chunks = numel / rng_chunk_size;
+  #ifdef __HIP_PLATFORM_AMD__
+  const size_t num_blocks = DIVUP(num_chunks, block_size * fwd_coarsen);
+  #else
   const size_t num_blocks = DIVUP(num_chunks, block_size);
+  #endif
 
   // Launch kernel depending on input dtype
   if (input.dtype() == DType::kFloat16 || input.dtype() == DType::kBFloat16) {
@@ -266,8 +345,7 @@ void dropout_fwd(const Tensor &input, Tensor &output, Tensor &mask, Tensor &rng_
     NVTE_CHECK_CUDA(cudaGetLastError());
   } else if (input.dtype() == DType::kFloat8E4M3 || input.dtype() == DType::kFloat8E5M2) {
     NVTE_CHECK(input.scale_inv.dptr != nullptr, "Input tensor scale-inverse is not allocated.");
-    TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
-        input.dtype(), InputType,
+    TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(input.dtype(), InputType,
         TRANSFORMER_ENGINE_TYPE_SWITCH_16BIT(
             output.dtype(), OutputType,
             dropout_kernel_fwd_fp8<InputType, OutputType><<<num_blocks, block_size, 0, stream>>>(

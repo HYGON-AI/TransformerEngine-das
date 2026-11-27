@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize_mxfp8_spec.cuh
@@ -610,6 +612,13 @@ enum class ColwiseReduceMax : int32_t {
   Num = 4
 };
 
+#ifdef __HIP_PLATFORM_AMD__
+template <typename T>
+constexpr T constexpr_max(T a, T b) {
+    return a > b ? a : b;
+}
+#endif
+
 // 32x32
 template <typename _IType, typename _OType>
 struct CastTraits<_IType, _OType, /*rowwise=*/true, /*colwise=*/true> {
@@ -631,10 +640,15 @@ struct CastTraits<_IType, _OType, /*rowwise=*/true, /*colwise=*/true> {
   using rowWarpDim = Layout<rowThreadLayout::M, rowThreadLayout::N * rowChunkElems>;
   using colWarpDim = Layout<colThreadLayout::M * colChunkElems, colThreadLayout::N>;
   using warpDim =
+#ifdef __HIP_PLATFORM_AMD__
+      Layout<constexpr_max(rowWarpDim::M, colWarpDim::M), constexpr_max(rowWarpDim::N, colWarpDim::N)>;
+#else
       Layout<std::max(rowWarpDim::M, colWarpDim::M), std::max(rowWarpDim::N, colWarpDim::N)>;
+#endif
 
   static constexpr bool _tma_swizzle = true;
   using warpLayout = Layout<1, 2>;
+#ifndef __HIP_PLATFORM_AMD__
   static_assert(_tma_swizzle ? (warpLayout::N == 2) : true);
   static constexpr CUtensorMapSwizzle input_swizzle_pattern =
       _tma_swizzle ? CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B
@@ -643,6 +657,7 @@ struct CastTraits<_IType, _OType, /*rowwise=*/true, /*colwise=*/true> {
   static constexpr CUtensorMapSwizzle output_swizzle_pattern =
       _tma_swizzle ? CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B
                    : CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_NONE;
+#endif
 
   using blockIterDim = Layout<warpLayout::M * warpDim::M, warpLayout::N * warpDim::N>;
 
@@ -724,6 +739,7 @@ struct CastTraits<_IType, _OType, /*rowwise=*/true, /*colwise=*/true> {
                                         smem_alignment + smem_rowwise_scale + smem_colwise_reduce);
 };
 
+#ifndef __HIP_PLATFORM_AMD__
 // Standalone trait for the non-warp-specialized rowwise+colwise cast_only kernel.
 // Exposes numStages, iterM, iterN, and the two colwise-scale features as
 // caller-controllable template axes. Both colwise flags default to true,
@@ -1988,6 +2004,8 @@ __global__ void quantize_mxfp8_kernel_cast_only(
 
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }  // NOLINT(readability/fn_size)
+}
+#endif
 
 }  // namespace specialized
 }  // namespace quantize_kernel

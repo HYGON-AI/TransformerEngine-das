@@ -1,6 +1,9 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 """Multi-process PyTorch EP tests, launched via torchrun (one process per GPU)."""
 
 import os
@@ -10,6 +13,7 @@ import unittest
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.ep import (
@@ -179,7 +183,7 @@ class TestEP(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        if _device_sm() < 90:
+        if not IS_HIP_EXTENSION and _device_sm() < 90:
             raise unittest.SkipTest(f"NCCL EP requires SM>=90 (got SM{_device_sm()})")
         cls.cfg = _make_cfg()
         cls.ep_group = _build_ep_group()

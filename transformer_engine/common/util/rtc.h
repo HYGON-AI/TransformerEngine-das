@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_UTIL_RTC_H_
@@ -26,6 +28,12 @@
 namespace transformer_engine {
 
 namespace rtc {
+
+#ifdef USE_ROCM
+using FunctionAttribute = hipFunction_attribute;
+#else
+using FunctionAttribute = CUfunction_attribute;
+#endif
 
 /*! \brief Whether NVRTC support is enabled
  *
@@ -86,10 +94,10 @@ class Kernel {
    */
   void set_function_cache_config(int device_id, CUfunc_cache cache_config);
 
-  /*! \brief Set a kernel function attribute (driver-API wrapper of
-   *  cuFuncSetAttribute, e.g. for dynamic shared memory size).
+  /*! \brief Set a kernel function attribute via the CUDA/HIP driver API,
+   *  e.g. the maximum dynamic shared memory size.
    */
-  void set_function_attribute(int device_id, CUfunction_attribute attr, int value);
+  void set_function_attribute(int device_id, FunctionAttribute attr, int value);
 
   /*! \brief Wrapper of cuOccupancyMaxActiveBlocksPerMultiprocessor for a
    *  runtime-compiled function.
@@ -192,8 +200,8 @@ class KernelManager {
    */
   void set_cache_config(const std::string &kernel_label, CUfunc_cache cache_config);
 
-  /*! \brief Set a function attribute (e.g. cuFuncAttributeMaxDynamicSharedMemorySize). */
-  void set_function_attribute(const std::string &kernel_label, CUfunction_attribute attr,
+  /*! \brief Set a CUDA/HIP driver function attribute for a compiled kernel. */
+  void set_function_attribute(const std::string &kernel_label, FunctionAttribute attr,
                               int value);
 
   /*! \brief Query cuOccupancyMaxActiveBlocksPerMultiprocessor for a compiled kernel. */

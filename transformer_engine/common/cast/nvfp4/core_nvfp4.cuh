@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file core_nvfp4.cuh
@@ -11,9 +16,14 @@
 #ifndef TRANSFORMER_ENGINE_CORE_NVFP4_CUH_
 #define TRANSFORMER_ENGINE_CORE_NVFP4_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <limits>
 
@@ -23,9 +33,13 @@
 #include "../../util/ptx.cuh"
 #include "../../utils.cuh"
 
+#ifdef __HIP_PLATFORM_AMD__
+#include "amd_detail/te_fp4.h"
+#else
 #if FP4_TYPE_SUPPORTED
 #include <cuda_fp4.h>
 #endif  // FP4_TYPE_SUPPORTED
+#endif
 
 namespace transformer_engine {
 namespace dispatch {

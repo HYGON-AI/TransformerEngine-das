@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "util/math.h"
@@ -90,7 +92,12 @@ inline __device__ void cast_and_transpose_regs_optimized(const CVec (&in)[NVEC_O
 #pragma unroll
     for (unsigned int j = 0; j < NVEC_IN; ++j) {
       CType elt = step_dbias.data.elt[j];
+#ifdef __HIP_PLATFORM_AMD__
+      elt = __shfl(elt, dbias_shfl_src_lane, THREADS_PER_WARP);  // shuffle data in a warp
+      __syncthreads();
+#else
       elt = __shfl_sync(0xffffffff, elt, dbias_shfl_src_lane);  // shuffle data in a warp
+#endif
       out_dbias.data.elt[j] += elt;
     }
   }

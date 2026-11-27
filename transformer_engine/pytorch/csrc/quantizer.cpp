@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <cuda_runtime_api.h>
@@ -194,7 +199,13 @@ py::handle grouped_tensor_python_class(const bool internal) {
 
 }  // namespace
 
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+constexpr size_t NVFP4_BLOCK_SIZE = 32;
+constexpr DType NVFP4_SCALE_DTYPE = DType::kFloat8E8M0;
+#else
 constexpr size_t NVFP4_BLOCK_SIZE = 16;
+constexpr DType NVFP4_SCALE_DTYPE = DType::kFloat8E4M3;
+#endif
 constexpr size_t MXFP8_BLOCK_SIZE = 32;
 
 Quantizer::Quantizer(const py::handle& quantizer) {
@@ -1447,7 +1458,7 @@ std::vector<size_t> Float8BlockQuantizer::get_scale_shape(const std::vector<size
 
   size_t k_dim = shape.size() == 0 ? 1u : shape.back();
   size_t m_dim = numel / k_dim;
-  constexpr size_t kBlockLen = 128;
+  size_t kBlockLen = static_cast<size_t>(blockwise_fp8_block_len());
 
   std::vector<size_t> scale_shape;
 
@@ -1935,14 +1946,22 @@ bool NVFP4Quantizer::is_eligible_for_rht_cast_fusion(const std::vector<size_t>& 
                                                      bool for_grouped_kernel) {
   const auto [rows, cols] = get_2d_dims(shape);
   const size_t row_align = for_grouped_kernel ? 128 : 64;
+#ifdef __HIP_PLATFORM_AMD__
+  return rows % row_align == 0 && cols % 128 == 0;
+#else
   return rows % row_align == 0 && cols % 128 == 0 && transformer_engine::cuda::sm_arch() >= 100 &&
          transformer_engine::cuda::sm_arch() <= 110;
+#endif
 }
 
 bool NVFP4Quantizer::is_eligible_for_2d_swizzle_fusion(const std::vector<size_t>& shape) {
   const auto [rows, cols] = get_2d_dims(shape);
+#ifdef __HIP_PLATFORM_AMD__
+  return rows % 128 == 0 && cols % 128 == 0;
+#else
   return rows % 128 == 0 && cols % 128 == 0 && transformer_engine::cuda::sm_arch() >= 100 &&
          transformer_engine::cuda::sm_arch() <= 110;
+#endif
 }
 
 namespace {
@@ -1977,8 +1996,12 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
 
   // Swizzled SF is emitted directly by the RHT cast-fusion kernel or by the plain
   // 2D quantize kernel (for aligned shapes); other quantize paths reject it and go
-  // through the standalone post-quantize swizzle pass instead.
+  // through the standalone post-quantize swizzle pass instead..
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  const bool with_gemm_swizzled_scales = this->optimize_for_gemm;
+#else
   const bool with_gemm_swizzled_scales = nvfp4_emits_gemm_swizzled_scales(*this, shape);
+#endif
   NVTE_CHECK(flat_first_dim % NVFP4_BLOCK_SIZE == 0, "First dim for NVFP4 must be divisible by ",
              NVFP4_BLOCK_SIZE, " (got shape=", shape, ")");
   NVTE_CHECK(flat_last_dim % NVFP4_BLOCK_SIZE == 0,
@@ -2102,7 +2125,7 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
   TensorWrapper out_cpp(NVTE_NVFP4_1D_SCALING);
   if (rowwise_usage) {
     out_cpp.set_rowwise_data(rowwise_data_tensor.data_ptr(), DType::kFloat4E2M1, shape);
-    out_cpp.set_rowwise_scale_inv(rowwise_scale_inv_tensor.data_ptr(), DType::kFloat8E4M3,
+    out_cpp.set_rowwise_scale_inv(rowwise_scale_inv_tensor.data_ptr(), NVFP4_SCALE_DTYPE,
                                   rowwise_scale_inv_shape);
     out_cpp.set_amax(amax_rowwise.data_ptr(), DType::kFloat32, getTensorShape(amax_rowwise));
   }
@@ -2113,7 +2136,7 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
     auto col_data_shape_fp4 = make_transpose_shape<size_t>(shape_2d);
     out_cpp.set_columnwise_data(columnwise_data_tensor.data_ptr(), DType::kFloat4E2M1,
                                 col_data_shape_fp4);
-    out_cpp.set_columnwise_scale_inv(columnwise_scale_inv_tensor.data_ptr(), DType::kFloat8E4M3,
+    out_cpp.set_columnwise_scale_inv(columnwise_scale_inv_tensor.data_ptr(), NVFP4_SCALE_DTYPE,
                                      columnwise_scale_inv_shape);
     out_cpp.set_columnwise_amax(amax_columnwise.data_ptr(), DType::kFloat32,
                                 getTensorShape(amax_columnwise));
@@ -2307,9 +2330,12 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::convert_and_update_tensor(
 
   // Swizzled SF is emitted directly by the RHT cast-fusion kernel or by the plain
   // 2D quantize kernel (for aligned shapes); other quantize paths reject it and go
-  // through the standalone post-quantize swizzle pass instead.
+  // through the standalone post-quantize swizzle pass instead..
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  const bool with_gemm_swizzled_scales = this->optimize_for_gemm;
+#else
   const bool with_gemm_swizzled_scales = nvfp4_emits_gemm_swizzled_scales(*this, shape);
-
+#endif
   const bool row_scaled_nvfp4 = this->row_scaled_nvfp4;
   const bool nvfp4_use_4over6 = this->nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
   const int nvfp4_e4m3_max = this->nvfp4_e4m3_max;
@@ -2407,7 +2433,7 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::convert_and_update_tensor(
   TensorWrapper out_cpp(NVTE_NVFP4_1D_SCALING);
   if (rowwise_usage) {
     out_cpp.set_rowwise_data(rowwise_data->data_ptr(), DType::kFloat4E2M1, shape);
-    out_cpp.set_rowwise_scale_inv(rowwise_scale_inv->data_ptr(), DType::kFloat8E4M3,
+    out_cpp.set_rowwise_scale_inv(rowwise_scale_inv->data_ptr(), NVFP4_SCALE_DTYPE,
                                   getTensorShape(*rowwise_scale_inv));
     out_cpp.set_amax(amax_rowwise->data_ptr(), DType::kFloat32, getTensorShape(*amax_rowwise));
   }
@@ -2418,7 +2444,7 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::convert_and_update_tensor(
     auto col_data_shape_fp4 = make_transpose_shape<size_t>(shape_2d);
     out_cpp.set_columnwise_data(columnwise_data->data_ptr(), DType::kFloat4E2M1,
                                 col_data_shape_fp4);
-    out_cpp.set_columnwise_scale_inv(columnwise_scale_inv->data_ptr(), DType::kFloat8E4M3,
+    out_cpp.set_columnwise_scale_inv(columnwise_scale_inv->data_ptr(), NVFP4_SCALE_DTYPE,
                                      getTensorShape(*columnwise_scale_inv));
     out_cpp.set_columnwise_amax(amax_columnwise->data_ptr(), DType::kFloat32,
                                 getTensorShape(*amax_columnwise));
@@ -2457,6 +2483,9 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
                                        out_identity_scale_inv.shape);
     out_identity.set_amax(out_identity_amax.data_ptr, static_cast<DType>(out_identity_amax.dtype),
                           out_identity_amax.shape);
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    out_identity.set_with_gemm_swizzled_scales(out.get_with_gemm_swizzled_scales());
+#endif
 
     NVTE_SCOPED_GIL_RELEASE(
         { nvte_quantize_v2(input.data(), out_identity.data(), quant_config, stream); });
@@ -2488,6 +2517,9 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     out_transpose.set_amax(out_columnwise_amax.data_ptr,
                            static_cast<DType>(out_columnwise_amax.dtype),
                            out_columnwise_amax.shape);
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+    out_transpose.set_with_gemm_swizzled_scales(out.get_with_gemm_swizzled_scales());
+#endif
 
     // Invoking fallback RHT kernel unfused.
     NVTE_SCOPED_GIL_RELEASE({
@@ -2555,6 +2587,9 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   }
   quant_config.set_nvfp4_2d_quantization(this->with_2d_quantization);
   quant_config.set_stochastic_rounding(this->stochastic_rounding);
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  quant_config.set_force_pow_2_scales(true);
+#endif
   quant_config.set_nvfp4_4over6_mode(this->nvfp4_4over6_mode);
   quant_config_columnwise.set_nvfp4_4over6_mode(this->nvfp4_4over6_mode);
 
@@ -2581,9 +2616,15 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   }
 
   // Restriction for the RHT cast fusion kernel because we are using MMA hardware for computing RHT
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  const bool eligible_for_rht_cast_fusion =
+      input.dtype() == DType::kBFloat16 && rows % 32 == 0 && cols % 16 == 0 &&
+      !this->stochastic_rounding && !this->with_2d_quantization;
+#else
   const bool eligible_for_rht_cast_fusion =
       input.dtype() == DType::kBFloat16 &&
       NVFP4Quantizer::is_eligible_for_rht_cast_fusion(convertShape(input.shape()));
+#endif
 
   // Stochastic rounding
   // When both rowwise and columnwise quantization are used with RHT,
@@ -2623,10 +2664,13 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
       quant_config_columnwise.set_stochastic_rounding(true);
       quant_config_columnwise.set_rng_state(te_rng_state_columnwise.data());
       quant_config_columnwise.set_nvfp4_2d_quantization(this->with_2d_quantization);
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+      quant_config_columnwise.set_force_pow_2_scales(true);
+#endif
     }
   }
-
   // Compute amax.
+#if !(defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
   if (this->with_rht) {
     if (input.dtype() != DType::kBFloat16) {
       NVTE_ERROR("RHT is only supported for bfloat16 input, got dtype enum value ",
@@ -2673,8 +2717,8 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
       }
     }
   }
-
   reduce_amaxes();
+#endif  // !(defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED)
 
   // Fast math toggle: RHT transform can be accelerated
   // What math is accelerated? Only the high precision math, so numerical impact is minimal

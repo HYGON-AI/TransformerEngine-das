@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import argparse
 import datetime
@@ -15,8 +17,8 @@ from utils import run_distributed
 
 import pytest
 import torch
-from torch import nn
 import torch.distributed as dist
+from torch import nn
 
 from transformer_engine.common.recipe import (
     DelayedScaling,
@@ -939,7 +941,8 @@ def run_parallel_tests() -> None:
 
     quantizations = []
     if is_fp8_available():
-        quantizations.extend(["fp8", "fp8_cs"])
+        quantizations.append("fp8")
+        quantizations.append("fp8_cs")
     if is_fp8_block_scaling_available():
         quantizations.append("fp8_block")
     if is_mxfp8_available():

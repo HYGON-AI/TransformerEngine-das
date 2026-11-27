@@ -1,18 +1,26 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Distributed Newton-Schulz test worker.
 
-Launched via torchrun from test_newton_schulz.py.
+Launched via torchrun on CUDA or mpirun on ROCm from test_newton_schulz.py.
 """
 
 import argparse
+import os
+import socket
 import sys
 
 import torch
 import torch.distributed as dist
 from torch.distributed.elastic.multiprocessing.errors import record
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch.newton_schulz import (
     CusolverMpCtx,
@@ -47,10 +55,30 @@ def main():
     parser.add_argument("--rtol", type=float, default=1e-2)
     args = parser.parse_args()
 
-    dist.init_process_group(backend="nccl")
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-    torch.cuda.set_device(rank)
+    mpi_group = None  # Keep ProcessGroupMPI alive until the NCCL group is destroyed.
+    if IS_HIP_EXTENSION:
+        if "OMPI_COMM_WORLD_SIZE" not in os.environ:
+            raise RuntimeError("hipSolverMP Newton-Schulz tests must be launched with mpirun")
+        rank = int(os.environ["OMPI_COMM_WORLD_RANK"])
+        world_size = int(os.environ["OMPI_COMM_WORLD_SIZE"])
+        local_rank = int(os.environ["OMPI_COMM_WORLD_LOCAL_RANK"])
+        torch.cuda.set_device(local_rank)
+        master_addr = os.getenv("MASTER_ADDR", socket.gethostbyname(socket.gethostname()))
+        master_port = os.getenv("MASTER_PORT", "29571")
+        dist.init_process_group(
+            backend="nccl",
+            rank=rank,
+            world_size=world_size,
+            init_method=f"tcp://{master_addr}:{master_port}",
+        )
+        if not dist.is_mpi_available():
+            raise RuntimeError("hipSolverMP requires PyTorch to be built with MPI support")
+        mpi_group = dist.new_group(backend="mpi")
+    else:
+        dist.init_process_group(backend="nccl")
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        torch.cuda.set_device(rank)
 
     dtype = torch.float32 if args.dtype == "float32" else torch.bfloat16
     m = args.matrix_rows

@@ -2,9 +2,17 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <assert.h>
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#endif
 #include <cuda_fp8.h>
 #include <transformer_engine/multi_tensor.h>
 #include <transformer_engine/transformer_engine.h>
@@ -27,6 +35,7 @@ typedef enum {
 using MATH_T = float;
 using fp8e4m3 = __nv_fp8_e4m3;
 using fp8e5m2 = __nv_fp8_e5m2;
+using transformer_engine::DType;
 
 template <typename T>
 struct is_fp8 : std::false_type {};
@@ -152,7 +161,10 @@ struct AdamFunctorMaster {
           if constexpr (is_fp8_type) {
             __builtin_assume(fp8_data.max >= 0);
             fp8_data.max = fmaxf(fabsf(r_p[ii]), fp8_data.max);
-            p[i] = static_cast<PARAM_T>(r_p[ii] * fp8_data.scale);
+            const MATH_T scaled = r_p[ii] * fp8_data.scale;
+
+              p[i] = static_cast<PARAM_T>(scaled);
+
           } else {
             p[i] = static_cast<PARAM_T>(r_p[ii]);
           }
@@ -651,8 +663,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
               g_in_type_te, g_in_type,
               TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                   moment_type_te, moment_type,
-                  multi_tensor_apply<4>(
-                      (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
+                  multi_tensor_apply<BLOCK_SIZE, 4>((int64_t)chunk_size, noop_flag, tensor_lists,
                       AdamFunctor<p_in_type, g_in_type, float, moment_type, int64_t>(), stream,
                       beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                       (adamMode_t)mode, weight_decay);)));
@@ -664,8 +675,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
               g_in_type_te, g_in_type,
               TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                   moment_type_te, moment_type,
-                  multi_tensor_apply<5>(
-                      (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
+                  multi_tensor_apply<BLOCK_SIZE, 5>((int64_t)chunk_size, noop_flag, tensor_lists,
                       AdamFunctorMaster<p_in_type, g_in_type, float, moment_type, int64_t>(),
                       stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                       (adamMode_t)mode, weight_decay);)));
@@ -679,8 +689,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
               g_in_type_te, g_in_type,
               TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                   moment_type_te, moment_type,
-                  multi_tensor_apply<4>(
-                      BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+                  multi_tensor_apply<BLOCK_SIZE, 4>(chunk_size, noop_flag, tensor_lists,
                       AdamFunctor<p_in_type, g_in_type, float, moment_type, int32_t>(), stream,
                       beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                       (adamMode_t)mode, weight_decay);)));
@@ -692,8 +701,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
               g_in_type_te, g_in_type,
               TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                   moment_type_te, moment_type,
-                  multi_tensor_apply<5>(
-                      BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+                  multi_tensor_apply<BLOCK_SIZE, 5>(chunk_size, noop_flag, tensor_lists,
                       AdamFunctorMaster<p_in_type, g_in_type, float, moment_type, int32_t>(),
                       stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                       (adamMode_t)mode, weight_decay);)));
@@ -758,8 +766,7 @@ void multi_tensor_adam_param_remainder_cuda(int chunk_size, Tensor noop_flag,
       g_in_type_te, g_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
           moment_type_te, moment_type,
-          multi_tensor_apply<5>(
-              (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
+          multi_tensor_apply<BLOCK_SIZE, 5>((int64_t)chunk_size, noop_flag, tensor_lists,
               AdamFunctorMasterParamRemainder<g_in_type, float, moment_type, int64_t>(), stream,
               beta1, beta2, bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode,
               weight_decay);));
@@ -835,23 +842,41 @@ void multi_tensor_adam_fp8_cuda(int chunk_size, Tensor noop_flag,
 
   // Launch kernel
   if (requires_64bit_indexing) {
+#ifdef __HIP_PLATFORM_AMD__
     TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
         fp8_dtype, FP8_T,
         TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
             g_in_type_te, g_in_type,
-            multi_tensor_apply<5, true>(
-                (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
+            multi_tensor_apply<BLOCK_SIZE, 5, true>((int64_t)chunk_size, noop_flag, tensor_lists,
                 AdamFunctorMaster<FP8_T, g_in_type, float, float, int64_t>(), stream, beta1, beta2,
                 bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode, weight_decay);));
-  } else {
+#else
     TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
         fp8_dtype, FP8_T,
         TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
             g_in_type_te, g_in_type,
-            multi_tensor_apply<5, true>(
-                BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+            multi_tensor_apply<BLOCK_SIZE, 5, true>((int64_t)chunk_size, noop_flag, tensor_lists,
+                AdamFunctorMaster<FP8_T, g_in_type, float, float, int64_t>(), stream, beta1, beta2,
+                bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode, weight_decay);));
+#endif
+  } else {
+#ifdef __HIP_PLATFORM_AMD__
+    TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
+        fp8_dtype, FP8_T,
+        TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+            g_in_type_te, g_in_type,
+            multi_tensor_apply<BLOCK_SIZE, 5, true>(chunk_size, noop_flag, tensor_lists,
                 AdamFunctorMaster<FP8_T, g_in_type, float, float, int32_t>(), stream, beta1, beta2,
                 bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode, weight_decay);));
+#else
+    TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
+        fp8_dtype, FP8_T,
+        TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+            g_in_type_te, g_in_type,
+            multi_tensor_apply<BLOCK_SIZE, 5, true>(chunk_size, noop_flag, tensor_lists,
+                AdamFunctorMaster<FP8_T, g_in_type, float, float, int32_t>(), stream, beta1, beta2,
+                bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode, weight_decay);));
+#endif
   }
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
@@ -902,7 +927,7 @@ void multi_tensor_adam_capturable_cuda(int chunk_size, Tensor noop_flag,
       tensor_lists[0][0]->dtype(), dtype,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
           moment_type_te, moment_type,
-          multi_tensor_apply<4>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+          multi_tensor_apply<BLOCK_SIZE, 4>(chunk_size, noop_flag, tensor_lists,
                                 AdamCapturableFunctor<dtype, float, moment_type>(), stream, beta1,
                                 beta2, reinterpret_cast<int *>(step.data.dptr), bias_correction,
                                 epsilon, reinterpret_cast<float *>(lr.data.dptr), (adamMode_t)mode,
@@ -960,7 +985,7 @@ void multi_tensor_adam_capturable_master_cuda(int chunk_size, Tensor noop_flag,
       tensor_lists[0][0]->dtype(), dtype,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
           moment_type_te, moment_type,
-          multi_tensor_apply<5>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+          multi_tensor_apply<BLOCK_SIZE, 5>(chunk_size, noop_flag, tensor_lists,
                                 AdamCapturableMasterFunctor<dtype, float, moment_type>(), stream,
                                 beta1, beta2, reinterpret_cast<int *>(step.data.dptr),
                                 bias_correction, epsilon, reinterpret_cast<float *>(lr.data.dptr),

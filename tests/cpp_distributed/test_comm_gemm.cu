@@ -2,16 +2,56 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
-#include <cublasmp.h>
+#ifdef USE_ROCM
+#include <hip/hip_runtime_api.h>
+#ifndef cudaStream_t
+using cudaStream_t = hipStream_t;
+#endif
+#ifndef cudaSetDevice
+#define cudaSetDevice hipSetDevice
+#endif
+#ifndef cudaMemcpy
+#define cudaMemcpy hipMemcpy
+#endif
+#ifndef cudaMemcpyDefault
+#define cudaMemcpyDefault hipMemcpyDefault
+#endif
+#ifndef cudaStreamCreate
+#define cudaStreamCreate hipStreamCreate
+#endif
+#ifndef cudaStreamSynchronize
+#define cudaStreamSynchronize hipStreamSynchronize
+#endif
+#ifndef cudaStreamDestroy
+#define cudaStreamDestroy hipStreamDestroy
+#endif
+#ifndef cudaDeviceSynchronize
+#define cudaDeviceSynchronize hipDeviceSynchronize
+#endif
+#else
 #include <cuda.h>
+#endif
 #include <gtest/gtest.h>
 #include <mpi.h>
+#ifdef USE_ROCM
+#include <rccl/rccl.h>
+#include <transformer_engine/comm_gemm_hip.h>
+#include <transformer_engine/gemm_hip.h>
+#include <transformer_engine/transformer_engine_hip.h>
+#else
 #include <nccl.h>
 #include <transformer_engine/comm_gemm.h>
 #include <transformer_engine/gemm.h>
 #include <transformer_engine/transformer_engine.h>
+#include <cublasmp.h>
+#endif
 
 #include <iostream>
 #include <limits>
@@ -20,8 +60,13 @@
 #include <string>
 #include <vector>
 
+#ifdef USE_ROCM
+#include "../cpp/test_common_hip.h"
+#include "common_hip.h"
+#else
 #include "../cpp/test_common.h"
 #include "common.h"
+#endif
 
 using transformer_engine::DType;
 using transformer_engine::TypeInfo;
@@ -45,6 +90,7 @@ using transformer_engine::TypeInfo;
     }                                                                                 \
   } while (false)
 
+#ifndef USE_ROCM
 #define CHECK_CU(expr)                                          \
   do {                                                          \
     CUresult err = (expr);                                      \
@@ -55,6 +101,7 @@ using transformer_engine::TypeInfo;
       EXPECT_TRUE(false) << "CU error: " << err << ": " << str; \
     }                                                           \
   } while (false)
+#endif
 
 int main(int argc, char* argv[]) {
   ::testing::InitGoogleTest(&argc, argv);
@@ -65,11 +112,24 @@ int main(int argc, char* argv[]) {
 }
 
 int GetDeviceComputeCapability(int device_id) {
+#ifdef USE_ROCM
+  int major{};
+  int minor{};
+  hipError_t err_major =
+      hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, device_id);
+  hipError_t err_minor =
+      hipDeviceGetAttribute(&minor, hipDeviceAttributeComputeCapabilityMinor, device_id);
+  if (err_major != hipSuccess || err_minor != hipSuccess) {
+    return 0;
+  }
+  return major * 10 + minor;
+#else
   int major{};
   int minor{};
   CHECK_CU(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device_id));
   CHECK_CU(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device_id));
   return major * 10 + minor;
+#endif
 }
 
 template <typename T>
@@ -225,6 +285,203 @@ float GetScale(float amax) {
   return static_cast<float>(static_cast<T>(std::numeric_limits<float>::max())) / amax;
 }
 
+#ifdef USE_ROCM
+/** Flux AG/RS FP8 asm kernels are built for gfx938 only (flux ag_gemm/gemm_rs). */
+inline bool FluxFp8KernelsAvailable() {
+  hipDeviceProp_t props{};
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess) return false;
+  if (hipGetDeviceProperties(&props, dev) != hipSuccess) return false;
+  std::string arch(props.gcnArchName);
+  const auto colon = arch.find(':');
+  if (colon != std::string::npos) arch.resize(colon);
+  return arch == "gfx938";
+}
+
+/** Upload row-major host matrix as NVTE shape [rows, cols] (matches Flux checks on shape[0],
+ *  shape[1] in transformer_engine/common/comm_gemm/flux_comm_gemm.cpp). */
+template <typename T>
+test::Tensor MakeRowMajorMatrix(std::vector<T> host_row_major, size_t rows, size_t cols,
+                                float scale) {
+  NVTE_CHECK(host_row_major.size() == rows * cols);
+  test::Tensor ret("", std::vector<size_t>{rows, cols}, TypeInfo<T>::dtype);
+  ret.set_scale(scale);
+  ret.set_scale_inv(1.0 / scale);
+  NVTE_CHECK_CUDA(cudaMemcpy(ret.rowwise_dptr(), host_row_major.data(),
+                             host_row_major.size() * sizeof(T), cudaMemcpyDefault));
+  return ret;
+}
+
+template <typename T>
+test::Tensor MakeZerosMatrix(size_t rows, size_t cols, float scale) {
+  std::vector<T> host(rows * cols, static_cast<T>(0));
+  return MakeRowMajorMatrix(std::move(host), rows, cols, scale);
+}
+
+/** Slice A for AG-GEMM: each rank gets rows [rank*m_rank, (rank+1)*m_rank), all k columns.
+ *  adata is the column-major [M, K] buffer (same memory layout as row-major [K, M]). */
+template <typename T>
+std::vector<T> FluxAgSliceA(const std::vector<T>& adata, int rank, size_t m, size_t k,
+                          size_t m_rank) {
+  std::vector<T> buf(m_rank * k);
+  for (size_t lr = 0; lr < m_rank; lr++) {
+    const size_t gr = static_cast<size_t>(rank) * m_rank + lr;
+    for (size_t cc = 0; cc < k; cc++) {
+      buf[lr * k + cc] = adata[cc * m + gr];
+    }
+  }
+  return buf;
+}
+
+/** A block [k, m_rank] row-major for AG TN swap (transpose_weight=true, AG_NN, FP16/BF16).
+ *  adata is the TN k×m column-major buffer (A(p,i)=adata[i*k+p]). */
+template <typename T>
+std::vector<T> FluxAgSliceAKM(const std::vector<T>& adata, int rank, size_t m, size_t k,
+                              size_t m_rank) {
+  std::vector<T> buf(k * m_rank);
+  for (size_t lr = 0; lr < m_rank; lr++) {
+    const size_t gr = static_cast<size_t>(rank) * m_rank + lr;
+    for (size_t p = 0; p < k; p++) {
+      buf[p * m_rank + lr] = adata[gr * k + p];
+    }
+  }
+  return buf;
+}
+
+/** A block [m_rank, k] row-major for AG TN swap (transpose_weight=false, AG_TN, FP8).
+ *  Flux FP8 forbids transpose_weight=true (ag_gemm.cpp); same C^T=B^T*A via TN-layout weight. */
+template <typename T>
+std::vector<T> FluxAgSliceATnAsNK(const std::vector<T>& adata, int rank, size_t m, size_t k,
+                                  size_t m_rank) {
+  std::vector<T> buf(m_rank * k);
+  for (size_t lr = 0; lr < m_rank; lr++) {
+    const size_t gr = static_cast<size_t>(rank) * m_rank + lr;
+    for (size_t p = 0; p < k; p++) {
+      buf[lr * k + p] = adata[gr * k + p];
+    }
+  }
+  return buf;
+}
+
+/** Slice A for GemmRS NN: each rank gets columns [rank*k_rank, (rank+1)*k_rank), all m rows.
+ *  adata is the column-major [M, K] buffer (same memory layout as row-major [K, M]). */
+template <typename T>
+std::vector<T> FluxRsSliceA(const std::vector<T>& adata, int rank, size_t m, size_t k_rank) {
+  std::vector<T> buf(m * k_rank);
+  for (size_t gr = 0; gr < m; gr++) {
+    for (size_t lc = 0; lc < k_rank; lc++) {
+      const size_t gc = static_cast<size_t>(rank) * k_rank + lc;
+      buf[gr * k_rank + lc] = adata[gc * m + gr];
+    }
+  }
+  return buf;
+}
+
+/** RS TN: input is A^T (m×k), k-sharded → (m, k_rank). adata is TN k×m (A(p,i)=adata[i*k+p]). */
+template <typename T>
+std::vector<T> FluxRsSliceATn(const std::vector<T>& adata, int rank, size_t m, size_t k,
+                              size_t k_rank) {
+  std::vector<T> buf(m * k_rank);
+  for (size_t gr = 0; gr < m; gr++) {
+    for (size_t lc = 0; lc < k_rank; lc++) {
+      const size_t gc = static_cast<size_t>(rank) * k_rank + lc;
+      buf[gr * k_rank + lc] = adata[gr * k + gc];
+    }
+  }
+  return buf;
+}
+
+template <typename T>
+std::vector<T> FluxAgSliceBNN(const std::vector<T>& bdata, int rank, size_t k, size_t n_rank) {
+  std::vector<T> buf(n_rank * k);
+  for (size_t lc = 0; lc < n_rank; lc++) {
+    const size_t gj = static_cast<size_t>(rank) * n_rank + lc;
+    for (size_t gi = 0; gi < k; gi++) {
+      buf[lc * k + gi] = bdata[gj * k + gi];
+    }
+  }
+  return buf;
+}
+
+template <typename T>
+std::vector<T> FluxAgSliceBNT(const std::vector<T>& bdata, int rank, size_t k, size_t n,
+                              size_t n_rank) {
+  std::vector<T> buf(k * n_rank);
+  for (size_t lc = 0; lc < n_rank; lc++) {
+    const size_t gj = static_cast<size_t>(rank) * n_rank + lc;
+    for (size_t tk = 0; tk < k; tk++) {
+      buf[tk * n_rank + lc] = bdata[tk * n + gj];
+    }
+  }
+  return buf;
+}
+
+template <typename T>
+std::vector<T> FluxRsSliceBNN(const std::vector<T>& bdata, int rank, size_t k_rank, size_t k,
+                              size_t n) {
+  std::vector<T> buf(n * k_rank);
+  for (size_t j = 0; j < n; j++) {
+    for (size_t lc = 0; lc < k_rank; lc++) {
+      const size_t gi = static_cast<size_t>(rank) * k_rank + lc;
+      buf[j * k_rank + lc] = bdata[j * k + gi];
+    }
+  }
+  return buf;
+}
+
+template <typename T>
+std::vector<T> FluxRsSliceBNT(const std::vector<T>& bdata, int rank, size_t k_rank,
+                              size_t /*k*/, size_t n) {
+  std::vector<T> buf(k_rank * n);
+  for (size_t lc = 0; lc < k_rank; lc++) {
+    const size_t jc = static_cast<size_t>(rank) * k_rank + lc;
+    for (size_t i = 0; i < n; i++) {
+      buf[lc * n + i] = bdata[jc * n + i];
+    }
+  }
+  return buf;
+}
+
+/** Slice a local block from the column-major global D buffer and return it laid out as
+ *  row-major (rows, cols), matching the Flux output buffer layout.
+ *
+ *  Background: nvte_cublas_gemm writes the global D tensor in column-major order
+ *  (gd is Make<DType>(m, n) → NVTE shape {n, m}, raw memory = n_idx * m + m_idx). Flux,
+ *  however, writes the per-rank D as row-major (rows, cols) — see Flux AG/RS shape
+ *  NVTE_CHECKs in transformer_engine/common/comm_gemm/flux_comm_gemm.cpp (~237–242,
+ *  ~314–321). Comparing element-wise without re-laying out the golden would compare
+ *  different matrix entries; this helper produces an out_golden whose linear order is
+ *  identical to Flux's out, so EXPECT_NEAR makes sense element-by-element. */
+template <typename T>
+std::vector<T> FluxCopyDLocalRowMajor(const std::vector<T>& gd_col_major, size_t m_start,
+                                      size_t n_start, size_t rows, size_t cols, size_t m_global) {
+  NVTE_CHECK(gd_col_major.size() >= (n_start + cols) * m_global);
+  std::vector<T> ret(rows * cols);
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t c = 0; c < cols; ++c) {
+      ret[r * cols + c] = gd_col_major[(n_start + c) * m_global + (m_start + r)];
+    }
+  }
+  return ret;
+}
+
+/** AG TN remap: Flux D[j,lr]=C^T[j,i] to golden C[i,j], i=rank*m_rank+lr. */
+template <typename T>
+std::vector<T> FluxAgTnRemapFluxToGolden(const std::vector<T>& flux_out, size_t m, size_t n,
+                                       size_t n_rank, size_t m_rank, size_t rank) {
+  std::vector<T> ret(m * n_rank);
+  for (size_t lr = 0; lr < m_rank; ++lr) {
+    const size_t i = rank * m_rank + lr;
+    for (size_t lc = 0; lc < n_rank; ++lc) {
+      const size_t j = rank * n_rank + lc;
+      ret[i * n_rank + lc] = flux_out[j * m_rank + lr];
+    }
+  }
+  return ret;
+}
+
+#endif
+
 struct Params {
   DType a_type;
   DType b_type;
@@ -284,6 +541,17 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
                         bool transa, bool transb, bool grad, bool accumulate, int comm_sm_count,
                         cudaStream_t stream) = 0;
 
+#ifdef USE_ROCM
+  /** ROCm comm_gemm dispatches Flux when flux_ctx is set (comm_gemm.cpp); tensor layouts must
+   *  match flux_comm_gemm.cpp shape NVTE_CHECKs. CUDA keeps cuBLASMp partitioning (DistributeTensors). */
+  virtual bool use_rocm_flux_gemm_layout() const { return false; }
+  /** Flux GemmRS additionally constrains k and m vs world_size (flux_comm_gemm.cpp ~303–321).
+   *  With transpose_weight=false, Flux dispatches RS_TN_*; FP16/BF16 need global n%256==0 and
+   *  k%64==0; FP8 RS_TN_* needs k%128==0. BF16 also appends _SmallN to the problem key when n<=1024,
+   *  but only RS_TN_*_BF16_N256_K64 (no _SmallN) exists in Flux — use n>1024 (e.g. 1280) for GemmRs. */
+  virtual bool flux_rs_partition_limits() const { return false; }
+#endif
+
   template <typename AType, typename BType, typename DType, typename BiasType>
   void Run(bool transa, bool transb, size_t m, size_t n, size_t k, float tol) {
     if (!AllDTypesSupported<AType, BType, DType, BiasType>(rank_))
@@ -311,6 +579,220 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
     std::generate(biasdata.begin(), biasdata.end(), [&rng, &dist, bias_scale] {
       return static_cast<BiasType>(dist(rng) * bias_scale);
     });
+
+    auto ga = transa ? MakeFromData<AType>(adata, 0, 0, k, m, k, a_scale)
+                     : MakeFromData<AType>(adata, 0, 0, m, k, m, a_scale);
+    auto gb = transb ? MakeFromData<BType>(bdata, 0, 0, n, k, n, b_scale)
+                     : MakeFromData<BType>(bdata, 0, 0, k, n, k, b_scale);
+    auto gd = Make<DType>(m, n, d_scale);
+    auto gbias = MakeFromData<BiasType>(biasdata, 0, 0, m, n, m, bias_scale);
+
+#ifdef USE_ROCM
+    if (use_rocm_flux_gemm_layout()) {
+      // transa: handled in test by physical layout; flux_comm_gemm.cpp requires transa=false.
+      const auto ws = static_cast<size_t>(nranks_);
+      const int64_t rank64 = rank_;
+      bool grad = false;
+      bool accumulate = false;
+
+      if (flux_rs_partition_limits()) {
+        if (m % ws != 0 || k % ws != 0) {
+          GTEST_SKIP() << "Flux GemmRS requires m,k divisible by world_size — "
+                          "flux_comm_gemm.cpp (~303–304, ~318–319).";
+        }
+
+        // RS TN (transa=true, transb=false): C=A^T*B. input=A^T (m,k_rank), weight=B (n,k_rank),
+        // transpose_weight=false (RS_TN_*). Flux FP8/S8 only supports TN, not NN (gemm_rs.cpp).
+        const bool rs_tn_fp8 =
+            transa && !transb &&
+            (std::is_same_v<AType, test::fp8e4m3> || std::is_same_v<AType, test::fp8e5m2> ||
+             std::is_same_v<BType, test::fp8e4m3> || std::is_same_v<BType, test::fp8e5m2>);
+        const bool rs_tn_direct = transa && !transb;
+
+        if (rs_tn_fp8) {
+          if (!FluxFp8KernelsAvailable()) {
+            GTEST_SKIP() << "Flux RS FP8 TN requires gfx938.";
+          }
+          if (!std::is_same_v<AType, BType>) {
+            GTEST_SKIP() << "Flux RS FP8 requires input and weight to use the same FP8 dtype.";
+          }
+        }
+        if (transa && transb) {
+          GTEST_SKIP() << "Flux GemmRS TT (transa=true, transb=true) not implemented.";
+        }
+
+        const size_t m_rank = m / ws;
+        const size_t k_rank = k / ws;
+
+        test::Tensor a;
+        test::Tensor b;
+        const bool flux_transb = rs_tn_direct ? false : transb;
+        if (rs_tn_direct) {
+          a = MakeRowMajorMatrix(FluxRsSliceATn(adata, rank_, m, k, k_rank), m, k_rank, a_scale);
+          b = MakeRowMajorMatrix(FluxRsSliceBNN(bdata, rank_, k_rank, k, n), n, k_rank, b_scale);
+        } else {
+          a = MakeRowMajorMatrix(FluxRsSliceA(adata, rank_, m, k_rank), m, k_rank, a_scale);
+          if (transb) {
+            b = MakeRowMajorMatrix(FluxRsSliceBNT(bdata, rank_, k_rank, k, n), k_rank, n, b_scale);
+          } else {
+            b = MakeRowMajorMatrix(FluxRsSliceBNN(bdata, rank_, k_rank, k, n), n, k_rank, b_scale);
+          }
+        }
+        auto d = MakeZerosMatrix<DType>(m_rank, n, d_scale);
+
+        CommGemm(static_cast<int64_t>(m), static_cast<int64_t>(n), static_cast<int64_t>(k),
+                 a.data(), b.data(), d.data(), nullptr, nullptr, false, flux_transb, grad,
+                 accumulate, 0 /*comm_sm_count*/, stream);
+
+        auto workspace = Make<uint8_t>(1, 32 << 20, 1.0);
+        nvte_cublas_gemm(ga.data(), gb.data(), gd.data(), nullptr, nullptr, transa, transb, grad,
+                         workspace.data(), accumulate, false /* use_split_accumulator */,
+                         0 /* math_sm_count */, stream);
+        NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
+        NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
+
+        std::vector<DType> out(m_rank * n);
+        NVTE_CHECK_CUDA(cudaMemcpy(out.data(), d.rowwise_dptr(), out.size() * sizeof(out[0]),
+                                   cudaMemcpyDefault));
+        std::vector<DType> out_golden_global(m * n);
+        NVTE_CHECK_CUDA(cudaMemcpy(out_golden_global.data(), gd.rowwise_dptr(),
+                                   out_golden_global.size() * sizeof(out_golden_global[0]),
+                                   cudaMemcpyDefault));
+
+        // Golden is column-major (m, n); slice this rank's m_rank rows and convert
+        // to row-major to match Flux output layout.
+        auto out_golden = FluxCopyDLocalRowMajor(
+            out_golden_global, static_cast<size_t>(rank64) * m_rank, /*n_start=*/0, m_rank, n, m);
+        NVTE_CHECK(out.size() == out_golden.size());
+        for (size_t i = 0; i < out.size(); ++i) {
+          EXPECT_NEAR(static_cast<float>(out[i]), static_cast<float>(out_golden[i]), tol * k);
+        }
+        // Ensure all GPU work completes before Flux objects are destroyed.
+        NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+        MPI_Barrier(MPI_COMM_WORLD);
+        return;
+      }
+
+      if (m % ws != 0 || n % ws != 0) {
+        GTEST_SKIP() << "Flux AG-GEMM requires m,n divisible by world_size — "
+                        "flux_comm_gemm.cpp (~226–227).";
+      }
+
+      const size_t m_rank = m / ws;
+      const size_t n_rank = n / ws;
+
+      // TN (transa=true, transb=false): C=A^T*B=(B^T*A)^T. Flux has no transa — evaluate C^T=B^T*A
+      // via CommGemm(n,m,k): input=B^T [n_rank,k]. Weight layout depends on dtype:
+      //   FP16/BF16: weight [k,m_rank], transb=true  → AG_NN (transpose_weight=true)
+      //   FP8:       weight [m_rank,k], transb=false → AG_TN (Flux bans transpose_weight on FP8)
+      const bool ag_tn_fp8 =
+          transa && !transb &&
+          (std::is_same_v<AType, test::fp8e4m3> || std::is_same_v<AType, test::fp8e5m2> ||
+           std::is_same_v<BType, test::fp8e4m3> || std::is_same_v<BType, test::fp8e5m2>);
+      const bool ag_tn_non_fp8 =
+          transa && !transb && !ag_tn_fp8;
+
+      if (ag_tn_fp8 || ag_tn_non_fp8) {
+        if (ag_tn_fp8) {
+          if (!FluxFp8KernelsAvailable()) {
+            GTEST_SKIP() << "Flux AG FP8 TN requires gfx938 (FP8 forbids transpose_weight; "
+                            "uses AG_TN with weight [m_rank,k]).";
+          }
+          if (!std::is_same_v<AType, BType>) {
+            GTEST_SKIP() << "Flux AG FP8 requires input and weight to use the same FP8 dtype.";
+          }
+        }
+        auto flux_input =
+            MakeRowMajorMatrix(FluxAgSliceBNN(bdata, rank_, k, n_rank), n_rank, k, b_scale);
+        test::Tensor flux_weight;
+        const bool flux_transb = ag_tn_non_fp8;
+        if (ag_tn_fp8) {
+          flux_weight = MakeRowMajorMatrix(FluxAgSliceATnAsNK(adata, rank_, m, k, m_rank), m_rank,
+                                           k, a_scale);
+        } else {
+          flux_weight = MakeRowMajorMatrix(FluxAgSliceAKM(adata, rank_, m, k, m_rank), k, m_rank,
+                                            a_scale);
+        }
+        auto d = MakeZerosMatrix<DType>(n, m_rank, d_scale);
+
+        CommGemm(static_cast<int64_t>(n), static_cast<int64_t>(m), static_cast<int64_t>(k),
+                 flux_input.data(), flux_weight.data(), d.data(), nullptr, nullptr, false,
+                 flux_transb, grad, accumulate, 0 /*comm_sm_count*/, stream);
+
+        auto workspace = Make<uint8_t>(1, 32 << 20, 1.0);
+        nvte_cublas_gemm(ga.data(), gb.data(), gd.data(), nullptr, nullptr, transa, transb, grad,
+                         workspace.data(), accumulate, false /* use_split_accumulator */,
+                         0 /* math_sm_count */, stream);
+        NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
+        NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
+
+        std::vector<DType> flux_out(n * m_rank);
+        NVTE_CHECK_CUDA(cudaMemcpy(flux_out.data(), d.rowwise_dptr(),
+                                   flux_out.size() * sizeof(flux_out[0]), cudaMemcpyDefault));
+        std::vector<DType> out_golden_global(m * n);
+        NVTE_CHECK_CUDA(cudaMemcpy(out_golden_global.data(), gd.rowwise_dptr(),
+                                   out_golden_global.size() * sizeof(out_golden_global[0]),
+                                   cudaMemcpyDefault));
+
+        auto out_golden = FluxCopyDLocalRowMajor(
+            out_golden_global, /*m_start=*/0, static_cast<size_t>(rank64) * n_rank, m, n_rank, m);
+        auto out = FluxAgTnRemapFluxToGolden(flux_out, m, n, n_rank, m_rank,
+                                             static_cast<size_t>(rank64));
+        NVTE_CHECK(out.size() == out_golden.size());
+        for (size_t lr = 0; lr < m_rank; ++lr) {
+          const size_t i = static_cast<size_t>(rank64) * m_rank + lr;
+          for (size_t lc = 0; lc < n_rank; ++lc) {
+            const size_t idx = i * n_rank + lc;
+            EXPECT_NEAR(static_cast<float>(out[idx]), static_cast<float>(out_golden[idx]), tol * k);
+          }
+        }
+        NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+        MPI_Barrier(MPI_COMM_WORLD);
+        return;
+      }
+
+      auto a = MakeRowMajorMatrix(FluxAgSliceA(adata, rank_, m, k, m_rank),
+                                  m_rank, k, a_scale);
+      // B: transb=false → BNN slice [n_rank, k]; transb=true → BNT slice [k, n_rank].
+      test::Tensor b;
+      if (transb) {
+        b = MakeRowMajorMatrix(FluxAgSliceBNT(bdata, rank_, k, n, n_rank), k, n_rank, b_scale);
+      } else {
+        b = MakeRowMajorMatrix(FluxAgSliceBNN(bdata, rank_, k, n_rank), n_rank, k, b_scale);
+      }
+      auto d = MakeZerosMatrix<DType>(m, n_rank, d_scale);
+
+      CommGemm(static_cast<int64_t>(m), static_cast<int64_t>(n), static_cast<int64_t>(k),
+               a.data(), b.data(), d.data(), nullptr, nullptr, false, transb, grad, accumulate,
+               0 /*comm_sm_count*/, stream);
+
+      auto workspace = Make<uint8_t>(1, 32 << 20, 1.0);
+      nvte_cublas_gemm(ga.data(), gb.data(), gd.data(), nullptr, nullptr, transa, transb, grad,
+                       workspace.data(), accumulate, false /* use_split_accumulator */,
+                       0 /* math_sm_count */, stream);
+      NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
+      NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
+
+      std::vector<DType> out(m * n_rank);
+      NVTE_CHECK_CUDA(cudaMemcpy(out.data(), d.rowwise_dptr(), out.size() * sizeof(out[0]),
+                                 cudaMemcpyDefault));
+      std::vector<DType> out_golden_global(m * n);
+      NVTE_CHECK_CUDA(cudaMemcpy(out_golden_global.data(), gd.rowwise_dptr(),
+                                 out_golden_global.size() * sizeof(out_golden_global[0]),
+                                 cudaMemcpyDefault));
+
+      auto out_golden = FluxCopyDLocalRowMajor(
+          out_golden_global, /*m_start=*/0, static_cast<size_t>(rank64) * n_rank, m, n_rank, m);
+      NVTE_CHECK(out.size() == out_golden.size());
+      for (size_t i = 0; i < out.size(); ++i) {
+        EXPECT_NEAR(static_cast<float>(out[i]), static_cast<float>(out_golden[i]), tol * k);
+      }
+      // Ensure all GPU work completes before Flux objects are destroyed.
+      NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+      MPI_Barrier(MPI_COMM_WORLD);
+      return;
+    }
+#endif
 
     auto dims = DistributeTensors(m, n, k);
     auto a = transa ? MakeFromData<AType>(adata, dims.a_rows_start, dims.a_cols_start,
@@ -423,6 +905,9 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
 };
 
 struct AgGemm : public CommGemmFixure {
+#ifdef USE_ROCM
+  bool use_rocm_flux_gemm_layout() const override { return true; }
+#endif
   OverlapType overlap_type() const override { return OverlapType::kAllGather; }
 
   PatternDims DistributeTensors(int64_t m, int64_t n, int64_t k) override {
@@ -460,6 +945,10 @@ struct AgGemm : public CommGemmFixure {
 };
 
 struct GemmRs : public CommGemmFixure {
+#ifdef USE_ROCM
+  bool use_rocm_flux_gemm_layout() const override { return true; }
+  bool flux_rs_partition_limits() const override { return true; }
+#endif
   OverlapType overlap_type() const override { return OverlapType::kReduceScatter; }
 
   PatternDims DistributeTensors(int64_t m, int64_t n, int64_t k) override {
@@ -498,6 +987,16 @@ struct GemmRs : public CommGemmFixure {
 
 #if CUBLASMP_VERSION >= 900
 struct GemmAr : public CommGemmFixure {
+#ifdef USE_ROCM
+  // The flux backend (used on ROCm/DTK) does not implement GEMM+AllReduce, and
+  // ROCm builds typically lack cuBLASMp.  nvte_gemm_all_reduce would therefore
+  // NVTE_ERROR with "requires NVTE_WITH_CUBLASMP" on every case in this suite.
+  // Skip the whole GemmAr fixture instead of crashing each parameter.
+  void SetUp() override {
+    GTEST_SKIP() << "GEMM+AllReduce is not supported on ROCm builds "
+                    "(flux backend does not implement it, cuBLASMp typically unavailable).";
+  }
+#endif
   OverlapType overlap_type() const override { return OverlapType::kAllReduce; }
 
   PatternDims DistributeTensors(int64_t m, int64_t n, int64_t k) override {
@@ -578,41 +1077,55 @@ INSTANTIATE_TEST_SUITE_P(AgGemm, AgGemm,
                                                 false, false, 256, 128, 64, 1e-3},
                                          Params{DType::kFloat16, DType::kFloat16, DType::kFloat16,
                                                 false, true, 256, 128, 64, 1e-3},
+                                         // TN: swap path, transpose_weight=true (AG_NN), n%256 k%64
                                          Params{DType::kFloat16, DType::kFloat16, DType::kFloat16,
                                                 true, false, 256, 128, 64, 1e-3},
                                          Params{DType::kBFloat16, DType::kBFloat16,
                                                 DType::kBFloat16, false, false, 256, 128, 64, 1e-3},
                                          Params{DType::kBFloat16, DType::kBFloat16,
                                                 DType::kBFloat16, false, true, 256, 128, 64, 1e-3},
+                                         // TN (BF16): same swap path as FP16 TN
                                          Params{DType::kBFloat16, DType::kBFloat16,
                                                 DType::kBFloat16, true, false, 256, 128, 64, 1e-3},
+                                         // TN (FP8): AG_TN only (transb=false); m,n%256 k%128 for swap dims
                                          Params{DType::kFloat8E4M3, DType::kFloat8E4M3,
-                                                DType::kFloat16, true, false, 256, 128, 64, 1e-3},
+                                                DType::kFloat16, true, false, 256, 256, 128, 1e-3},
                                          Params{DType::kFloat8E4M3, DType::kFloat8E5M2,
-                                                DType::kFloat16, true, false, 256, 128, 64, 1e-3},
+                                                DType::kFloat16, true, false, 256, 256, 128, 1e-3},
                                          Params{DType::kFloat8E5M2, DType::kFloat8E4M3,
-                                                DType::kFloat16, true, false, 256, 128, 64, 1e-3}),
+                                                DType::kFloat16, true, false, 256, 256, 128, 1e-3}),
                          &ParamSuffix);
 
 INSTANTIATE_TEST_SUITE_P(GemmRs, GemmRs,
-                         testing::Values(Params{DType::kFloat16, DType::kFloat16, DType::kFloat16,
-                                                false, false, 64, 128, 256, 7e-2},
-                                         Params{DType::kFloat16, DType::kFloat16, DType::kFloat16,
-                                                false, true, 64, 128, 256, 7e-2},
-                                         Params{DType::kFloat16, DType::kFloat16, DType::kFloat16,
-                                                true, false, 64, 128, 256, 7e-2},
-                                         Params{DType::kBFloat16, DType::kBFloat16,
-                                                DType::kBFloat16, false, false, 64, 128, 256, 6e-1},
-                                         Params{DType::kBFloat16, DType::kBFloat16,
-                                                DType::kBFloat16, false, true, 64, 128, 256, 6e-1},
-                                         Params{DType::kBFloat16, DType::kBFloat16,
-                                                DType::kBFloat16, true, false, 64, 128, 256, 6e-1},
-                                         Params{DType::kFloat8E4M3, DType::kFloat8E4M3,
-                                                DType::kFloat16, true, false, 64, 128, 256, 1e-1},
-                                         Params{DType::kFloat8E4M3, DType::kFloat8E5M2,
-                                                DType::kFloat16, true, false, 64, 128, 256, 7e-2},
-                                         Params{DType::kFloat8E5M2, DType::kFloat8E4M3,
-                                                DType::kFloat16, true, false, 64, 128, 256, 7e-2}),
+                         testing::Values(
+                             // --- FP16 ---
+                             // NN (transpose_weight=false → TN kernel RS_TN_*_N256_K64: n%256=0, k%64=0)
+                             Params{DType::kFloat16, DType::kFloat16, DType::kFloat16,
+                                    false, false, 4096, 2048, 2048, 5e-2},
+                             // NT (transpose_weight=true → NN kernel RS_NN_*_N256_K16: n%256=0, k%16=0)
+                             Params{DType::kFloat16, DType::kFloat16, DType::kFloat16,
+                                    false, true, 4096, 2048, 2048, 5e-2},
+                             // TN (m>=2048 per Flux RS guidance; RS_TN_*_N256_K64)
+                             Params{DType::kFloat16, DType::kFloat16, DType::kFloat16,
+                                    true, false, 4096, 2048, 2048, 5e-2},
+                             // --- BF16 ---
+                             // NN (TN kernel RS_TN_*_N256_K64: n%256=0, k%64=0)
+                             Params{DType::kBFloat16, DType::kBFloat16, DType::kBFloat16,
+                                    false, false, 4096, 2048, 2048, 5e-2},
+                             // NT (NN kernel RS_NN_*_N256_K16_SmallN: n≤1024, n%256=0, k%16=0)
+                             Params{DType::kBFloat16, DType::kBFloat16, DType::kBFloat16,
+                                    false, true, 4096, 768, 2048, 5e-2},
+                             // TN (m>=2048)
+                             Params{DType::kBFloat16, DType::kBFloat16, DType::kBFloat16,
+                                    true, false, 4096, 2048, 2048, 5e-2},
+                             // --- FP8 TN only (Flux RS FP8 forbids NN/NT); RS_TN_*_FP8_N256_K128
+                             // Same dtype only (Flux CHECK_INPUT weight vs input_dtype).
+                             Params{DType::kFloat8E4M3, DType::kFloat8E4M3,
+                                    DType::kFloat16, true, false, 4096, 2048, 2048, 5e-2},
+                             Params{DType::kFloat8E4M3, DType::kFloat8E5M2,
+                                    DType::kFloat16, true, false, 4096, 2048, 2048, 5e-2},
+                             Params{DType::kFloat8E5M2, DType::kFloat8E4M3,
+                                    DType::kFloat16, true, false, 4096, 2048, 2048, 5e-2}),
                          &ParamSuffix);
 
 #if CUBLASMP_VERSION >= 900

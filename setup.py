@@ -1,8 +1,17 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Installation script."""
+# 编译并安装命令
+# NVTE_BUILD_SUPPRESS_UNUSED_WARNING=1 NVTE_BUILD_SUPPRESS_RETURN_TYPE_WARNING=1 NVTE_BUILD_SUPPRESS_SIGN_COMPARE_WARNING=1 NVTE_FRAMEWORK=pytorch NVTE_USE_ROCM=1 NVTE_USE_HIPBLASLT=1 NVTE_USE_ROCBLAS=1 CMAKE_PREFIX_PATH=/opt/dtk/lib/cmake/amd_comgr/ MPI_HOME=/opt/mpi/ NVTE_UB_WITH_MPI=0 CXX=hipcc PYTHONPATH=/home/TransformerEngine/3rdparty/hipify_torch:$PYTHONPATH pip install --no-build-isolation . -v
+# 打WHL包命令
+# NVTE_BUILD_SUPPRESS_UNUSED_WARNING=1 NVTE_BUILD_SUPPRESS_RETURN_TYPE_WARNING=1 NVTE_BUILD_SUPPRESS_SIGN_COMPARE_WARNING=1 NVTE_FRAMEWORK=pytorch NVTE_USE_ROCM=1 NVTE_USE_HIPBLASLT=1 NVTE_USE_ROCBLAS=1 CMAKE_PREFIX_PATH=/opt/dtk/lib/cmake/amd_comgr/ MPI_HOME=/opt/mpi/ NVTE_UB_WITH_MPI=0 CXX=hipcc PYTHONPATH=/home/TransformerEngine/3rdparty/hipify_torch:$PYTHONPATH python3 setup.py bdist_wheel
 
 from importlib import metadata
 import os
@@ -18,6 +27,7 @@ from wheel.bdist_wheel import bdist_wheel
 from build_tools.build_ext import CMakeExtension, get_build_ext
 from build_tools.te_version import te_version
 from build_tools.utils import (
+    rocm_build,
     cuda_archs,
     cuda_version,
     cudnn_frontend_include_path,
@@ -43,8 +53,22 @@ elif "jax" in frameworks:
 
 
 CMakeBuildExtension = get_build_ext(BuildExtension)
-archs = cuda_archs()
+if rocm_build():
+    archs = None
+else:
+    archs = cuda_archs()
 
+if bool(int(os.getenv("TEFL_HYGON_BACKEND", "0"))):
+    common_dir = current_file_path / "transformer_engine" / "common"
+    common_copy = current_file_path / "transformer_engine_hygon" / "common"
+    if common_copy.exists():
+        shutil.rmtree(common_copy)
+    shutil.copytree(common_dir, common_copy)
+    csrc_dir = current_file_path / "transformer_engine" / "pytorch" / "csrc"
+    csrc_copy = current_file_path / "transformer_engine_hygon" / "pytorch" / "csrc"
+    if csrc_copy.exists():
+        shutil.rmtree(csrc_copy)
+    shutil.copytree(csrc_dir, csrc_copy)
 
 class TimedBdist(bdist_wheel):
     """Helper class to measure build time"""
@@ -56,12 +80,127 @@ class TimedBdist(bdist_wheel):
         print(f"Total time for bdist_wheel: {total_time:.2f} seconds")
 
 
+# Python distribution name for the Flux wheel (``pip list`` -> ``byte_flux``).
+_FLUX_WHEEL_DIST_NAME = "byte_flux"
+
+
+def _nvte_flux_root_has_cpp_headers(flux_root: Path) -> bool:
+    """True if layout matches Flux wheel or a source install (AG C++ headers present)."""
+    root = Path(flux_root)
+    iface = root / "include" / "interface" / "ag_gemm_interface.h"
+    flat = root / "include" / "ag_gemm_interface.h"
+    return iface.is_file() or flat.is_file()
+
+
+def _nvte_resolve_flux_ths_so_from_metadata() -> str:
+    """Find flux_ths / pybind .so inside an installed wheel via RECORD (no import needed)."""
+    try:
+        dist = metadata.distribution(_FLUX_WHEEL_DIST_NAME)
+    except metadata.PackageNotFoundError:
+        return ""
+    files = dist.files
+    if not files:
+        return ""
+    candidates = []
+    for f in files:
+        rel = str(f).replace("\\", "/")
+        low = rel.lower()
+        if not (low.endswith(".so") or ".so." in low):
+            continue
+        base = low.split("/")[-1]
+        if "flux_ths" in base or ("flux" in base and "ths" in base):
+            try:
+                p = Path(dist.locate_file(f))
+            except (TypeError, ValueError):
+                continue
+            if p.is_file():
+                candidates.append(p)
+    if candidates:
+        return str(sorted(candidates, key=lambda x: str(x))[0])
+    return ""
+
+
+def _nvte_resolve_flux_root_from_site_packages() -> str:
+    """Locate wheel layout at site-packages/flux."""
+    bases: List[str] = []
+    try:
+        import site
+
+        bases.extend(site.getsitepackages())
+        u = site.getusersitepackages()
+        if u:
+            bases.append(u)
+    except Exception:
+        pass
+    seen: set[str] = set()
+    for base in bases:
+        b = Path(base)
+        if not b.is_dir():
+            continue
+        try:
+            key = str(b.resolve())
+        except OSError:
+            key = str(b)
+        if key in seen:
+            continue
+        seen.add(key)
+        flux = b / "flux"
+        if flux.is_dir() and _nvte_flux_root_has_cpp_headers(flux):
+            return str(flux.resolve())
+    return ""
+
+
+def _nvte_resolve_flux_ths_so() -> str:
+    """Path to Flux ths shared library: FLUX_THS_SO env, then wheel metadata."""
+    env = os.getenv("FLUX_THS_SO")
+    if env:
+        return env
+    return _nvte_resolve_flux_ths_so_from_metadata()
+
+
+def _nvte_default_flux_root(root_path: Path) -> str:
+    """Resolve directory that contains Flux ``include/``.
+
+    Order:
+    1. ``FLUX_ROOT`` only if that directory actually contains ``ag_gemm_interface.h``
+       (wheel flat or ``include/interface`` layout).
+    2. ``site-packages/flux`` (wheel install location).
+    """
+    env = os.getenv("FLUX_ROOT")
+    if env:
+        env_path = Path(env).expanduser()
+        if env_path.is_dir() and _nvte_flux_root_has_cpp_headers(env_path):
+            return str(env_path.resolve())
+        if env_path.is_dir():
+            print(
+                "WARNING: FLUX_ROOT is set but missing Flux C++ headers under include/; "
+                "falling back to installed wheel or other discovery.",
+                flush=True,
+            )
+
+    from_site = _nvte_resolve_flux_root_from_site_packages()
+    if from_site:
+        return from_site
+    return ""
+
+
 def setup_common_extension() -> CMakeExtension:
     """Setup CMake extension for common library"""
-    cmake_flags = [
-        "-DCMAKE_CUDA_ARCHITECTURES={}".format(archs),
-        f"-DCUDNN_FRONTEND_INCLUDE_DIR={cudnn_frontend_include_path()}",
-    ]
+    root_path = Path(__file__).resolve().parent
+    if rocm_build():
+        cmake_flags = []
+        if bool(int(os.getenv("NVTE_BUILD_SUPPRESS_UNUSED_WARNING", "1"))):
+            cmake_flags.append("-DNVTE_BUILD_SUPPRESS_UNUSED_WARNING=ON")
+        if bool(int(os.getenv("NVTE_BUILD_SUPPRESS_RETURN_TYPE_WARNING", "1"))):
+            cmake_flags.append("-DNVTE_BUILD_SUPPRESS_RETURN_TYPE_WARNING=ON")
+        if bool(int(os.getenv("NVTE_BUILD_SUPPRESS_SIGN_COMPARE", "1"))):
+            cmake_flags.append("-DNVTE_BUILD_SUPPRESS_SIGN_COMPARE_WARNING=ON")
+            
+    else:
+        cmake_flags = [
+            "-DCMAKE_CUDA_ARCHITECTURES={}".format(archs),
+            f"-DCUDNN_FRONTEND_INCLUDE_DIR={cudnn_frontend_include_path()}",
+        ]
     if bool(int(os.getenv("NVTE_UB_WITH_MPI", "0"))):
         assert (
             os.getenv("MPI_HOME") is not None
@@ -86,8 +225,48 @@ def setup_common_extension() -> CMakeExtension:
 
     if bool(int(os.getenv("NVTE_WITH_CUSOLVERMP", "0"))):
         cmake_flags.append("-DNVTE_WITH_CUSOLVERMP=ON")
-        cusolvermp_dir = os.getenv("CUSOLVERMP_HOME", "/usr")
-        cmake_flags.append(f"-DCUSOLVERMP_DIR={cusolvermp_dir}")
+        if rocm_build():
+            hipsolvermp_dir = os.getenv(
+                "HIPSOLVERMP_HOME", current_file_path.parent / "hipsolvermp-install"
+            )
+            cmake_flags.append(f"-DHIPSOLVERMP_DIR={hipsolvermp_dir}")
+        else:
+            cusolvermp_dir = os.getenv("CUSOLVERMP_HOME", "/usr")
+            cmake_flags.append(f"-DCUSOLVERMP_DIR={cusolvermp_dir}")
+
+    if bool(int(os.getenv("NVTE_WITH_FLUX", "0"))):
+        cmake_flags.append("-DNVTE_WITH_FLUX=ON")
+        flux_root = _nvte_default_flux_root(root_path)
+        if not flux_root:
+            raise RuntimeError(
+                "NVTE_WITH_FLUX=1 needs Flux C++ headers. Either set FLUX_ROOT to the "
+                "directory that contains include/ag_gemm_interface.h (or "
+                "include/interface/ag_gemm_interface.h), or install a wheel that ships "
+                "those files under site-packages (e.g. pip install byte_flux). "
+                "Discovery checks FLUX_ROOT and site-packages/flux. Install the ``byte_flux`` wheel if needed."
+            )
+        cmake_flags.append(f"-DFLUX_ROOT={flux_root}")
+        flux_so = _nvte_resolve_flux_ths_so()
+        if flux_so:
+            cmake_flags.append(f"-DFLUX_THS_SO={flux_so}")
+            print("NVTE_WITH_FLUX: FLUX_ROOT=", flux_root, "FLUX_THS_SO=", flux_so)
+        else:
+            print(
+                "WARNING: NVTE_WITH_FLUX: no flux_ths .so found (install byte_flux or set FLUX_THS_SO=)"
+            )
+        if "pytorch" in frameworks:
+            import torch
+
+            prefix = os.getenv("CMAKE_PREFIX_PATH", "")
+            tp = torch.utils.cmake_prefix_path
+            # CMake uses ';' as list separator (not os.pathsep which is ':' on Linux)
+            merged = f"{prefix};{tp}" if prefix else tp
+            cmake_flags.append(f"-DCMAKE_PREFIX_PATH={merged}")
+        if rocm_build():
+            print(
+                "WARNING: NVTE_WITH_FLUX on ROCm/DTK: flux_comm_gemm.cpp uses CUDA APIs; "
+                "expect errors until HIP/CUDA compatibility is verified for this toolchain."
+            )
 
     # NCCL EP (Hopper+): on by default; auto-skipped when no arch >= 90 is
     # targeted. Set NVTE_WITH_NCCL_EP=0 to force off.
@@ -102,12 +281,19 @@ def setup_common_extension() -> CMakeExtension:
     if nvte_cmake_extra_args:
         cmake_flags.extend(nvte_cmake_extra_args.split())
 
-    # Project directory root
-    root_path = Path(__file__).resolve().parent
+    if rocm_build():
+        if os.getenv("NVTE_USE_HIPBLASLT") is not None:
+            cmake_flags.append("-DUSE_HIPBLASLT=ON")
+        if os.getenv("NVTE_USE_ROCBLAS") is not None:
+            cmake_flags.append("-DUSE_ROCBLAS=ON")
 
+    if not bool(int(os.getenv("TEFL_HYGON_BACKEND", "0"))):
+        cmake_path = root_path / Path("transformer_engine/common")
+    else:
+        cmake_path = root_path / Path("transformer_engine_hygon/common")
     return CMakeExtension(
-        name="transformer_engine",
-        cmake_path=root_path / Path("transformer_engine/common"),
+        name="transformer_engine" if not bool(int(os.getenv("TEFL_HYGON_BACKEND", "0"))) else "transformer_engine_hygon",
+        cmake_path=cmake_path,
         cmake_flags=cmake_flags,
     )
 
@@ -373,13 +559,22 @@ if __name__ == "__main__":
             if "pytorch" in frameworks:
                 from build_tools.pytorch import setup_pytorch_extension
 
-                ext_modules.append(
-                    setup_pytorch_extension(
-                        "transformer_engine/pytorch/csrc",
-                        current_file_path / "transformer_engine" / "pytorch" / "csrc",
-                        current_file_path / "transformer_engine",
+                if not bool(int(os.getenv("TEFL_HYGON_BACKEND", "0"))):
+                    ext_modules.append(
+                        setup_pytorch_extension(
+                            "transformer_engine/pytorch/csrc",
+                            current_file_path / "transformer_engine" / "pytorch" / "csrc",
+                            current_file_path / "transformer_engine",
+                        )
                     )
-                )
+                else:
+                    ext_modules.append(
+                        setup_pytorch_extension(
+                            "transformer_engine_hygon/pytorch/csrc",
+                            current_file_path / "transformer_engine_hygon" / "pytorch" / "csrc",
+                            current_file_path / "transformer_engine_hygon",
+                        )
+                    )
             if "jax" in frameworks:
                 from build_tools.jax import setup_jax_extension
 
@@ -391,27 +586,52 @@ if __name__ == "__main__":
                     )
                 )
 
-    # Configure package
-    setuptools.setup(
-        name="transformer_engine",
-        version=__version__,
-        packages=setuptools.find_packages(
-            include=[
-                "transformer_engine",
-                "transformer_engine.*",
-                "transformer_engine/build_tools",
-            ],
-        ),
-        extras_require=extras_require,
-        description="Transformer acceleration library",
-        long_description=long_description,
-        long_description_content_type="text/x-rst",
-        ext_modules=ext_modules,
-        cmdclass={"build_ext": CMakeBuildExtension, "bdist_wheel": TimedBdist},
-        python_requires=f">={min_python_version_str()}",
-        classifiers=["Programming Language :: Python :: 3"],
-        install_requires=install_requires,
-        license_files=("LICENSE",),
-        include_package_data=include_package_data,
-        package_data=package_data,
-    )
+    if not bool(int(os.getenv("TEFL_HYGON_BACKEND", "0"))):
+        # Configure package
+        setuptools.setup(
+            name="transformer_engine",
+            version=__version__,
+            packages=setuptools.find_packages(
+                include=[
+                    "transformer_engine",
+                    "transformer_engine.*",
+                    "transformer_engine/build_tools",
+                ],
+            ),
+            extras_require=extras_require,
+            description="Transformer acceleration library",
+            long_description=long_description,
+            long_description_content_type="text/x-rst",
+            ext_modules=ext_modules,
+            cmdclass={"build_ext": CMakeBuildExtension, "bdist_wheel": TimedBdist},
+            python_requires=f">={min_python_version_str()}",
+            classifiers=["Programming Language :: Python :: 3"],
+            install_requires=install_requires,
+            license_files=("LICENSE",),
+            include_package_data=include_package_data,
+            package_data=package_data,
+        )
+    else:
+        # Configure package of hygon backend for TransformerEngine-FL
+        setuptools.setup(
+            name="transformer_engine_hygon",
+            version=__version__,
+            packages=setuptools.find_packages(
+                include=[
+                    "transformer_engine_hygon",
+                    "transformer_engine_hygon.*",
+                ],
+            ),
+            extras_require=extras_require,
+            description="Transformer acceleration library for TransformerEngine-FL",
+            long_description=long_description,
+            long_description_content_type="text/x-rst",
+            ext_modules=ext_modules,
+            cmdclass={"build_ext": CMakeBuildExtension, "bdist_wheel": TimedBdist},
+            python_requires=f">={min_python_version_str()}",
+            classifiers=["Programming Language :: Python :: 3"],
+            install_requires=install_requires,
+            license_files=("LICENSE",),
+            include_package_data=include_package_data,
+            package_data=package_data,
+        )

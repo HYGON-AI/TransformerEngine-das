@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Utility functions for Transformer Engine modules"""
 from __future__ import annotations
@@ -12,7 +17,8 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 from contextlib import nullcontext
 import numpy as np
 import torch
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
+from .quantized_tensor import Quantizer
 from .torch_version import torch_version
 from ..debug.pytorch.debug_quantization import DebugQuantizedTensor
 
@@ -623,11 +629,84 @@ def assert_dim_for_fp8_exec(*tensors: List[torch.Tensor]) -> None:
                 f" {math.prod(tensor.shape[:-1])}, last dim = {tensor.shape[-1]})"
             )
 
+if IS_HIP_EXTENSION:
+    @functools.lru_cache(maxsize=None)
+    def _get_gcn_arch_impl(device: torch.device) -> int:
+        props = torch.cuda.get_device_properties(device)
+        import re
+        if re.search('gfx928', props.gcnArchName) is not None:
+            return 928
+        if re.search('gfx936', props.gcnArchName) is not None:
+            return 936
+        if re.search('gfx938', props.gcnArchName) is not None:
+            return 938
+        if re.search('gfx92a', props.gcnArchName) is not None:
+            return 92
+        if re.search('gfx946', props.gcnArchName) is not None:
+            return 946
+        raise RuntimeError(f"Unsupported GCN Arch {props.gcnArchName}")
+
+    def _get_gcn_arch() -> int:
+        return _get_gcn_arch_impl(torch.cuda.current_device())
+
+    def is_gfx928() -> bool:
+        """check whether this machine is gfx928"""
+        return _get_gcn_arch() == 928
+
+    def is_gfx936() -> bool:
+        """check whether this machine is gfx928"""
+        return _get_gcn_arch() == 936
+
+    def is_gfx938() -> bool:
+        """check whether this machine is gfx938"""
+        return _get_gcn_arch() == 938
+
+    def is_gfx92a() -> bool:
+        """check whether this machine is gfx92a"""
+        return _get_gcn_arch() == 92
+
+    def is_gfx946() -> bool:
+        """check whether this machine is gfx946"""
+        return _get_gcn_arch() == 946
+else:
+
+    def is_gfx928() -> bool:
+        """gfx928 is only available on ROCm"""
+        return False
+
+    def is_gfx936() -> bool:
+        """gfx936 is only available on ROCm"""
+        return False
+
+    def is_gfx938() -> bool:
+        """gfx938 is only available on ROCm"""
+        return False
+
+    def is_gfx92a() -> bool:
+        """gfx92a is only available on ROCm"""
+        return False
+
+    def is_gfx946() -> bool:
+        """gfx946 is only available on ROCm"""
+        return False
+
+def assert_dim_for_all_gather(
+    tensor: torch.Tensor, with_all_gather: bool, quantizer: Quantizer
+) -> None:
+    """Assert that tensor dimensions are supported for all-gather"""
+    if with_all_gather:
+        assert quantizer.is_quantizable(tensor), (
+            "All-gather requires quantizable tensor for quantizer " + quantizer.__class__.__name__
+        )
+
 
 def is_bf16_compatible() -> bool:
     """Replaces torch.cuda.is_bf16_compatible() with an explicit
     check on device compute capability to enforce sm_80 or higher.
     """
+    if IS_HIP_EXTENSION:
+        # only these arch support bf16
+        return is_gfx928() or is_gfx936() or is_gfx938()
     return torch.cuda.get_device_capability()[0] >= 8
 
 
@@ -655,10 +734,14 @@ def is_bf16_available(return_reason: bool = False) -> Union[bool, Tuple[bool, st
 
 
 @functools.lru_cache(maxsize=None)
-def is_non_tn_fp8_gemm_supported() -> bool:
+def is_non_tn_fp8_gemm_supported(is_blockwise: Optional[bool] = False) -> bool:
     """Checks whether the device supports
     non-TN layouts for FP8 GEMMs.
     """
+    if IS_HIP_EXTENSION:
+        if is_blockwise:
+            return False
+        return True
     device_capability = torch.cuda.get_device_capability()
     return (10, 0) <= device_capability < (12, 0) or device_capability >= (13, 0)
 
@@ -668,6 +751,9 @@ def _get_cudnn_version() -> Tuple[int, int, int]:
     """Runtime cuDNN version (major, minor, patch)"""
     import transformer_engine.pytorch.cpp_extensions as ext
 
+    # ROCm fused attn does not use cudnn, return high numbers to avoid tests filtering out
+    if IS_HIP_EXTENSION:
+        return (99, 0, 0)
     encoded_version = ext.get_cudnn_version()
     major_version_magnitude = 1000 if encoded_version < 90000 else 10000
     major, encoded_version = divmod(encoded_version, major_version_magnitude)
@@ -752,6 +838,7 @@ def round_up_to_nearest_multiple(value, multiple):
 
 def needs_quantized_gemm(obj, rowwise=True):
     """Used to check if obj will need quantized gemm or normal gemm."""
+    from ..debug.pytorch.debug_quantization import DebugQuantizedTensor
     if isinstance(obj, DebugQuantizedTensor):
         return type(obj.get_tensor(not rowwise)) not in [  # pylint: disable=unidiomatic-typecheck
             torch.Tensor,
@@ -865,6 +952,7 @@ if torch_version() >= (2, 4, 0):
 else:
     gpu_autocast_ctx = torch.cuda.amp.autocast
 
+from ..debug.pytorch.debug_quantization import DebugQuantizedTensor
 
 _torch_dtype_to_np_typestr_dict = {
     torch.float16: "<f2",

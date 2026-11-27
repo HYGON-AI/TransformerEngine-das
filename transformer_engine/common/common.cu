@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <transformer_engine/transformer_engine.h>
@@ -121,6 +123,9 @@ void nvte_memset(void *ptr, int value, size_t size_in_bytes, cudaStream_t stream
 }  // extern "C"
 
 void checkCuDriverContext(CUstream stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  return;
+#else
   // Ensure the thread's "current" CUDA context is set.
   cuda_driver::ensure_context_exists();
 
@@ -142,8 +147,10 @@ void checkCuDriverContext(CUstream stream) {
       cuda_driver::call("cuGetErrorString", driver_status, &desc_NVTE_CHECK_CUDA_DRIVER);
       NVTE_ERROR("CUDA Error: ", desc_NVTE_CHECK_CUDA_DRIVER);
   }
+#endif
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 CUtensorMapDataType get_CUtensorMapDataType(DType dtype) {
   static const std::unordered_map<DType, CUtensorMapDataType> dtypeMapping = []() {
     std::unordered_map<DType, CUtensorMapDataType> typeMapping = {
@@ -227,11 +234,16 @@ void create_2D_tensor_map(CUtensorMap &tensorMap, const SimpleTensor &tensor,
       // Any element that is outside of bounds will be set to zero by the TMA transfer.
       CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
+#endif
 
 bool is_supported_by_CC_100() {
+#ifdef __HIP_PLATFORM_AMD__
+  return false;
+#else
   int deviceComputeCapability = cuda::sm_arch(cuda::current_device());
 
   return deviceComputeCapability >= 100;
+#endif
 }
 
 std::vector<std::vector<Tensor *>> convert_tensor_array(NVTETensor **nvte_tensors,
@@ -252,10 +264,12 @@ size_t get_buffer_size_bytes(const size_t elements_num, const DType buffer_dtype
 
 size_t get_buffer_size_bytes(const size_t dim_first, const size_t dim_last,
                              const DType buffer_dtype) {
+  #if FP4_TYPE_SUPPORTED
   if (buffer_dtype == DType::kFloat4E2M1) {
     NVTE_CHECK(dim_last % 2 == 0,
                "Last dimension of a tensor with FP4 type of data must be an even number!");
   }
+  #endif
   const size_t elements_num = dim_first * dim_last;
   return get_buffer_size_bytes(elements_num, buffer_dtype);
 }

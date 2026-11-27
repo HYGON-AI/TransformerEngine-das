@@ -2,15 +2,24 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#include <transformer_engine/hadamard_transform.h>
+
+#include "../util/logging.h"
+
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 #include <cutlass/arch/barrier.h>
-#include <transformer_engine/hadamard_transform.h>
 
 #include <cuda/barrier>
 #include <cute/tensor.hpp>
@@ -28,9 +37,11 @@
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/command_line.h"
 #include "cutlass/util/print_error.hpp"
+#endif
 
 // clang-format off
 
+#ifndef __HIP_PLATFORM_AMD__
 namespace transformer_engine {
 namespace detail {
 namespace {
@@ -839,6 +850,9 @@ void hadamard_transform_cast_fusion_columnwise(const Tensor &input_, Tensor &out
 
 }  // namespace transformer_engine
 
+#endif  // !__HIP_PLATFORM_AMD__
+
+#ifndef __HIP_PLATFORM_AMD__
 void nvte_hadamard_transform_cast_fusion_columnwise(const NVTETensor input, NVTETensor output,
                                                     const NVTETensor hadamard_matrix,
                                                     const NVTEQuantizationConfig quant_config,
@@ -853,3 +867,4 @@ void nvte_hadamard_transform_cast_fusion_columnwise(const NVTETensor input, NVTE
       *convertNVTETensorCheck(input), *convertNVTETensorCheck(output),
       *convertNVTETensorCheck(hadamard_matrix), quant_config_cpp, stream);
 }
+#endif  // !__HIP_PLATFORM_AMD__

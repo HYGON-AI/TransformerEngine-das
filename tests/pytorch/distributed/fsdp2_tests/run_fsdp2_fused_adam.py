@@ -3,6 +3,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """FSDP2 + FusedAdam compatibility tests.
 
@@ -39,6 +44,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from torch.distributed._composable.fsdp import fully_shard
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
@@ -382,6 +388,9 @@ def test_fused_adam_fp8_master_weights(recipe_name):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             output = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss = F.mse_loss(output, target)
         loss.backward()
         optimizer.step()
@@ -442,6 +451,9 @@ def test_fused_adam_fp8_master_weights_no_meta(recipe_name):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             output = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss = F.mse_loss(output, target)
         loss.backward()
         optimizer.step()
@@ -545,6 +557,9 @@ def test_fused_adam_fp8_high_precision_init(recipe_name):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             output = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss = F.mse_loss(output, target)
         loss.backward()
         optimizer.step()
@@ -599,6 +614,9 @@ def test_fused_adam_bf16(recipe_name):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             output = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss = F.mse_loss(output, target)
         losses.append(loss.item())
         loss.backward()
@@ -650,6 +668,9 @@ def test_fused_adam_fp8_no_master(recipe_name):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             output = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss = F.mse_loss(output, target)
         loss.backward()
         optimizer.step()
@@ -695,6 +716,9 @@ def test_fused_adam_bf16_store_param_remainders(recipe_name):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             output = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss = F.mse_loss(output, target)
         losses.append(loss.item())
         loss.backward()
@@ -776,7 +800,9 @@ def test_fuse_wgrad_accumulation(recipe_name):
 
     with te.autocast(enabled=True, recipe=recipe):
         output = model(x)
-
+    if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+        # Finish the forward amax reduction before FSDP2 backward communication starts.
+        torch.cuda.synchronize(device)
     loss = F.mse_loss(output, target)
     loss.backward()  # Expected to raise AttributeError
 
@@ -819,6 +845,9 @@ def test_safetensors_fp32_export(recipe_name):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             output = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss = F.mse_loss(output, target)
         loss.backward()
         optimizer.step()
@@ -913,6 +942,9 @@ def test_dcp_output_parity(recipe_name, async_save):
             optimizer.zero_grad(set_to_none=True)
             with te.autocast(enabled=True, recipe=recipe):
                 output = model(x)
+            if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+                # Finish the forward amax reduction before FSDP2 backward communication starts.
+                torch.cuda.synchronize(device)
             loss = F.mse_loss(output, target)
             loss.backward()
             optimizer.step()
@@ -958,6 +990,9 @@ def test_dcp_output_parity(recipe_name, async_save):
         optimizer2.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             out_tmp = model2(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         F.mse_loss(out_tmp, target).backward()
         optimizer2.step()
 
@@ -1021,6 +1056,9 @@ def test_dcp_output_parity(recipe_name, async_save):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             out1 = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss1 = F.mse_loss(out1, target)
         loss1.backward()
         optimizer.step()
@@ -1028,6 +1066,9 @@ def test_dcp_output_parity(recipe_name, async_save):
         optimizer2.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             out2 = model2(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss2 = F.mse_loss(out2, target)
         loss2.backward()
         optimizer2.step()
@@ -1105,6 +1146,9 @@ def test_dcp_resharding_save(recipe_name):
         optimizer.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             output = model(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         loss = F.mse_loss(output, target)
         loss.backward()
         optimizer.step()
@@ -1171,6 +1215,9 @@ def test_dcp_resharding_load(recipe_name):
         optimizer2.zero_grad(set_to_none=True)
         with te.autocast(enabled=True, recipe=recipe):
             out_tmp = model2(x)
+        if IS_HIP_EXTENSION and recipe_name == "DelayedScaling":
+            # Finish the forward amax reduction before FSDP2 backward communication starts.
+            torch.cuda.synchronize(device)
         F.mse_loss(out_tmp, target).backward()
         optimizer2.step()
 

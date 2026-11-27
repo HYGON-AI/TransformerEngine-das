@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <transformer_engine/permutation.h>
@@ -9,6 +11,10 @@
 #include <cub/cub.cuh>
 
 #include "../common.h"
+
+#ifdef __HIP_PLATFORM_AMD__
+#define __ldlu(x) __ldg(x)
+#endif
 
 static __global__ void moe_permute_row_map(const int *sorted_row_id, int *row_id_map,
                                            const int num_rows, const int topK,
@@ -209,10 +215,14 @@ __global__ void moe_permute_kernel(const T *input_bwd, const T *input_fwd, T *ac
   if (hasProb) {
     for (int k = 0; k < topKTile; k++) {
       if (k == topK) break;
-      // Warp-level reduction
-      for (int mask = 16; mask > 0; mask /= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+      // Hygon HCU wavefront=64: start mask at 32, cover all 64 lanes
+      for (int mask = 32; mask > 0; mask /= 2)
+        accum[k] = accum[k] + __shfl_xor(accum[k], mask, 64);
+#else
+      for (int mask = 16; mask > 0; mask /= 2)
         accum[k] = accum[k] + __shfl_xor_sync(0xffffffff, accum[k], mask, 32);
-      }
+#endif
     }
 
     if (tid == 0) {
@@ -246,14 +256,22 @@ void nvte_permute_launcher(const T *input, T *output, const int *sorted_row_id, 
     NVTE_CHECK_CUDA(cudaGetLastError());
 
     blocks = num_rows;
+    #ifdef __HIP_PLATFORM_AMD__
+    threads = std::min(num_cols / kElementsPerAccess, 256);
+    #else
     threads = std::min(num_cols / kElementsPerAccess, 1024);
+    #endif
     moe_permute_kernel<T, TCompute, 128, false><<<blocks, threads, 0, stream>>>(
         input, nullptr, output, nullptr, nullptr, row_id_map, num_rows, topK, num_cols);
     NVTE_CHECK_CUDA(cudaGetLastError());
   } else {
-    // moe_unpermute_bwd
-
-    int threads = 32;
+    // moe_unpermute_bwd: HCU wavefront=64; cap at 64 threads so intra-wavefront reduction
+    // in the hasProb path is correct (per-k accum[k] has no cross-warp reduction).
+    #ifdef __HIP_PLATFORM_AMD__
+    int threads = 64;
+    #else
+    int threads = std::min(num_cols / kElementsPerAccess, 1024);
+    #endif
     int blocks = num_rows;
 
     if (prob == nullptr) {
@@ -301,7 +319,11 @@ void nvte_unpermute_launcher(const T *input, T *output, int *row_id_map, const f
   static constexpr int kElementsPerAccess = 16 / sizeof(T);
 
   int blocks = num_rows;
+  #ifdef __HIP_PLATFORM_AMD__
+  int threads = std::min(num_cols / kElementsPerAccess, 256);
+  #else
   int threads = std::min(num_cols / kElementsPerAccess, 1024);
+  #endif
   size_t smem_bytes = topK * sizeof(TCompute);
 
   if (prob == nullptr) {

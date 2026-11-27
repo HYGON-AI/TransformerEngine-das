@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file gemm.h
@@ -178,7 +183,7 @@ void nvte_destroy_grouped_matmul_config(NVTEGroupedMatmulConfig config);
 void nvte_cublas_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D, const NVTETensor bias,
                       NVTETensor pre_gelu_out, bool transa, bool transb, bool grad,
                       NVTETensor workspace, bool accumulate, bool use_split_accumulator,
-                      int math_sm_count, cudaStream_t stream);
+                      int math_sm_count, cudaStream_t stream, bool nvte_use_hipblaslt = 0, bool nvte_use_rocblas = 0, int compute_stream_offset = 0);
 
 /*! \brief Compute matrix multiplication of 2 matrices, potentially fused with other operations.
  *
@@ -199,7 +204,7 @@ void nvte_cublas_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D, cons
  */
 void nvte_cublas_gemm_v2(int transa, int transb, const float *alpha, const NVTETensor A,
                          const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
-                         NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream);
+                         NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream, bool nvte_use_hipblaslt = 0, bool nvte_use_rocblas = 0, int compute_stream_offset = 0);
 
 /*! \brief Compute matrix multiplication of 2 matrices, potentially fused with other operations,
  * allowing for using a scaling factor for the GEMM result and the accumulation input (deprecated)
@@ -231,7 +236,7 @@ void nvte_cublas_gemm_v2(int transa, int transb, const float *alpha, const NVTET
 void nvte_cublas_gemm_scaled(const NVTETensor A, const NVTETensor B, NVTETensor D,
                              const NVTETensor bias, NVTETensor pre_gelu_out, bool transa,
                              bool transb, bool grad, NVTETensor workspace, float alpha, float beta,
-                             bool use_split_accumulator, int math_sm_count, cudaStream_t stream);
+                             bool use_split_accumulator, int math_sm_count, cudaStream_t stream, bool nvte_use_hipblaslt = 0, bool nvte_use_rocblas = 0, int compute_stream_offset = 0);
 
 /*! \brief Compute matrix multiplication of 2 matrices with chunking and atomic counters.
  *
@@ -266,7 +271,7 @@ void nvte_cublas_atomic_gemm(const NVTETensor A, const NVTETensor B, NVTETensor 
                              bool transb, bool grad, NVTETensor workspace, bool accumulate,
                              bool use_split_accumulator, int math_sm_count, int m_split,
                              int n_split, bool gemm_producer, const NVTETensor counter,
-                             cudaStream_t stream);
+                             cudaStream_t stream, bool nvte_use_hipblaslt = 0, bool nvte_use_rocblas = 0, int compute_stream_offset = 0);
 
 /*! \brief Compute multiple pairs of matrix multiplication, potentially fused with other operations,
  * on multiple streams.

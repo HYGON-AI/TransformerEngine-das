@@ -2,11 +2,22 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#else
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+#include <cstdlib>
+#endif
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -122,9 +133,15 @@ Tensor make_fp8_operand(const std::string& name, const std::vector<size_t>& shap
 Tensor make_bf16_operand(const std::string& name, const std::vector<size_t>& shape) {
   Tensor t(name, shape, DType::kBFloat16);
   const size_t numel = shape[0] * shape[1];
+#ifndef __HIP_PLATFORM_AMD__
   std::vector<__nv_bfloat16> ones(numel, __float2bfloat16(1.0f));
   NVTE_CHECK_CUDA(cudaMemcpy(t.rowwise_dptr(), ones.data(),
                              numel * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+#else
+  std::vector<__hip_bfloat16> ones(numel, __float2bfloat16(1.0f));
+  NVTE_CHECK_CUDA(hipMemcpy(t.rowwise_dptr(), ones.data(),
+                             numel * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+#endif
   return t;
 }
 
@@ -379,8 +396,12 @@ struct AlphaBetaTensors {
 };
 
 inline AlphaBetaTensors make_alpha_beta(size_t num_gemms) {
+#ifdef __HIP_PLATFORM_AMD__
+  const size_t n = num_gemms;
+#else
   const int32_t cc = getDeviceComputeCapability();
   const size_t n = cc < blackwellComputeCapability ? 1 : num_gemms;
+#endif
   AlphaBetaTensors ab{Tensor("alpha", std::vector<size_t>{n}, DType::kFloat32),
                       Tensor("beta", std::vector<size_t>{n}, DType::kFloat32)};
   std::vector<float> a(n, 1.f);
@@ -459,9 +480,11 @@ inline void compare_grouped_d_to_multi(
 }
 
 void run_grouped_gemm_case(const TestParams& params) {
+#ifndef __HIP_PLATFORM_AMD__
   if (auto reason = grouped_gemm_skip_reason(params); !reason.empty()) {
     GTEST_SKIP() << reason;
   }
+#endif
   auto ref = make_grouped_gemm_ref(params);
   const auto& shapes = ref.shapes;
   const size_t num_gemms = ref.num_gemms;
@@ -530,9 +553,11 @@ void run_grouped_gemm_case(const TestParams& params) {
 }
 
 void run_grouped_gemm_discrete_out_case(const TestParams& params) {
+#ifndef __HIP_PLATFORM_AMD__
   if (auto reason = grouped_gemm_skip_reason(params); !reason.empty()) {
     GTEST_SKIP() << reason;
   }
+#endif
   auto ref = make_grouped_gemm_ref(params);
   const auto& shapes = ref.shapes;
   const size_t num_gemms = ref.num_gemms;
@@ -622,9 +647,11 @@ void run_grouped_gemm_discrete_out_case(const TestParams& params) {
 }
 
 void run_grouped_gemm_discrete_in_case(const TestParams& params) {
+#ifndef __HIP_PLATFORM_AMD__
   if (auto reason = grouped_gemm_skip_reason(params); !reason.empty()) {
     GTEST_SKIP() << reason;
   }
+#endif
   auto ref = make_grouped_gemm_ref(params);
   const auto& shapes = ref.shapes;
   const size_t num_gemms = ref.num_gemms;
@@ -940,14 +967,35 @@ void run_grouped_gemm_discrete_in_graph_case(const TestParams& params) {
 class GroupedGemmTest : public ::testing::TestWithParam<TestParams> {};
 
 TEST_P(GroupedGemmTest, CompareWithMultiTensorGemm) {
+#ifdef __HIP_PLATFORM_AMD__
+  if ((GetParam().recipe != InputRecipe::kBF16 && GetParam().recipe != InputRecipe::kFP8Current) ||
+      (GetParam().shape_case != ShapeCase::kAllSameMul128 && GetParam().shape_case != ShapeCase::kAllSameMul32)) {
+    GTEST_SKIP() << "ROCm grouped GEMM test supports BF16/FP8 tensor scaling "
+                    "with uniform shapes; MXFP8 and other shapes remain unsupported here.";
+  }
+#endif
   run_grouped_gemm_case(GetParam());
 }
 
 TEST_P(GroupedGemmTest, CompareWithMultiTensorGemmDiscreteOut) {
+#ifdef __HIP_PLATFORM_AMD__
+  if ((GetParam().recipe != InputRecipe::kBF16 && GetParam().recipe != InputRecipe::kFP8Current) ||
+      (GetParam().shape_case != ShapeCase::kAllSameMul128 && GetParam().shape_case != ShapeCase::kAllSameMul32)) {
+    GTEST_SKIP() << "ROCm discrete-output grouped GEMM test supports BF16/FP8 tensor scaling "
+                    "with uniform shapes; MXFP8 and other shapes remain unsupported here.";
+  }
+#endif
   run_grouped_gemm_discrete_out_case(GetParam());
 }
 
 TEST_P(GroupedGemmTest, CompareWithMultiTensorGemmDiscreteIn) {
+#ifdef __HIP_PLATFORM_AMD__
+  if ((GetParam().recipe != InputRecipe::kBF16 && GetParam().recipe != InputRecipe::kFP8Current) ||
+      (GetParam().shape_case != ShapeCase::kAllSameMul128 && GetParam().shape_case != ShapeCase::kAllSameMul32)) {
+    GTEST_SKIP() << "ROCm discrete-input grouped GEMM test supports BF16/FP8 tensor scaling "
+                    "with uniform shapes; MXFP8 and other shapes remain unsupported here.";
+  }
+#endif
   run_grouped_gemm_discrete_in_case(GetParam());
 }
 
@@ -982,6 +1030,7 @@ std::string MakeGroupedGemmTestName(const testing::TestParamInfo<GroupedGemmTest
 
 // TestParams: {recipe, transa, transb, shape_case, use_null_c}
 const std::vector<TestParams> kTestParams = {
+    // FP8 tests (CUDA only)
     // FP8 tests (each tensor has random mean/stddev -> different scales)
     {InputRecipe::kFP8Current, true, false, ShapeCase::kAllDifferentMul128, false},
     {InputRecipe::kFP8Current, false, true, ShapeCase::kAllDifferentMul128, false},

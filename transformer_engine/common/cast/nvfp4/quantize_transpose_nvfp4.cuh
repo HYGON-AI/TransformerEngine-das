@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize_transpose_nvfp4.cuh
@@ -11,9 +16,14 @@
 #ifndef TRANSFORMER_ENGINE_QUANTIZE_TRANSPOSE_NVFP4_CUH_
 #define TRANSFORMER_ENGINE_QUANTIZE_TRANSPOSE_NVFP4_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
 
 #include <type_traits>
@@ -34,7 +44,7 @@ namespace rowwise_amax_kernel {
 
 using namespace ptx;
 
-#if FP4_TYPE_SUPPORTED
+#if FP4_TYPE_SUPPORTED || TE_USE_FP4_FALLBACK
 
 constexpr int ROWWISE_AMAX_BLOCK_SIZE = 256;
 constexpr int ROWWISE_AMAX_SF_VEC_SIZE = 16;
@@ -61,15 +71,15 @@ __device__ __forceinline__ float abs_max_2x_to_float(const ptx::FPx2<IType> &val
 
 template <typename IType, int BLOCK_SIZE>
 __global__ void
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)) || (defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK)
 __launch_bounds__(BLOCK_SIZE)
 #endif
     compute_rowwise_amax_kernel(const int num_rows, const int num_cols,
                                 const IType *__restrict__ input,
                                 float *__restrict__ output_rowwise_amax,
                                 const float *__restrict__ noop) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1000)
-  NVTE_DEVICE_ERROR("SM 10.0+ is required.");
+#if (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1000)) && !(defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK)
+  NVTE_DEVICE_ERROR("SM 10.0+ is required or HIP FP4 fallback support.");
 #else
   if (noop != nullptr && noop[0] == 1.0f) {
     return;
@@ -152,12 +162,15 @@ void launch_compute_columnwise_amax(const int num_rows, const int num_cols, cons
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-#endif  // FP4_TYPE_SUPPORTED
+#endif  // FP4_TYPE_SUPPORTED || TE_USE_FP4_FALLBACK
 
 }  // namespace rowwise_amax_kernel
 
 inline void compute_rowwise_amax(const Tensor &input, const Tensor *noop, Tensor *output,
                                  cudaStream_t stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
+  NVTE_ERROR("Row-scaled NVFP4 quantization is not supported on HIP.");
+#else
 #if FP4_TYPE_SUPPORTED
   using namespace rowwise_amax_kernel;
 
@@ -173,9 +186,15 @@ inline void compute_rowwise_amax(const Tensor &input, const Tensor *noop, Tensor
 
   const auto *noop_ptr = reinterpret_cast<const float *>(noop->data.dptr);
   if (input.dtype() == DType::kBFloat16) {
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    const auto *input_ptr = reinterpret_cast<const bf16 *>(input.data.dptr);
+    launch_compute_rowwise_amax<bf16>(static_cast<int>(rows), static_cast<int>(cols), input_ptr,
+                                      amax_ptr, stream, noop_ptr);
+#else
     const auto *input_ptr = reinterpret_cast<const __nv_bfloat16 *>(input.data.dptr);
     launch_compute_rowwise_amax<__nv_bfloat16>(static_cast<int>(rows), static_cast<int>(cols),
                                                input_ptr, amax_ptr, stream, noop_ptr);
+#endif
   } else if (input.dtype() == DType::kFloat16) {
     const auto *input_ptr = reinterpret_cast<const half *>(input.data.dptr);
     launch_compute_rowwise_amax<half>(static_cast<int>(rows), static_cast<int>(cols), input_ptr,
@@ -226,6 +245,7 @@ inline void compute_columnwise_amax(const Tensor &input, const Tensor *noop, Ten
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED
+#endif  // defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
 }
 
 namespace quantize_transpose_kernel {
@@ -312,16 +332,23 @@ template <bool COMPUTE_ACTIVATIONS, typename ParamOP, float (*OP)(float, const P
           typename IType, bool USE_STOCHASTIC_ROUNDING, bool RETURN_TRANSPOSE,
           bool ROW_SCALED_NVFP4>
 __global__ void __launch_bounds__(THREADS_NUM)
-    quantize_transpose_nvfp4_kernel(const __grid_constant__ CUtensorMap tensor_map_input,
-                                    const __grid_constant__ CUtensorMap tensor_map_output,
-                                    const __grid_constant__ CUtensorMap tensor_map_output_t,
-                                    nvfp4_scale_t *const scales_ptr,
-                                    nvfp4_scale_t *const scales_t_ptr, const float *noop,
-                                    const float *const amax_rowwise_ptr,
-                                    const float *const amax_colwise_ptr, const size_t rows,
-                                    const size_t cols, const size_t scale_stride,
-                                    const size_t scale_stride_t, const size_t *rng_state) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    quantize_transpose_nvfp4_kernel(
+#ifdef __HIP_PLATFORM_AMD__
+        const IType *tensor_map_input, fp4e2m1x2 *tensor_map_output,
+        fp4e2m1x2 *tensor_map_output_t,
+#else
+        const __grid_constant__ CUtensorMap tensor_map_input,
+        const __grid_constant__ CUtensorMap tensor_map_output,
+        const __grid_constant__ CUtensorMap tensor_map_output_t,
+#endif
+        nvfp4_scale_t *const scales_ptr,
+        nvfp4_scale_t *const scales_t_ptr, const float *noop,
+        const float *const amax_rowwise_ptr,
+        const float *const amax_colwise_ptr, const size_t rows,
+        const size_t cols, const size_t scale_stride,
+        const size_t scale_stride_t, const size_t *rng_state) {
+#if ((defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)) || \
+    (defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK)
   constexpr bool NO_ACTIVATIONS_NOT_FP32_INPUT =
       (!COMPUTE_ACTIVATIONS) && (!std::is_same_v<IType, float>);
 
@@ -436,14 +463,29 @@ __global__ void __launch_bounds__(THREADS_NUM)
 
   float thread_amax = 0.0f;
 
+#ifndef __HIP_PLATFORM_AMD__
 // Initialize shared memory barrier with the number of threads participating in the barrier.
 #pragma nv_diag_suppress static_var_with_dynamic_init
   __shared__ alignas(8) uint64_t mbar[STAGES];
+#endif
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  // Cooperatively load the first tile and zero-fill out-of-bounds elements.
+  for (size_t idx = threadIdx.x; idx < BUFF_IN_SIZE; idx += THREADS_NUM) {
+    const size_t local_row = idx / BUFF_IN_DIM_X;
+    const size_t local_col = idx % BUFF_IN_DIM_X;
+    const size_t row = block_offset_Y + local_row;
+    const size_t col = block_offset_X + local_col;
+    in_sh[idx] = (row < rows && col < cols) ? tensor_map_input[row * cols + col]
+                                          : static_cast<IType>(0.0f);
+  }
+  __syncthreads();
+#else
   initialize_barriers<STAGES, THREADS_NUM>(mbar, is_master_thread);
 
   copy_2d_to_shared(&in_sh[0], &tensor_map_input, block_offset_X, block_offset_Y, shmem_buff_size,
                     &mbar[0], is_master_thread);
+#endif
 
 #pragma unroll
   for (size_t stage = 0; stage < STAGES; ++stage) {
@@ -455,6 +497,26 @@ __global__ void __launch_bounds__(THREADS_NUM)
     const size_t buff_offset_out = buff * BUFF_OUT_SIZE;
     const size_t buff_offset_out_t = buff * BUFF_OUT_T_SIZE;
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    if (next_stage < STAGES) {
+      const size_t next_buff = next_stage % BUFFS_NUM;
+      const size_t next_buff_offset = next_buff * BUFF_IN_SIZE;
+      const size_t global_offset_Y = block_offset_Y + next_stage * BUFF_DIM_Y;
+
+      // Prefetch the next tile into the alternate input buffer.
+      for (size_t idx = threadIdx.x; idx < BUFF_IN_SIZE; idx += THREADS_NUM) {
+        const size_t local_row = idx / BUFF_IN_DIM_X;
+        const size_t local_col = idx % BUFF_IN_DIM_X;
+        const size_t row = global_offset_Y + local_row;
+        const size_t col = block_offset_X + local_col;
+        in_sh[next_buff_offset + idx] =
+            (row < rows && col < cols) ? tensor_map_input[row * cols + col]
+                                      : static_cast<IType>(0.0f);
+      }
+    }
+    // Complete input loads and prior output stores before reusing buffers.
+    __syncthreads();
+#else
     if (next_stage < STAGES) {
       // Wait for TMA transfer to have finished reading shared memory.
       // I.e. the buffer is ready to be written to
@@ -474,6 +536,7 @@ __global__ void __launch_bounds__(THREADS_NUM)
 
     // Wait for the data to have arrived
     ptx::mbarrier_wait_parity(&mbar[stage], 0);
+#endif
 
     float block_amax = 0.0f;
 
@@ -570,7 +633,13 @@ __global__ void __launch_bounds__(THREADS_NUM)
 
         const int group = thread_lane / 16;
         uint32_t val[2];
+#ifdef __HIP_PLATFORM_AMD__
+        // Copy packed bits without aliasing the FP4 array through a uint32_t pointer.
+        uint32_t regs_4x[2];
+        __builtin_memcpy(regs_4x, regs, sizeof(regs));
+#else
         uint32_t *regs_4x = reinterpret_cast<uint32_t *>(regs);
+#endif
 
         // Helps reducing bank conflicts
         switch (group) {
@@ -796,11 +865,38 @@ __global__ void __launch_bounds__(THREADS_NUM)
     __builtin_assume(thread_amax >= 0);
     thread_amax = fmaxf(thread_amax, block_amax);
 
+#ifndef __HIP_PLATFORM_AMD__
     // Wait for shared memory writes to be visible to TMA engine.
     ptx::fence_proxy_async_shared_cta();
+#endif
     __syncthreads();
     // After syncthreads, writes by all threads are visible to TMA engine.
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    // Copy packed FP4 bytes from shared memory to the requested output buffers.
+    {
+      for (size_t idx = threadIdx.x; idx < BUFF_OUT_SIZE; idx += THREADS_NUM) {
+        const size_t local_row = idx / BUFF_OUT_DIM_X;
+        const size_t local_col = idx % BUFF_OUT_DIM_X;
+        const size_t row = block_offset_Y + stage_offset_Y + local_row;
+        const size_t col = block_offset_X / 2 + local_col;
+        if (row < rows && col < cols / 2) {
+          tensor_map_output[row * (cols / 2) + col] = out_data_sh[buff_offset_out + idx];
+        }
+      }
+    }
+    if constexpr (RETURN_TRANSPOSE) {
+      for (size_t idx = threadIdx.x; idx < BUFF_OUT_T_SIZE; idx += THREADS_NUM) {
+        const size_t local_row = idx / BUFF_OUT_T_DIM_X;
+        const size_t local_col = idx % BUFF_OUT_T_DIM_X;
+        const size_t row = block_offset_Y_t + local_row;
+        const size_t col = (block_offset_X_t + stage_offset_Y) / 2 + local_col;
+        if (row < cols && col < rows / 2) {
+          tensor_map_output_t[row * (rows / 2) + col] = out_t_data_sh[buff_offset_out_t + idx];
+        }
+      }
+    }
+#else
     // Initiate TMA transfer to copy shared memory to global memory
     if (is_master_thread) {
       const size_t global_offset_Y = block_offset_Y + stage_offset_Y;
@@ -822,6 +918,7 @@ __global__ void __launch_bounds__(THREADS_NUM)
       // Create a "bulk async-group" out of the previous bulk copy operation.
       ptx::cp_async_bulk_commit_group();
     }
+#endif  // HIP FP4 fallback output or CUDA TMA
   }  // end of stages
 
   // Vectorized store scaling factors through SHMEM
@@ -843,26 +940,35 @@ __global__ void __launch_bounds__(THREADS_NUM)
     }
   }
 
+#ifndef __HIP_PLATFORM_AMD__
   destroy_barriers<STAGES>(mbar, is_master_thread);
+#endif
 #else
   NVTE_DEVICE_ERROR("sm_100 or higher is required.");
-#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // CUDA SM100+ or HIP FP4 fallback
 }
 
 template <bool COMPUTE_ACTIVATIONS, typename ParamOP, float (*OP)(float, const ParamOP &),
           typename IType, bool USE_STOCHASTIC_ROUNDING, bool RETURN_ROWWISE, bool RETURN_TRANSPOSE,
           bool WITH_GEMM_SWIZZLED_SCALES = false>
 __global__ void __launch_bounds__(THREADS_NUM)
-    quantize_transpose_nvfp4_2D_kernel(const __grid_constant__ CUtensorMap tensor_map_input,
-                                       const __grid_constant__ CUtensorMap tensor_map_output,
-                                       const __grid_constant__ CUtensorMap tensor_map_output_t,
-                                       nvfp4_scale_t *const scales_ptr,
-                                       nvfp4_scale_t *const scales_t_ptr, const float *noop,
-                                       const float *const amax_rowwise_ptr,
-                                       const float *const amax_colwise_ptr, const size_t rows,
-                                       const size_t cols, const size_t scale_stride,
-                                       const size_t scale_stride_t, const size_t *rng_state) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    quantize_transpose_nvfp4_2D_kernel(
+#ifdef __HIP_PLATFORM_AMD__
+        const IType *tensor_map_input, fp4e2m1x2 *tensor_map_output,
+        fp4e2m1x2 *tensor_map_output_t,
+#else
+        const __grid_constant__ CUtensorMap tensor_map_input,
+        const __grid_constant__ CUtensorMap tensor_map_output,
+        const __grid_constant__ CUtensorMap tensor_map_output_t,
+#endif
+        nvfp4_scale_t *const scales_ptr,
+        nvfp4_scale_t *const scales_t_ptr, const float *noop,
+        const float *const amax_rowwise_ptr,
+        const float *const amax_colwise_ptr, const size_t rows,
+        const size_t cols, const size_t scale_stride,
+        const size_t scale_stride_t, const size_t *rng_state) {
+#if ((defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)) || \
+    (defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK)
   constexpr bool NO_ACTIVATIONS_NOT_FP32_INPUT =
       (!COMPUTE_ACTIVATIONS) && (!std::is_same_v<IType, float>);
 
@@ -979,9 +1085,11 @@ __global__ void __launch_bounds__(THREADS_NUM)
   float thread_amax = 0.0f;
   const size_t block_in_warp = lane_id / BLOCKS_PER_WARP;
 
+#ifndef __HIP_PLATFORM_AMD__
 // Initialize shared memory barrier with the number of threads participating in the barrier.
 #pragma nv_diag_suppress static_var_with_dynamic_init
   __shared__ alignas(8) uint64_t mbar[STAGES];
+#endif
 
   __shared__ __align__(16) float block_amax_matrix[BLOCKS_PER_TILE_Y][BLOCKS_PER_TILE_X + 1];
 
@@ -989,16 +1097,34 @@ __global__ void __launch_bounds__(THREADS_NUM)
   auto warp_reduce_amax = [](float thread_amax, int block_in_warp) -> float {
 #pragma unroll
     for (int delta = 8; delta >= 1; delta /= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+      // Each 16-lane group reduces one 16x16 block, including on a wave64.
+      float other_amax = __shfl_xor(thread_amax, delta, 16);
+#else
       float other_amax = __shfl_xor_sync(0xffffffff, thread_amax, delta);
+#endif
       thread_amax = fmaxf(thread_amax, other_amax);
     }
     return thread_amax;
   };
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  // Cooperatively load the first tile and zero-fill out-of-bounds elements.
+  for (size_t idx = threadIdx.x; idx < BUFF_IN_SIZE; idx += THREADS_NUM) {
+    const size_t local_row = idx / BUFF_IN_DIM_X;
+    const size_t local_col = idx % BUFF_IN_DIM_X;
+    const size_t row = block_offset_Y + local_row;
+    const size_t col = block_offset_X + local_col;
+    in_sh[idx] = (row < rows && col < cols) ? tensor_map_input[row * cols + col]
+                                          : static_cast<IType>(0.0f);
+  }
+  __syncthreads();
+#else
   initialize_barriers<STAGES, THREADS_NUM>(mbar, is_master_thread);
 
   copy_2d_to_shared(&in_sh[0], &tensor_map_input, block_offset_X, block_offset_Y, shmem_buff_size,
                     &mbar[0], is_master_thread);
+#endif
 
 #pragma unroll
   for (size_t stage = 0; stage < STAGES; ++stage) {
@@ -1010,6 +1136,26 @@ __global__ void __launch_bounds__(THREADS_NUM)
     const size_t buff_offset_out = buff * BUFF_OUT_SIZE;
     const size_t buff_offset_out_t = buff * BUFF_OUT_T_SIZE;
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    if (next_stage < STAGES) {
+      const size_t next_buff = next_stage % BUFFS_NUM;
+      const size_t next_buff_offset = next_buff * BUFF_IN_SIZE;
+      const size_t global_offset_Y = block_offset_Y + next_stage * BUFF_DIM_Y;
+
+      // Prefetch the next tile into the alternate input buffer.
+      for (size_t idx = threadIdx.x; idx < BUFF_IN_SIZE; idx += THREADS_NUM) {
+        const size_t local_row = idx / BUFF_IN_DIM_X;
+        const size_t local_col = idx % BUFF_IN_DIM_X;
+        const size_t row = global_offset_Y + local_row;
+        const size_t col = block_offset_X + local_col;
+        in_sh[next_buff_offset + idx] =
+            (row < rows && col < cols) ? tensor_map_input[row * cols + col]
+                                      : static_cast<IType>(0.0f);
+      }
+    }
+    // Complete input loads and prior output stores before reusing buffers.
+    __syncthreads();
+#else
     if (next_stage < STAGES) {
       // Wait for TMA transfer to have finished reading shared memory.
       // I.e. the buffer is ready to be written to
@@ -1029,6 +1175,7 @@ __global__ void __launch_bounds__(THREADS_NUM)
 
     // Wait for the data to have arrived
     ptx::mbarrier_wait_parity(&mbar[stage], 0);
+#endif
 
     float block_amax = 0.0f;
 
@@ -1177,7 +1324,13 @@ __global__ void __launch_bounds__(THREADS_NUM)
 
         const int group = thread_lane / 16;
         uint32_t val[2];
+#ifdef __HIP_PLATFORM_AMD__
+        // Copy packed bits without aliasing the FP4 array through a uint32_t pointer.
+        uint32_t regs_4x[2];
+        __builtin_memcpy(regs_4x, regs, sizeof(regs));
+#else
         uint32_t *regs_4x = reinterpret_cast<uint32_t *>(regs);
+#endif
 
         // Helps reducing bank conflicts
         switch (group) {
@@ -1337,11 +1490,38 @@ __global__ void __launch_bounds__(THREADS_NUM)
     __builtin_assume(thread_amax >= 0);
     thread_amax = fmaxf(thread_amax, block_amax);
 
+#ifndef __HIP_PLATFORM_AMD__
     // Wait for shared memory writes to be visible to TMA engine.
     ptx::fence_proxy_async_shared_cta();
+#endif
     __syncthreads();
     // After syncthreads, writes by all threads are visible to TMA engine.
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+    // Copy packed FP4 bytes from shared memory to the requested output buffers.
+    if constexpr (RETURN_ROWWISE) {
+      for (size_t idx = threadIdx.x; idx < BUFF_OUT_SIZE; idx += THREADS_NUM) {
+        const size_t local_row = idx / BUFF_OUT_DIM_X;
+        const size_t local_col = idx % BUFF_OUT_DIM_X;
+        const size_t row = block_offset_Y + stage_offset_Y + local_row;
+        const size_t col = block_offset_X / 2 + local_col;
+        if (row < rows && col < cols / 2) {
+          tensor_map_output[row * (cols / 2) + col] = out_data_sh[buff_offset_out + idx];
+        }
+      }
+    }
+    if constexpr (RETURN_TRANSPOSE) {
+      for (size_t idx = threadIdx.x; idx < BUFF_OUT_T_SIZE; idx += THREADS_NUM) {
+        const size_t local_row = idx / BUFF_OUT_T_DIM_X;
+        const size_t local_col = idx % BUFF_OUT_T_DIM_X;
+        const size_t row = block_offset_Y_t + local_row;
+        const size_t col = (block_offset_X_t + stage_offset_Y) / 2 + local_col;
+        if (row < cols && col < rows / 2) {
+          tensor_map_output_t[row * (rows / 2) + col] = out_t_data_sh[buff_offset_out_t + idx];
+        }
+      }
+    }
+#else
     // Initiate TMA transfer to copy shared memory to global memory
     if (is_master_thread) {
       const size_t global_offset_Y = block_offset_Y + stage_offset_Y;
@@ -1365,6 +1545,7 @@ __global__ void __launch_bounds__(THREADS_NUM)
       // Create a "bulk async-group" out of the previous bulk copy operation.
       ptx::cp_async_bulk_commit_group();
     }
+#endif  // HIP FP4 fallback output or CUDA TMA
   }  // end of stages
 
   // Vectorized store scaling factors through SHMEM
@@ -1401,8 +1582,10 @@ __global__ void __launch_bounds__(THREADS_NUM)
     }
   }
 
+#ifndef __HIP_PLATFORM_AMD__
   destroy_barriers<STAGES>(mbar, is_master_thread);
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // !__HIP_PLATFORM_AMD__
+#endif  // CUDA SM100+ or HIP FP4 fallback
 }
 #endif  // FP4_TYPE_SUPPORTED
 }  // namespace quantize_transpose_kernel
@@ -1432,6 +1615,9 @@ void quantize_transpose(const Tensor &input, const Tensor *noop, Tensor *output,
     return;
   }
 
+#if defined(__HIP_PLATFORM_AMD__) && !TE_USE_FP4_FALLBACK
+  NVTE_ERROR("This NVFP4 optimized path is not supported on HIP yet.");
+#endif
   constexpr bool COMPUTE_ACTIVATIONS = false;
   using ParamOP = Empty;
   constexpr float (*OP)(float, const ParamOP &) = nullptr;
@@ -1509,6 +1695,13 @@ void quantize_transpose(const Tensor &input, const Tensor *noop, Tensor *output,
 
   using IType = bf16;
 
+#ifdef __HIP_PLATFORM_AMD__
+  const IType *tensor_map_input = reinterpret_cast<const IType *>(input.data.dptr);
+  fp4e2m1x2 *tensor_map_output =
+      return_rowwise ? reinterpret_cast<fp4e2m1x2 *>(output->data.dptr) : nullptr;
+  fp4e2m1x2 *tensor_map_output_transpose =
+      return_transpose ? reinterpret_cast<fp4e2m1x2 *>(output->columnwise_data.dptr) : nullptr;
+#else
   alignas(64) CUtensorMap tensor_map_input{};
   alignas(64) CUtensorMap tensor_map_output{};
   alignas(64) CUtensorMap tensor_map_output_transpose{};
@@ -1524,6 +1717,7 @@ void quantize_transpose(const Tensor &input, const Tensor *noop, Tensor *output,
     create_2D_tensor_map(tensor_map_output_transpose, output->columnwise_data, cols, rows,
                          BUFF_DIM_X, BUFF_DIM_Y, rows, 0, 4);
   }
+#endif
   constexpr size_t buff_elems = BUFF_DIM_Y * BUFF_DIM_X;
   constexpr size_t buff_elems_total = BUFFS_NUM * buff_elems;
   constexpr size_t buff_size_aligned_in =
@@ -1566,7 +1760,12 @@ void quantize_transpose(const Tensor &input, const Tensor *noop, Tensor *output,
               }
             }
 
+#ifdef __HIP_PLATFORM_AMD__
+            cudaFuncSetAttribute(reinterpret_cast<const void *>(kernel),
+                                  cudaFuncAttributeMaxDynamicSharedMemorySize, dshmem_size);
+#else
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dshmem_size);
+#endif
             kernel<<<grid, block_size, dshmem_size, stream>>>(
                 tensor_map_input, tensor_map_output, tensor_map_output_transpose, scales_ptr,
                 scales_transpose_ptr, noop_ptr, amax_rowwise_ptr, amax_colwise_ptr, rows, cols,

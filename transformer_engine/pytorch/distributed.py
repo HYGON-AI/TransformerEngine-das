@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Methods needed for distributed training (DP/TP)."""
 
@@ -16,6 +18,7 @@ import warnings
 
 import torch
 from torch.cuda import _lazy_call, _lazy_init
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from torch.utils.checkpoint import detach_variable, noop_context_fn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp._common_utils import _get_module_fsdp_state
@@ -1963,15 +1966,23 @@ def symm_mem_alloc(
     use_pool: bool = False,
     backend: str = "NCCL",
 ) -> torch.Tensor:
-    """Allocate a symm-mem buffer on ep_group.
+    """Allocate IO using PyTorch's symmetric-memory allocator.
 
-    ``use_pool=False`` (default): freshly allocate and do one explicit collective ``rendezvous`` per
-    buffer, for caller-owned static buffers (fp8 zero-copy). ``use_pool=True``: allocate from a
-    process-wide symm-mem MemPool whose segments are auto-registered (implicit mempool), so no explicit
-    rendezvous is needed and torch manages the tensor lifecycle (freed back to the pool) — for
-    lifecycle-managed zero-copy, e.g. bf16, where the recv buffer is saved for backward and so cannot
-    be a shared static buffer. ``backend`` selects the symm-mem backend (default NCCL; for the pool it
-    is captured at pool creation)."""
+    ``use_pool=False`` (default) calls ``symm_mem.empty``. CUDA then performs an explicit
+    ``rendezvous`` on ``ep_group``. HIP returns the allocated Tensor for DeepEP IO without
+    establishing PyTorch peer windows; DeepEP manages its own communication resources.
+    PyTorch may use an implicit pool inside ``symm_mem.empty``.
+
+    ``use_pool=True`` allocates from TE's cached symmetric-memory MemPool. This supports
+    lifecycle-managed zero-copy IO, e.g. bf16 receive tensors retained for backward.
+    Each live microbatch needs its own buffer; a shared static buffer must not overwrite
+    data still needed by backward. Persistent per-microbatch buffers can use either branch.
+    For graphs, allocate before capture and retain the buffers across capture and replay.
+
+    ``backend`` selects PyTorch's symmetric-memory allocation backend (default NCCL).
+    For the explicit pool it is captured at pool creation. Allocator ownership does not
+    by itself imply that a PyTorch communication window has been registered.
+    """
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device())
     if not HAS_TORCH_SYMMETRIC:
@@ -1987,7 +1998,8 @@ def symm_mem_alloc(
         if symm_mem.get_backend(device) != backend:
             symm_mem.set_backend(backend)
         t = symm_mem.empty(*shape, dtype=dtype, device=device)
-        symm_mem.rendezvous(t, group=ep_group)
+        if not IS_HIP_EXTENSION:
+            symm_mem.rendezvous(t, group=ep_group)
     return t
 
 

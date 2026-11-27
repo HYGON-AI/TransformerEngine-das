@@ -2,8 +2,31 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp4.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include <transformer_engine/hadamard_transform.h>
+
+#include <algorithm>
+#include <utility>
+
+#include "common/common.h"
+#include "common/utils.cuh"
+#include "hadamard_transform_utils.cuh"
+#if MXFP4_TYPE_SUPPORTED
+#include "common/cast/nvfp4/core_mxfp4.cuh"
+#endif
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
@@ -17,11 +40,174 @@
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
 #include "hadamard_transform_utils.cuh"
+#endif
 
 namespace transformer_engine {
 namespace {
 
 constexpr int kThreadsPerWarp = 32;
+
+#ifdef __HIP_PLATFORM_AMD__
+
+constexpr int kHadamardDimension = 16;
+using detail::hadamard::float_to_bf16_rne;
+using detail::hadamard::hadamard_value;
+
+__launch_bounds__(1) __global__ void ZeroAmaxKernel(float* __restrict__ output_pre_rht_amax_ptr,
+                                                    float* __restrict__ output_identity_amax_ptr,
+                                                    float* __restrict__ output_transpose_amax_ptr) {
+  if (output_pre_rht_amax_ptr != nullptr) {
+    *output_pre_rht_amax_ptr = 0;
+  }
+  if (output_identity_amax_ptr != nullptr) {
+    *output_identity_amax_ptr = 0;
+  }
+  if (output_transpose_amax_ptr != nullptr) {
+    *output_transpose_amax_ptr = 0;
+  }
+}
+
+__device__ __forceinline__ double compute_transposed_rht_value(const bf16* input, size_t rows,
+                                                               size_t cols, size_t idx,
+                                                               uint16_t sign_mask_t) {
+  const size_t out_row = idx / rows;
+  const size_t out_col = idx % rows;
+  const size_t block_col = (out_col / kHadamardDimension) * kHadamardDimension;
+  const int had_col = static_cast<int>(out_col % kHadamardDimension);
+
+  double sum = 0.0;
+  for (int k = 0; k < kHadamardDimension; ++k) {
+    sum += static_cast<double>(static_cast<float>(input[(block_col + k) * cols + out_row])) *
+           static_cast<double>(hadamard_value(k, had_col, sign_mask_t));
+  }
+  return sum;
+}
+
+__global__ void InputAmaxKernel(const bf16* input, size_t numel, float* amax) {
+  if (amax == nullptr) {
+    return;
+  }
+  const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = blockDim.x * gridDim.x;
+  float local_amax = 0.0f;
+  for (size_t i = tid; i < numel; i += stride) {
+    local_amax = fmaxf(local_amax, fabsf(static_cast<float>(input[i])));
+  }
+  atomicMaxFloat(amax, local_amax);
+}
+
+__global__ void HadamardTransposeKernel(const bf16* input, bf16* output, size_t rows, size_t cols,
+                                        uint16_t sign_mask_t) {
+  const size_t numel = rows * cols;
+  const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = blockDim.x * gridDim.x;
+
+  for (size_t idx = tid; idx < numel; idx += stride) {
+    const size_t out_row = idx / rows;
+    const size_t out_col = idx % rows;
+    output[out_row * rows + out_col] = float_to_bf16_rne(
+        static_cast<float>(compute_transposed_rht_value(input, rows, cols, idx, sign_mask_t)));
+  }
+}
+
+__global__ void HadamardTransposeAmaxKernel(const bf16* input, size_t rows, size_t cols,
+                                            uint16_t sign_mask_t, float* amax_t) {
+  if (amax_t == nullptr) {
+    return;
+  }
+  const size_t numel = rows * cols;
+  const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = blockDim.x * gridDim.x;
+
+  float local_amax = 0.0f;
+  for (size_t idx = tid; idx < numel; idx += stride) {
+    const double sum = compute_transposed_rht_value(input, rows, cols, idx, sign_mask_t);
+    local_amax =
+        fmaxf(local_amax, fabsf(static_cast<float>(float_to_bf16_rne(static_cast<float>(sum)))));
+  }
+  atomicMaxFloat(amax_t, local_amax);
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+__global__ void HadamardTransposeMxfp4QuantizeKernel(
+    const bf16* __restrict__ input, const bf16* __restrict__ hadamard_matrix,
+    uint8_t* __restrict__ output, e8m0_t* __restrict__ scales, size_t rows, size_t cols,
+    size_t scale_stride, bool swizzled_scales) {
+  using namespace dispatch::mxfp4::core;
+  constexpr int kBlockSize = kBlockScalingSize;
+  const size_t out_row = blockIdx.y;
+  const size_t block_x = blockIdx.x;
+  const size_t col_base = block_x * kBlockSize;
+  const size_t tid = threadIdx.x;
+
+  if (out_row >= cols || col_base >= rows) {
+    return;
+  }
+
+  __shared__ float transformed[kBlockSize];
+  __shared__ float block_values[kBlockSize];
+  __shared__ float encode_scale;
+
+  const size_t out_col = col_base + tid;
+  float value = 0.0f;
+  if (out_col < rows) {
+    const size_t block_col = (out_col / kHadamardDimension) * kHadamardDimension;
+    const int had_col = static_cast<int>(out_col % kHadamardDimension);
+    double sum = 0.0;
+    for (int k = 0; k < kHadamardDimension; ++k) {
+      sum += static_cast<double>(static_cast<float>(input[(block_col + k) * cols + out_row])) *
+             static_cast<double>(static_cast<float>(hadamard_matrix[k * kHadamardDimension + had_col]));
+    }
+    value = static_cast<float>(float_to_bf16_rne(static_cast<float>(sum)));
+  }
+  transformed[tid] = value;
+  block_values[tid] = fabsf(value);
+  __syncthreads();
+
+  for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+    if (tid < static_cast<size_t>(stride)) {
+      block_values[tid] = fmaxf(block_values[tid], block_values[tid + stride]);
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    const Mxfp4BlockScale block_scale = compute_mxfp4_block_scale(block_values[0]);
+    const size_t scale_index =
+        swizzled_scales ? compact_to_gemm_swizzled_scale_index(out_row, block_x, scale_stride)
+                        : out_row * scale_stride + block_x;
+    scales[scale_index] = block_scale.decode_scale;
+    encode_scale = block_scale.encode_scale;
+  }
+  __syncthreads();
+
+  if (tid < kBlockSize / 2) {
+    const size_t col0 = col_base + tid * 2;
+    const size_t col1 = col0 + 1;
+    const float x = col0 < rows ? transformed[tid * 2] * encode_scale : 0.0f;
+    const float y = col1 < rows ? transformed[tid * 2 + 1] * encode_scale : 0.0f;
+    output[(out_row * rows + col0) / 2] = pack_mxfp4_e2m1x2(x, y);
+  }
+}
+#endif  // defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+
+std::pair<size_t, size_t> matrix_shape(const Tensor& input) {
+  NVTE_CHECK(input.data.shape.size() >= 2, "Input must be at least a 2D tensor.");
+  const size_t cols = input.data.shape.back();
+  const auto shape = static_cast<std::vector<size_t>>(input.data.shape);
+  const size_t rows = product(shape, 0, shape.size() - 1);
+  NVTE_CHECK(rows % kHadamardDimension == 0, "num_rows must be divisible by hadamard_dimension.");
+  NVTE_CHECK(cols % kHadamardDimension == 0, "row_length must be divisible by hadamard_dimension.");
+  return {rows, cols};
+}
+
+dim3 kernel_grid(size_t numel) {
+  constexpr int threads = 256;
+  return dim3(
+      static_cast<unsigned>(std::min<size_t>(DIVUP(numel, static_cast<size_t>(threads)), 4096)));
+}
+
+#else
 
 template <typename IType, int kHadamardDimension, int BUFF_DIM_Y, int BUFF_DIM_X,
           bool kReturnPreRhtAmax, bool kReturnIdentityAmax, bool kReturnTransposedAmax>
@@ -482,12 +668,34 @@ __global__ void HadamardTransformKernel(const T* __restrict__ input, T* __restri
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 }
 
+#endif  // __HIP_PLATFORM_AMD__
+
 }  // namespace
 
 void hadamard_transform(const Tensor& input_, Tensor& output_, uint16_t random_sign_mask,
                         uint16_t random_sign_mask_t, cudaStream_t stream) {
   NVTE_API_CALL(hadamard_transform);
 
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_CHECK(input_.scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
+             "Input tensor must be BF16 tensor, but scaling mode is ",
+             to_string(input_.scaling_mode), ".");
+  NVTE_CHECK(input_.dtype() == transformer_engine::DType::kBFloat16,
+             "Input tensor must be BF16 tensor, but dtype is ", to_string(input_.dtype()), ".");
+  NVTE_CHECK(input_.dim() >= 2, "Input must be a 2D tensor.");
+  NVTE_CHECK(output_.scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
+             "Output tensor must be simple tensor, but scaling mode is ",
+             to_string(output_.scaling_mode), ".");
+  NVTE_CHECK(output_.data.dptr != nullptr, "Output tensor data is not set.");
+
+  auto [rows, cols] = matrix_shape(input_);
+  const size_t numel = rows * cols;
+  constexpr int threads = 256;
+  HadamardTransposeKernel<<<kernel_grid(numel), threads, 0, stream>>>(
+      reinterpret_cast<const bf16*>(input_.data.dptr), reinterpret_cast<bf16*>(output_.data.dptr),
+      rows, cols, random_sign_mask_t);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+#else
   // Check tensors
   // NOTE (frsun): This is non-intuitive, we are writing the result of
   // transposed RHT to the output of rowwise.
@@ -560,6 +768,7 @@ void hadamard_transform(const Tensor& input_, Tensor& output_, uint16_t random_s
               num_rows, row_length, nullptr, nullptr, false);););
 
   NVTE_CHECK_CUDA(cudaGetLastError());
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 // Kernel that will apply the 16x16 hadamard transform the input and input.T, and then
@@ -567,7 +776,37 @@ void hadamard_transform(const Tensor& input_, Tensor& output_, uint16_t random_s
 void hadamard_transform_amax(const Tensor& input_, Tensor& output_, uint16_t random_sign_mask,
                              uint16_t random_sign_mask_t, cudaStream_t stream) {
   NVTE_API_CALL(hadamard_transform_amax);
-#if CUDA_VERSION >= 12080
+#ifdef __HIP_PLATFORM_AMD__
+  // Check input tensor
+  NVTE_CHECK(input_.scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
+             "Input tensor must be BF16 tensor, but scaling mode is ",
+             to_string(input_.scaling_mode), ".");
+  NVTE_CHECK(input_.dtype() == transformer_engine::DType::kBFloat16,
+             "Input tensor must be BF16 tensor, but dtype is ", to_string(input_.dtype()), ".");
+  NVTE_CHECK(input_.dim() >= 2, "Input must be a 2D tensor.");
+
+  auto [rows, cols] = matrix_shape(input_);
+  float* rowwise_amax = reinterpret_cast<float*>(output_.amax.dptr);
+  float* columnwise_amax = reinterpret_cast<float*>(output_.columnwise_amax.dptr);
+  if (rowwise_amax == nullptr && columnwise_amax == nullptr) {
+    return;
+  }
+
+  ZeroAmaxKernel<<<1, 1, 0, stream>>>(nullptr, rowwise_amax, columnwise_amax);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+
+  constexpr int threads = 256;
+  const size_t numel = rows * cols;
+  InputAmaxKernel<<<kernel_grid(numel), threads, 0, stream>>>(
+      reinterpret_cast<const bf16*>(input_.data.dptr), numel, rowwise_amax);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+
+  HadamardTransposeAmaxKernel<<<kernel_grid(numel), threads, 0, stream>>>(
+      reinterpret_cast<const bf16*>(input_.data.dptr), rows, cols, random_sign_mask_t,
+      columnwise_amax);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+
+#elif CUDA_VERSION >= 12080
 
   // Check input tensor
   NVTE_CHECK(input_.scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
@@ -676,8 +915,78 @@ void hadamard_transform_amax(const Tensor& input_, Tensor& output_, uint16_t ran
 #else
   NVTE_ERROR("Hadamard transform requires CUDA 12.8+, but compile-time CUDA version is ",
              CUDA_VERSION);
-#endif  // CUDA_VERSION >= 12080
+#endif
 }
+
+#ifdef __HIP_PLATFORM_AMD__
+void hadamard_transform_cast_fusion_columnwise(const Tensor& input_, Tensor& output_,
+                                               const Tensor& hadamard_matrix_,
+                                               QuantizationConfig quant_config,
+                                               cudaStream_t stream) {
+  NVTE_API_CALL(hadamard_transform_cast_fusion_columnwise);
+
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  NVTE_CHECK(input_.scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
+             "Input tensor must be BF16 tensor, but scaling mode is ",
+             to_string(input_.scaling_mode), ".");
+  NVTE_CHECK(input_.dtype() == transformer_engine::DType::kBFloat16,
+             "Input tensor must be BF16 tensor, but dtype is ", to_string(input_.dtype()), ".");
+  NVTE_CHECK(input_.dim() >= 2, "Input must be a 2D tensor.");
+  NVTE_CHECK(output_.scaling_mode == NVTE_NVFP4_1D_SCALING,
+             "Output tensor must use NVFP4/MXFP4 scaling, but scaling mode is ",
+             to_string(output_.scaling_mode), ".");
+  NVTE_CHECK(output_.data.dptr != nullptr, "Output tensor data is not set.");
+  NVTE_CHECK(output_.scale_inv.dptr != nullptr, "Output tensor scale_inv is not set.");
+  NVTE_CHECK(output_.scale_inv.dtype == DType::kFloat8E8M0,
+             "MXFP4 output scale_inv must be E8M0.");
+  NVTE_CHECK(!quant_config.stochastic_rounding,
+             "MXFP4 RHT cast fusion does not support stochastic rounding yet.");
+  NVTE_CHECK(!quant_config.nvfp4_2d_quantization,
+             "MXFP4 RHT cast fusion does not support 2D quantization yet.");
+
+  NVTE_CHECK(hadamard_matrix_.scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
+             "Hadamard matrix must be BF16 tensor, but scaling mode is ",
+             to_string(hadamard_matrix_.scaling_mode), ".");
+  NVTE_CHECK(hadamard_matrix_.dtype() == transformer_engine::DType::kBFloat16,
+             "Hadamard matrix must be BF16 tensor, but dtype is ",
+             to_string(hadamard_matrix_.dtype()), ".");
+  const std::vector<size_t> expected_hadamard_shape{kHadamardDimension, kHadamardDimension};
+  NVTE_CHECK(hadamard_matrix_.shape() == expected_hadamard_shape,
+             "Hadamard matrix must have shape=", expected_hadamard_shape,
+             ", but got shape=", hadamard_matrix_.shape(), ".");
+
+  const size_t ndim = input_.data.shape.size();
+  const size_t cols = input_.data.shape[ndim - 1];
+  size_t rows = 1;
+  for (size_t i = 0; i < ndim - 1; ++i) {
+    rows *= input_.data.shape[i];
+  }
+  NVTE_CHECK(rows % kHadamardDimension == 0, "num_rows must be divisible by hadamard_dimension.");
+  NVTE_CHECK(cols % kHadamardDimension == 0, "row_length must be divisible by hadamard_dimension.");
+  NVTE_CHECK(rows % dispatch::mxfp4::core::kBlockScalingSize == 0,
+             "MXFP4 RHT cast fusion expects the transposed row length to be divisible by ",
+             dispatch::mxfp4::core::kBlockScalingSize, ".");
+  NVTE_CHECK(output_.scale_inv.shape.size() == 2, "Output scale_inv must be a 2D tensor.");
+
+  if (output_.with_gemm_swizzled_scales) {
+    const size_t scale_inv_bytes =
+        get_buffer_size_bytes(product(output_.scale_inv.shape), output_.scale_inv.dtype);
+    NVTE_CHECK_CUDA(cudaMemsetAsync(output_.scale_inv.dptr, 0, scale_inv_bytes, stream));
+  }
+
+  const dim3 block(dispatch::mxfp4::core::kBlockScalingSize);
+  const dim3 grid(DIVUP(rows, static_cast<size_t>(dispatch::mxfp4::core::kBlockScalingSize)), cols);
+  HadamardTransposeMxfp4QuantizeKernel<<<grid, block, 0, stream>>>(
+      reinterpret_cast<const bf16*>(input_.data.dptr),
+      reinterpret_cast<const bf16*>(hadamard_matrix_.data.dptr),
+      reinterpret_cast<uint8_t*>(output_.data.dptr), reinterpret_cast<e8m0_t*>(output_.scale_inv.dptr),
+      rows, cols, output_.scale_inv.shape[1], output_.with_gemm_swizzled_scales);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+#else
+  NVTE_ERROR("MXFP4 RHT cast fusion requires MXFP4_TYPE_SUPPORTED.");
+#endif  // defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+}
+#endif  // __HIP_PLATFORM_AMD__
 
 }  // namespace transformer_engine
 
@@ -698,3 +1007,21 @@ void nvte_hadamard_transform_amax(const NVTETensor input, NVTETensor output, int
                           static_cast<uint16_t>(random_sign_mask),
                           static_cast<uint16_t>(random_sign_mask_t), stream);
 }
+
+#ifdef __HIP_PLATFORM_AMD__
+void nvte_hadamard_transform_cast_fusion_columnwise(const NVTETensor input, NVTETensor output,
+                                                    const NVTETensor hadamard_matrix,
+                                                    const NVTEQuantizationConfig quant_config,
+                                                    cudaStream_t stream) {
+  NVTE_API_CALL(nvte_hadamard_transform_cast_fusion_columnwise);
+  using namespace transformer_engine;
+  QuantizationConfig quant_config_cpp;
+  if (quant_config != nullptr) {
+    quant_config_cpp = *reinterpret_cast<QuantizationConfig*>(quant_config);
+  }
+  hadamard_transform_cast_fusion_columnwise(*convertNVTETensorCheck(input),
+                                            *convertNVTETensorCheck(output),
+                                            *convertNVTETensorCheck(hadamard_matrix),
+                                            quant_config_cpp, stream);
+}
+#endif  // __HIP_PLATFORM_AMD__

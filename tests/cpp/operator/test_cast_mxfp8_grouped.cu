@@ -2,7 +2,20 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
+
+#include <cmath>
+
+#ifdef __HIP_PLATFORM_AMD__
+#ifndef __clz
+#define __clz(x) __builtin_clz(x)
+#endif
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -112,7 +125,7 @@ void compute_ref(const ProcessingMethod processing_method,
                     elt = static_cast<float>(static_cast<InputType>(elt));
 
                     cache_buffer[cache_idx] = elt;
-                    if (isinf(elt) || isnan(elt)) {
+                    if (std::isinf(elt) || std::isnan(elt)) {
                         continue;
                     }
                 }

@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Internal function used by multiple modules."""
 
@@ -16,6 +21,16 @@ from ..export import is_in_onnx_export_mode
 from ..tensor.hybrid_tensor import HybridQuantizer
 from ..utils import get_default_init_method
 
+import warnings
+import os
+enable_lightop = os.getenv("NVTE_USE_LIGHTOP", "false").strip().lower() in ["true", "1"]
+if enable_lightop:
+    try:
+        from lightop import rmsnorm_forward,rmsnorm_backward
+        enable_lightop = True
+    except ImportError:
+        enable_lightop = False
+        warnings.warn("Failed to import lightop module. Falling back to alternative implementation.", UserWarning)
 
 def set_quantizer_amax_reduction_group(quantizer, amax_reduction_group) -> None:
     """Set the amax reduction group on a quantizer; no-op if it doesn't support it.
@@ -98,16 +113,19 @@ def apply_normalization(
     normalization_func = _get_normalization_func(normalization, True)
 
     inputs = (inputmat, ln_weight) if ln_bias is None else (inputmat, ln_weight, ln_bias)
-
-    return normalization_func(
-        *inputs,
-        eps,
-        ln_out,
-        output_quantizer,
-        TE_DType[output_dtype] if output_dtype in TE_DType else output_dtype,
-        fwd_ln_sm_margin,
-        zero_centered_gamma,
-    )
+    if enable_lightop and (ln_bias is None) and normalization == "RMSNorm" and output_quantizer is None and (output_dtype is torch.bfloat16 or output_dtype is torch.float16 or output_dtype is torch.float32) and not zero_centered_gamma:
+        out, rsigma = rmsnorm_forward(inputmat, ln_weight,ln_out,eps,True)
+        return out, None, rsigma
+    else:
+        return normalization_func(
+            *inputs,
+            eps,
+            ln_out,
+            output_quantizer,
+            TE_DType[output_dtype] if output_dtype in TE_DType else output_dtype,
+            fwd_ln_sm_margin,
+            zero_centered_gamma,
+        )
 
 
 class _NoopCatFunc(torch.autograd.Function):

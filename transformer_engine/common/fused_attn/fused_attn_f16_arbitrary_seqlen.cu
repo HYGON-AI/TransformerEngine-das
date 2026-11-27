@@ -2,7 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
+
+#ifndef __HIP_PLATFORM_AMD__
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1426,3 +1430,4 @@ void fused_attn_arbitrary_seqlen_bwd(
   }
 }
 }  // namespace transformer_engine
+#endif  // !__HIP_PLATFORM_AMD__

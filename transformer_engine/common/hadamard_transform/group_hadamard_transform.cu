@@ -2,8 +2,20 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include <transformer_engine/hadamard_transform.h>
+#include <transformer_engine/multi_tensor.h>
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
@@ -13,6 +25,7 @@
 #include <transformer_engine/multi_tensor.h>
 
 #include <cuda/barrier>
+#endif
 
 #include "common/common.h"
 #include "common/util/ptx.cuh"
@@ -38,6 +51,7 @@ struct MultiAmaxArgs {
 
 constexpr int kThreadsPerWarp = 32;
 
+#ifndef __HIP_PLATFORM_AMD__
 template <typename IType, int kHadamardDimension, int BUFF_DIM_Y, int BUFF_DIM_X,
           bool kReturnPreRhtAmax, bool kReturnIdentityAmax, bool kReturnTransposedAmax>
 __device__ __forceinline__ void ComputeKernel(uint32_t b_frag_i[4], uint32_t b_frag_t[4],
@@ -102,6 +116,7 @@ __device__ __forceinline__ void ComputeKernel(uint32_t b_frag_i[4], uint32_t b_f
                  : "r"(a_frag[0]), "r"(local_pre_rht_amax_reg));
   }
 }
+#endif  // !__HIP_PLATFORM_AMD__
 
 template <int kN>
 __device__ __host__ constexpr int NextPowerOf2() {
@@ -213,6 +228,92 @@ __global__ void MultiAmaxMemcpyD2DKernelPreRHT(MultiAmaxArgs args) {
   }
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+template <int kHadamardDimension, int CHUNK_DIM_Y, int CHUNK_DIM_X, int BUFF_DIM_Y,
+          int BUFF_DIM_X, int THREADS_PER_CHUNK, bool kReturnPreRhtAmax,
+          bool kReturnTransposedAmax>
+__global__ void GroupHadamardAmaxKernelHip(const bf16* input, MultiAmaxArgs args,
+                                         size_t num_rows, size_t row_length,
+                                         uint16_t random_sign_mask_t) {
+  const size_t tile_row = static_cast<size_t>(blockIdx.y) * CHUNK_DIM_Y;
+  const size_t tile_col = static_cast<size_t>(blockIdx.x) * CHUNK_DIM_X;
+  if (tile_row >= num_rows || args.num_tensors == 0) {
+    return;
+  }
+  // Every split is 64-row aligned, so the entire tile belongs to one split, as on NV.
+  int tensor_id = 0;
+  while (args.split_sections_range[tensor_id + 1] <= tile_row) {
+    ++tensor_id;
+  }
+
+  constexpr int kColsPerThread = kHadamardDimension / (THREADS_PER_WARP / kHadamardDimension);
+  const int warp_id = threadIdx.x / THREADS_PER_WARP;
+  const int local_rank = threadIdx.x % THREADS_PER_WARP;
+  const int hadamard_col = local_rank % kHadamardDimension;
+  const int column_base =
+      warp_id * kHadamardDimension + (local_rank / kHadamardDimension) * kColsPerThread;
+  __shared__ bf16 input_tile[BUFF_DIM_Y][BUFF_DIM_X];
+  float local_pre_rht_amax = 0.0f;
+  float local_transpose_amax = 0.0f;
+
+  for (int stage = 0; stage < CHUNK_DIM_X / BUFF_DIM_X; ++stage) {
+    // Replace NV's TMA transfer with cooperative loads of the same 64x64 stage.
+    for (int index = threadIdx.x; index < BUFF_DIM_Y * BUFF_DIM_X; index += THREADS_PER_CHUNK) {
+      const int row = index / BUFF_DIM_X;
+      const int col = index % BUFF_DIM_X;
+      const size_t global_row = tile_row + row;
+      const size_t global_col = tile_col + stage * BUFF_DIM_X + col;
+      input_tile[row][col] =
+          global_row < num_rows && global_col < row_length
+              ? input[global_row * row_length + global_col]
+              : static_cast<bf16>(0.0f);
+    }
+    __syncthreads();
+
+    // Four logical 32-thread groups each process a 16-column Hadamard tile.
+    for (int row = 0; row < BUFF_DIM_Y; row += kHadamardDimension) {
+      for (int col = 0; col < kColsPerThread; ++col) {
+        const float owned_input =
+            static_cast<float>(input_tile[row + hadamard_col][column_base + col]);
+        if constexpr (kReturnPreRhtAmax) {
+          local_pre_rht_amax = fmaxf(local_pre_rht_amax, fabsf(owned_input));
+        }
+        if constexpr (kReturnTransposedAmax) {
+          double sum = 0.0;
+          for (int k = 0; k < kHadamardDimension; ++k) {
+            const float input_value = __shfl(owned_input, k, kHadamardDimension);
+            sum += static_cast<double>(input_value) *
+                   static_cast<double>(detail::hadamard::hadamard_value(k, hadamard_col,
+                                                                       random_sign_mask_t));
+          }
+          const float value =
+              static_cast<float>(detail::hadamard::float_to_bf16_rne(static_cast<float>(sum)));
+          local_transpose_amax = fmaxf(local_transpose_amax, fabsf(value));
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  constexpr int kNumWarps = THREADS_PER_CHUNK / THREADS_PER_WARP;
+  if constexpr (kReturnPreRhtAmax) {
+    const float block_amax = reduce_max<kNumWarps>(local_pre_rht_amax, warp_id);
+    if (threadIdx.x == 0) {
+      atomicMaxFloat(static_cast<float*>(args.output_pre_rht_amax_list[tensor_id]), block_amax);
+    }
+  }
+  if constexpr (kReturnPreRhtAmax && kReturnTransposedAmax) {
+    // reduce_max reuses shared staging; finish the first reduction before the second writes it.
+    __syncthreads();
+  }
+  if constexpr (kReturnTransposedAmax) {
+    const float block_amax = reduce_max<kNumWarps>(local_transpose_amax, warp_id);
+    if (threadIdx.x == 0) {
+      atomicMaxFloat(static_cast<float*>(args.output_transpose_amax_list[tensor_id]), block_amax);
+    }
+  }
+}
+#else
 template <typename IType, int kHadamardDimension, int CHUNK_DIM_Y, int CHUNK_DIM_X, int BUFF_DIM_Y,
           int BUFF_DIM_X, int THREADS_PER_CHUNK, int THREADS_PER_Y, bool kReturnPreRhtAmax,
           bool kReturnIdentityAmax, bool kReturnTransposedAmax>
@@ -379,6 +480,7 @@ __global__ void GroupHadamardAmaxTmaKernel(const __grid_constant__ CUtensorMap t
   NVTE_DEVICE_ERROR("Kernel is only supported on SM 10.0+.");
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
+#endif  // !__HIP_PLATFORM_AMD__
 
 }  // namespace
 
@@ -390,7 +492,7 @@ void group_hadamard_transform_amax(const Tensor& input_, std::vector<Tensor*>& o
                                    uint16_t random_sign_mask, uint16_t random_sign_mask_t,
                                    bool broadcast_pre_rht_amax, cudaStream_t stream) {
   NVTE_API_CALL(group_hadamard_transform_amax);
-#if CUDA_VERSION >= 12080
+#if defined(__HIP_PLATFORM_AMD__) || CUDA_VERSION >= 12080
 
   // Check input tensor
   NVTE_CHECK(input_.scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
@@ -487,6 +589,7 @@ void group_hadamard_transform_amax(const Tensor& input_, std::vector<Tensor*>& o
   constexpr uint64_t kBuffDimX = 64;
   constexpr uint64_t kBuffDimY = 64;
 
+#ifndef __HIP_PLATFORM_AMD__
   alignas(64) CUtensorMap tensor_map_input{};
 
   create_2D_tensor_map(
@@ -501,6 +604,7 @@ void group_hadamard_transform_amax(const Tensor& input_, std::vector<Tensor*>& o
       /*type_num_bits=*/sizeof(IType) * 8,
       /*swizzle=*/CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B);
 
+#endif
   constexpr uint64_t kThreadBlockX = 4;
   constexpr uint64_t kThreadBlockY = 1;
   constexpr uint64_t kNumWarps = kThreadBlockX * kThreadBlockY;
@@ -509,6 +613,32 @@ void group_hadamard_transform_amax(const Tensor& input_, std::vector<Tensor*>& o
 
   dim3 grid(DIVUP(row_length, kChunkBlockXSmall), DIVUP(num_rows, kChunkBlockYSmall));
 
+#ifdef __HIP_PLATFORM_AMD__
+#if TE_USE_FP4_FALLBACK
+  NVTE_CHECK(static_cast<size_t>(kernel_args.split_sections_range[kernel_args.num_tensors]) ==
+                 num_rows,
+             "Sum of split_sections must match the input row count.");
+  if (kernel_args.num_tensors == 0 || input_.numel() == 0) {
+    return;
+  }
+
+  TRANSFORMER_ENGINE_SWITCH_CONDITION(all_return_pre_rht_amax, kReturnPreRhtAmax, {
+    TRANSFORMER_ENGINE_SWITCH_CONDITION(
+        (all_return_transposed_amax && !broadcast_pre_rht_amax), kReturnTransposedAmax, {
+          GroupHadamardAmaxKernelHip<
+              kHadamardDimension, kChunkBlockYSmall, kChunkBlockXSmall, kBuffDimY, kBuffDimX,
+              kThreadBlockX * kThreadsPerWarp, kReturnPreRhtAmax, kReturnTransposedAmax>
+              <<<grid, block, 0, stream>>>(reinterpret_cast<const bf16*>(input.dptr), kernel_args,
+                                          num_rows, row_length, random_sign_mask_t);
+        });
+  });
+  if (broadcast_pre_rht_amax) {
+    MultiAmaxMemcpyD2DKernelPreRHT<<<grid_setup_amax, block_setup_amax, 0, stream>>>(kernel_args);
+  }
+#else
+  NVTE_ERROR("Grouped Hadamard amax requires the HIP FP4 fallback.");
+#endif
+#else
   TRANSFORMER_ENGINE_SWITCH_CONDITION(
       (all_return_transposed_amax && !broadcast_pre_rht_amax), kReturnTransposedAmax,
 
@@ -540,6 +670,7 @@ void group_hadamard_transform_amax(const Tensor& input_, std::vector<Tensor*>& o
                 MultiAmaxMemcpyD2DKernelPreRHT<<<grid_setup_amax, block_setup_amax, 0, stream>>>(
                     kernel_args);
               })));
+#endif
 
   NVTE_CHECK_CUDA(cudaGetLastError());
 #else

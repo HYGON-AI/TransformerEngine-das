@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <assert.h>
@@ -55,9 +60,13 @@ reduce_block_into_lanes(T *x, T val, int lanes = 1,
     else
       final = val;
       // __SYNCWARP();
-
+#ifdef __HIP_PLATFORM_AMD__
+#pragma unroll
+    for (int i = 16; i >= lanes; i >>= 1) final = final + __shfl_down(final, i, THREADS_PER_WARP);
+#else
 #pragma unroll
     for (int i = 16; i >= lanes; i >>= 1) final = final + __shfl_down_sync(0xffffffff, final, i);
+#endif
   }
 
   if (share_result) {
@@ -99,7 +108,11 @@ reduce_block_into_lanes_max_op(T *x, T val, int lanes = 1,
 
 #pragma unroll
     for (int i = 16; i >= lanes; i >>= 1)
+#ifdef __HIP_PLATFORM_AMD__
+      final = fmaxf(fabsf(final), fabsf(__shfl_down(final, i, THREADS_PER_WARP)));
+#else
       final = fmaxf(fabsf(final), fabsf(__shfl_down_sync(0xffffffff, final, i)));
+#endif
   }
 
   if (share_result) {
@@ -320,7 +333,7 @@ struct MaxNormFunctor {
   }
 };
 
-__global__ void cleanup(float *output, float *output_per_tensor, float *ret, float *ret_per_tensor,
+__global__ void __launch_bounds__(512) cleanup(float *output, float *output_per_tensor, float *ret, float *ret_per_tensor,
                         bool per_tensor, int max_chunks_per_tensor) {
   __shared__ float vals[512];
 
@@ -396,9 +409,9 @@ void multi_tensor_l2norm_cuda(int chunk_size, Tensor noop_flag,
                               bool per_tensor, int max_chunks_per_tensor, cudaStream_t stream) {
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,
-      multi_tensor_apply<1>(
-          BLOCK_SIZE, chunk_size, noop_flag, tensor_lists, L2NormFunctor<dtype>(), stream,
-          reinterpret_cast<float *>(output.data.dptr),
+      multi_tensor_apply<BLOCK_SIZE, 1>(
+          chunk_size, noop_flag, tensor_lists, L2NormFunctor<dtype>(),
+          stream, reinterpret_cast<float *>(output.data.dptr),
           per_tensor ? reinterpret_cast<float *>(output_per_tensor.data.dptr) : nullptr, per_tensor,
           max_chunks_per_tensor);)
 
@@ -423,9 +436,9 @@ void multi_tensor_unscale_l2norm_cuda(int chunk_size, Tensor noop_flag,
                                       int max_chunks_per_tensor, cudaStream_t stream) {
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,
-      multi_tensor_apply<1>(
-          BLOCK_SIZE, chunk_size, noop_flag, tensor_lists, UnscaleL2NormFunctor<dtype>(), stream,
-          reinterpret_cast<float *>(inv_scale.data.dptr),
+      multi_tensor_apply<BLOCK_SIZE, 1>(
+          chunk_size, noop_flag, tensor_lists, UnscaleL2NormFunctor<dtype>(),
+          stream, reinterpret_cast<float *>(inv_scale.data.dptr),
           reinterpret_cast<float *>(output.data.dptr),
           per_tensor ? reinterpret_cast<float *>(output_per_tensor.data.dptr) : nullptr, per_tensor,
           max_chunks_per_tensor);)

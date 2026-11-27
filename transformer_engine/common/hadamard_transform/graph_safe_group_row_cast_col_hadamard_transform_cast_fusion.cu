@@ -2,8 +2,26 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include <transformer_engine/hadamard_transform.h>
+
+#include <algorithm>
+
+#include "hadamard_transform_utils.cuh"
+#include "common/common.h"
+#include "common/util/curanddx.hpp"
+#include "common/utils.cuh"
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
@@ -37,15 +55,18 @@
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/command_line.h"
 #include "cutlass/util/print_error.hpp"
+#endif
 
 namespace transformer_engine {
 namespace detail {
 namespace {
 
+#ifndef __HIP_PLATFORM_AMD__
 using namespace cute;
 
 using cute::Shape;   // Avoid conflict with transformer_engine::Shape
 using cute::Tensor;  // Avoid conflict with transformer_engine::Tensor
+#endif
 
 constexpr int kMaxTensorsPerKernel = 64;
 constexpr int kNVFP4BlockSize = 16;
@@ -56,6 +77,16 @@ enum ShapeRepresentation {
   VARYING_LAST_DIM = 2,
   VARYING_BOTH_DIMS = 3
 };
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+constexpr size_t kGraphSafeGroupMaxBlocksPerTensor = 4096;
+
+using detail::hadamard::GraphSafeGroupNVFP4Scale;
+using detail::hadamard::float_to_bf16_rne;
+using detail::hadamard::graph_safe_group_nvfp4_scale;
+using detail::hadamard::graph_safe_group_pack_fp4;
+using detail::hadamard::graph_safe_group_swizzled_scale_offset;
+
+#endif  // defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
 
 __device__ __forceinline__ size_t get_current_tensor_id(
     const ShapeRepresentation shape_rep, const size_t num_tensors, const size_t current_offset,
@@ -87,6 +118,7 @@ __device__ __forceinline__ size_t get_current_tensor_id(
   }
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 CUTLASS_DEVICE
 cutlass::Array<cutlass::float_e2m1_t, 8> StochasticNumericConverterBase(
     cutlass::Array<float, 8> const &input, cutlass::Array<uint32_t, 2> const &rbits) {
@@ -168,6 +200,227 @@ struct SharedStorage {
   uint32_t atomic_tile_counter[SchedulerPipelineStageCount_];
   uint32_t tmem_base_ptr;
 };
+#endif  // !__HIP_PLATFORM_AMD__
+
+#ifdef __HIP_PLATFORM_AMD__
+#if TE_USE_FP4_FALLBACK
+// HIP fallback for the input-loading and rowwise NVFP4 quantization stages of the
+// NVIDIA fused Blackwell path.
+template <bool kUseStochasticRounding>
+__global__ void GraphSafeGroupNVFP4RowwiseQuantizeKernel(
+    const bf16 *const __restrict__ input, const ShapeRepresentation shape_rep,
+    const size_t num_tensors, const size_t first_logical_dim, const size_t last_logical_dim,
+    const int64_t *const __restrict__ offsets, uint8_t *const __restrict__ output_data,
+    fp8e4m3 *const __restrict__ output_scale_inv, const float *const __restrict__ amax_rowwise,
+    const bool swizzled_scale, const size_t *const __restrict__ rng_state) {
+  const size_t tensor_id = blockIdx.y;
+  if (tensor_id >= num_tensors) {
+    return;
+  }
+
+  size_t tensor_begin;
+  size_t tensor_end;
+  if (shape_rep == ShapeRepresentation::SAME_BOTH_DIMS) {
+    const size_t tensor_numel = first_logical_dim * last_logical_dim / num_tensors;
+    tensor_begin = tensor_id * tensor_numel;
+    tensor_end = tensor_begin + tensor_numel;
+  } else {
+    tensor_begin = static_cast<size_t>(offsets[tensor_id]);
+    tensor_end = static_cast<size_t>(offsets[tensor_id + 1]);
+  }
+
+  const size_t tensor_numel = tensor_end - tensor_begin;
+  const size_t tensor_rows = tensor_numel / last_logical_dim;
+  // first_dims is device-resident, so enforce the grouped NVFP4 layout contract here.
+  if (tensor_rows % 128 != 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      NVTE_DEVICE_ERROR(
+          "First dimension of each tensor in a group must be divisible by 128.");
+    }
+    return;
+  }
+  const size_t num_quant_blocks = tensor_numel / kNVFP4BlockSize;
+  const size_t thread_id = threadIdx.x;
+  __shared__ float block_values[kNVFP4BlockSize];
+  __shared__ float reciprocal;
+
+  for (size_t quant_block = blockIdx.x; quant_block < num_quant_blocks;
+       quant_block += gridDim.x) {
+    const size_t local_element = quant_block * kNVFP4BlockSize + thread_id;
+    const float value = static_cast<float>(input[tensor_begin + local_element]);
+    block_values[thread_id] = fabsf(value);
+    __syncthreads();
+
+    for (size_t stride = kNVFP4BlockSize / 2; stride > 0; stride >>= 1) {
+      if (thread_id < stride) {
+        block_values[thread_id] = fmaxf(block_values[thread_id], block_values[thread_id + stride]);
+      }
+      __syncthreads();
+    }
+
+    if (thread_id == 0) {
+      const GraphSafeGroupNVFP4Scale block_scale =
+          graph_safe_group_nvfp4_scale(block_values[0], amax_rowwise[tensor_id]);
+      const size_t global_row =
+          (tensor_begin + quant_block * kNVFP4BlockSize) / last_logical_dim;
+      const size_t scale_column =
+          quant_block % (last_logical_dim / kNVFP4BlockSize);
+      const size_t scale_columns = last_logical_dim / kNVFP4BlockSize;
+      const size_t scale_offset =
+          swizzled_scale ? graph_safe_group_swizzled_scale_offset(global_row, scale_column,
+                                                                  scale_columns)
+                         : tensor_begin / kNVFP4BlockSize + quant_block;
+      output_scale_inv[scale_offset] = block_scale.decode_scale;
+      reciprocal = block_scale.reciprocal;
+    }
+    __syncthreads();
+
+    if (thread_id < kNVFP4BlockSize / 2) {
+      const size_t first_local_element =
+          quant_block * kNVFP4BlockSize + thread_id * 2;
+      const float first =
+          static_cast<float>(input[tensor_begin + first_local_element]) * reciprocal;
+      const float second =
+          static_cast<float>(input[tensor_begin + first_local_element + 1]) * reciprocal;
+      uint4 random_values{0, 0, 0, 0};
+      if constexpr (kUseStochasticRounding) {
+        const size_t seed = rng_state == nullptr ? 0 : rng_state[0];
+        const size_t offset = rng_state == nullptr ? 0 : rng_state[1];
+        const size_t sequence =
+            thread_id +
+            (quant_block + tensor_id *
+                               (first_logical_dim * last_logical_dim /
+                                kNVFP4BlockSize)) *
+                kNVFP4BlockSize;
+        transformer_engine::curanddx::detail::philox4x32_native_state<
+            NVTE_BUILD_NUM_PHILOX_ROUNDS>
+            rng;
+        rng.init(seed, sequence, offset);
+        random_values = rng.generate4();
+      }
+      output_data[tensor_begin / 2 + first_local_element / 2] =
+          graph_safe_group_pack_fp4<kUseStochasticRounding>(
+              first, second, random_values.x, random_values.y);
+    }
+    __syncthreads();
+  }
+}
+
+// HIP fallback for the Hadamard/RHT computation and columnwise NVFP4 quantization
+// stages of the NVIDIA fused Blackwell path.
+template <bool kUseStochasticRounding>
+__global__ void GraphSafeGroupNVFP4ColumnwiseRHTQuantizeKernel(
+    const bf16 *const __restrict__ input, const bf16 *const __restrict__ hadamard_matrix,
+    const ShapeRepresentation shape_rep, const size_t num_tensors,
+    const size_t first_logical_dim, const size_t last_logical_dim,
+    const int64_t *const __restrict__ offsets,
+    uint8_t *const __restrict__ output_columnwise_data,
+    fp8e4m3 *const __restrict__ output_columnwise_scale_inv,
+    const float *const __restrict__ amax_columnwise, const bool swizzled_scale,
+    const size_t *const __restrict__ rng_state) {
+  const size_t tensor_id = blockIdx.y;
+  if (tensor_id >= num_tensors) {
+    return;
+  }
+
+  size_t tensor_begin;
+  size_t tensor_end;
+  if (shape_rep == ShapeRepresentation::SAME_BOTH_DIMS) {
+    const size_t tensor_numel = first_logical_dim * last_logical_dim / num_tensors;
+    tensor_begin = tensor_id * tensor_numel;
+    tensor_end = tensor_begin + tensor_numel;
+  } else {
+    tensor_begin = static_cast<size_t>(offsets[tensor_id]);
+    tensor_end = static_cast<size_t>(offsets[tensor_id + 1]);
+  }
+
+  const size_t tensor_numel = tensor_end - tensor_begin;
+  const size_t tensor_rows = tensor_numel / last_logical_dim;
+  // first_dims is device-resident, so enforce the grouped NVFP4 layout contract here.
+  if (tensor_rows % 128 != 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      NVTE_DEVICE_ERROR(
+          "First dimension of each tensor in a group must be divisible by 128.");
+    }
+    return;
+  }
+  const size_t rht_blocks_per_column = tensor_rows / kNVFP4BlockSize;
+  const size_t num_quant_blocks = tensor_numel / kNVFP4BlockSize;
+  const size_t thread_id = threadIdx.x;
+  __shared__ float transformed_values[kNVFP4BlockSize];
+  __shared__ float block_amax[kNVFP4BlockSize];
+  __shared__ float reciprocal;
+
+  for (size_t quant_block = blockIdx.x; quant_block < num_quant_blocks;
+       quant_block += gridDim.x) {
+    const size_t output_row = quant_block / rht_blocks_per_column;
+    const size_t rht_block = quant_block % rht_blocks_per_column;
+    const size_t input_block_row = rht_block * kNVFP4BlockSize;
+
+    double sum = 0.0;
+    for (size_t k = 0; k < kNVFP4BlockSize; ++k) {
+      const float input_value =
+          static_cast<float>(input[tensor_begin + (input_block_row + k) * last_logical_dim +
+                                   output_row]);
+      const float hadamard_value = static_cast<float>(
+          hadamard_matrix[k * kNVFP4BlockSize + thread_id]);
+      sum += static_cast<double>(input_value) * static_cast<double>(hadamard_value);
+    }
+    const float transformed_value = static_cast<float>(
+        float_to_bf16_rne(static_cast<float>(sum)));
+    transformed_values[thread_id] = transformed_value;
+    block_amax[thread_id] = fabsf(transformed_value);
+    __syncthreads();
+
+    for (size_t stride = kNVFP4BlockSize / 2; stride > 0; stride >>= 1) {
+      if (thread_id < stride) {
+        block_amax[thread_id] = fmaxf(block_amax[thread_id], block_amax[thread_id + stride]);
+      }
+      __syncthreads();
+    }
+
+    if (thread_id == 0) {
+      const GraphSafeGroupNVFP4Scale block_scale =
+          graph_safe_group_nvfp4_scale(block_amax[0], amax_columnwise[tensor_id]);
+      const size_t tensor_scale_begin = tensor_begin / kNVFP4BlockSize;
+      const size_t scale_offset =
+          swizzled_scale
+              ? tensor_scale_begin + graph_safe_group_swizzled_scale_offset(
+                                           output_row, rht_block, rht_blocks_per_column)
+              : tensor_scale_begin + quant_block;
+      output_columnwise_scale_inv[scale_offset] = block_scale.decode_scale;
+      reciprocal = block_scale.reciprocal;
+    }
+    __syncthreads();
+
+    if (thread_id < kNVFP4BlockSize / 2) {
+      const size_t first_element = thread_id * 2;
+      const float first = transformed_values[first_element] * reciprocal;
+      const float second = transformed_values[first_element + 1] * reciprocal;
+      uint4 random_values{0, 0, 0, 0};
+      if constexpr (kUseStochasticRounding) {
+        const size_t seed = rng_state == nullptr ? 0 : rng_state[0];
+        const size_t offset = rng_state == nullptr ? 0 : rng_state[1];
+        const size_t sequence =
+            thread_id +
+            (tensor_begin / kNVFP4BlockSize + quant_block) *
+                kNVFP4BlockSize;
+        transformer_engine::curanddx::detail::philox4x32_native_state<
+            NVTE_BUILD_NUM_PHILOX_ROUNDS>
+            rng;
+        rng.init(seed, sequence, offset);
+        random_values = rng.generate4();
+      }
+      output_columnwise_data[tensor_begin / 2 + quant_block * 8 + thread_id] =
+          graph_safe_group_pack_fp4<kUseStochasticRounding>(
+              first, second, random_values.x, random_values.y);
+    }
+    __syncthreads();
+  }
+}
+
+#endif  // TE_USE_FP4_FALLBACK
+#else
 
 // Main RHT GEMM kernel entry -- highly templated for flexible architecture/config support
 template <class MShape, class NShape, class KShape, class ClusterShape, class ClusterTileShape,
@@ -1313,6 +1566,8 @@ void group_row_col_rht_gemm_ntt_w_sfc_graph_safe(
   NVTE_CHECK(status == cutlass::Status::kSuccess, "Kernel launch failed.");
 }
 
+#endif  // __HIP_PLATFORM_AMD__
+
 }  // namespace
 }  // namespace detail
 
@@ -1325,10 +1580,8 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
 
   using transformer_engine::detail::kMaxTensorsPerKernel;
   using transformer_engine::detail::ShapeRepresentation;
-
   void *input_base_ptr = reinterpret_cast<void *>(input->data.dptr);
   // TODO(zhongbo): add input sanity checks here
-
   bool all_has_row_quant = output->has_data();
   bool all_has_col_quant = output->has_columnwise_data();
 
@@ -1345,11 +1598,12 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
                "Shape of the RNG state should be [2], but got ", rng_state_tensor.data.shape);
     rng_state = reinterpret_cast<const size_t *>(rng_state_tensor.data.dptr);
   }
-
   uint32_t *tile_scheduler_workspace = nullptr;
   NVTE_CHECK(quant_workspace.data.dptr != nullptr, "Quantization workspace must be provided.");
   NVTE_CHECK(quant_workspace.data.buffer_size_bytes() >= sizeof(uint32_t),
              "Quantization workspace must be at least 4 bytes.");
+
+#ifndef __HIP_PLATFORM_AMD__
   tile_scheduler_workspace = reinterpret_cast<uint32_t *>(quant_workspace.data.dptr);
 
   // Template arguments
@@ -1361,7 +1615,7 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
   using TSFA = TSFD;
 
   checkCuDriverContext(stream);
-
+#endif
   // Check Hadamard matrix
   constexpr int kHadamardDimension = 16;
 
@@ -1386,6 +1640,71 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
              "Number of tensors should be less than or equal to ", kMaxTensorsPerKernel);
 
   ShapeRepresentation shape_rep = ShapeRepresentation::VARYING_FIRST_DIM;
+#ifdef __HIP_PLATFORM_AMD__
+#if TE_USE_FP4_FALLBACK
+  if (output->all_same_shape()) {
+    shape_rep = ShapeRepresentation::SAME_BOTH_DIMS;
+  } else {
+    NVTE_CHECK(output->all_same_last_dim(),
+               "Currently we only support const last dimension for graph safe hadamard "
+               "transform.");
+  }
+
+  const int64_t *const offsets_ptr =
+      reinterpret_cast<const int64_t *>(output->tensor_offsets.dptr);
+  if (shape_rep != ShapeRepresentation::SAME_BOTH_DIMS) {
+    NVTE_CHECK(offsets_ptr != nullptr,
+               "Tensor offsets must be provided when grouped tensor shapes differ.");
+  }
+
+  constexpr size_t kThreads = detail::kNVFP4BlockSize;
+  const size_t quant_blocks =
+      DIVUP(first_logical_dim * last_logical_dim,
+            static_cast<size_t>(detail::kNVFP4BlockSize));
+  const size_t blocks_per_tensor = std::max<size_t>(
+      1, std::min<size_t>(DIVUP(quant_blocks, num_tensors),
+                          detail::kGraphSafeGroupMaxBlocksPerTensor));
+  const dim3 block(kThreads);
+  const dim3 grid(blocks_per_tensor, num_tensors);
+  const bool use_swizzle_sf_output = output->with_gemm_swizzled_scales;
+
+  if (all_has_row_quant) {
+    TRANSFORMER_ENGINE_SWITCH_CONDITION(
+        use_stochastic_rounding, kUseStochasticRounding,
+        detail::GraphSafeGroupNVFP4RowwiseQuantizeKernel<kUseStochasticRounding>
+            <<<grid, block, 0, stream>>>(
+                reinterpret_cast<const bf16 *>(input->data.dptr), shape_rep, num_tensors,
+                first_logical_dim, last_logical_dim, offsets_ptr,
+                reinterpret_cast<uint8_t *>(output->data.dptr),
+                reinterpret_cast<fp8e4m3 *>(output->scale_inv.dptr),
+                reinterpret_cast<const float *>(output->amax.dptr), use_swizzle_sf_output,
+                rng_state););
+    NVTE_CHECK_CUDA(hipGetLastError());
+  }
+
+  if (all_has_col_quant) {
+    TRANSFORMER_ENGINE_SWITCH_CONDITION(
+        use_stochastic_rounding, kUseStochasticRounding,
+        detail::GraphSafeGroupNVFP4ColumnwiseRHTQuantizeKernel<kUseStochasticRounding>
+            <<<grid, block, 0, stream>>>(
+                reinterpret_cast<const bf16 *>(input->data.dptr),
+                reinterpret_cast<const bf16 *>(hadamard_matrix_.data.dptr), shape_rep,
+                num_tensors, first_logical_dim, last_logical_dim, offsets_ptr,
+                reinterpret_cast<uint8_t *>(output->columnwise_data.dptr),
+                reinterpret_cast<fp8e4m3 *>(output->columnwise_scale_inv.dptr),
+                reinterpret_cast<const float *>(output->columnwise_amax.dptr),
+                use_swizzle_sf_output, rng_state););
+    NVTE_CHECK_CUDA(hipGetLastError());
+  }
+
+  if (!all_has_row_quant && !all_has_col_quant) {
+    NVTE_ERROR("Invalid kernel configuration (kEnableRHTColQuant=", all_has_col_quant,
+               ", kEnableRowQuant=", all_has_row_quant, ").");
+  }
+#else
+  NVTE_ERROR("NVFP4 fallback support is disabled on HIP.");
+#endif
+#else
   if (output->all_same_shape()) {
     shape_rep = ShapeRepresentation::SAME_BOTH_DIMS;
   } else if (output->all_same_first_dim()) {
@@ -1457,6 +1776,7 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
                       }
 
                   );););););
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 }  // namespace transformer_engine

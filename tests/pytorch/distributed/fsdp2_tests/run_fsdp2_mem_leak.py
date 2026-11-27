@@ -3,6 +3,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """FSDP2 memory leak detection tests.
 
@@ -42,8 +44,10 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed._composable.fsdp import fully_shard
 from torch.distributed.device_mesh import DeviceMesh
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import DelayedScaling
 
 from fsdp2_utils import get_recipe_from_string, save_custom_attrs, restore_custom_attrs
 
@@ -121,6 +125,9 @@ def _run_training_step(model, optimizer, recipe, x, target):
     optimizer.zero_grad(set_to_none=True)
     with te.autocast(enabled=(recipe is not None), recipe=recipe):
         output = model(x)
+    if IS_HIP_EXTENSION and isinstance(recipe, DelayedScaling):
+        # Finish the forward amax reduction before FSDP2 backward communication starts.
+        torch.cuda.synchronize(x.device)
     loss = F.mse_loss(output, target)
     loss.backward()
     optimizer.step()

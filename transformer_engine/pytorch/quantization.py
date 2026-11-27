@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Quantization utilities for TransformerEngine"""
 from __future__ import annotations
@@ -26,11 +31,13 @@ from transformer_engine.common.recipe import (
     NVFP4BlockScaling,
     CustomRecipe,
 )
-from .constants import dist_group_type, DType
+from .constants import dist_group_type, uses_standard_mxfp4, DType
+from .utils import get_device_compute_capability, is_gfx936, is_gfx938, is_gfx92a, is_gfx946
 
-from .utils import get_device_compute_capability
 from .jit import jit_fuser
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
+blockwise_fp8_block_len = int(os.getenv("NVTE_BLOCKWISE_FP8_BLOCK_LEN", "128"))
 
 __all__ = [
     "autocast",
@@ -39,6 +46,7 @@ __all__ = [
     "is_mxfp8_available",
     "is_fp8_block_scaling_available",
     "is_nvfp4_available",
+    "uses_standard_mxfp4",
     "get_default_recipe",
     "get_align_size_for_quantization",
     "QuantizerRole",
@@ -148,6 +156,10 @@ class DelayedScalingRequest(QuantizerRequest):
 
 def _compute_fp8_support() -> Tuple[bool, str]:
     """Return if fp8 support is available"""
+    if IS_HIP_EXTENSION:
+        if is_gfx938() or is_gfx92a() or is_gfx946():
+            return True, ""
+        return False, "HCU not support FP8 GEMM for now"
     if get_device_compute_capability() >= (9, 0):  # hopper and above
         return True, ""
     if get_device_compute_capability() < (8, 9):  # pre-ada
@@ -161,6 +173,8 @@ def _compute_fp8_support() -> Tuple[bool, str]:
 
 def _compute_mxfp8_support() -> Tuple[bool, str]:
     """Return if fp8 support is available"""
+    if IS_HIP_EXTENSION:
+        return False, "HCU not support mxfp8 for now"
     if get_device_compute_capability() >= (12, 0):
         return False, "MXFP8 (for all gemm layouts) is not supported on 12.0+ architectures yet."
     if get_device_compute_capability() >= (10, 0):  # blackwell and above
@@ -170,6 +184,12 @@ def _compute_mxfp8_support() -> Tuple[bool, str]:
 
 def _compute_nvfp4_support() -> Tuple[bool, str]:
     """Return if nvfp4 support is available"""
+    if IS_HIP_EXTENSION:
+        if is_gfx92a() or is_gfx946():
+            return True, ""
+        if is_gfx936() or is_gfx938():
+            return True, ""
+        return False, "NVFP4 fallback on HCU is currently enabled for gfx936/gfx938; MXFP4 for gfx92a/gfx946."
     if get_device_compute_capability() >= (10, 0):  # blackwell and above
         return True, ""
     return False, "Device compute capability 10.0 or higher required for NVFP4 execution."
@@ -177,6 +197,10 @@ def _compute_nvfp4_support() -> Tuple[bool, str]:
 
 def _compute_fp8_block_scaling_support() -> Tuple[bool, str]:
     """Return if fp8 block scaling support is available"""
+    if IS_HIP_EXTENSION:
+        if is_gfx938() or is_gfx92a() or is_gfx946():
+            return True, ""
+        return False, "HCU not support block_scaling fp8 for now"
     if get_device_compute_capability() >= (9, 0) and float(torch.version.cuda) >= 12.9:
         return True, ""
     return (
@@ -274,6 +298,12 @@ def get_align_size_for_quantization(recipe: Recipe) -> int:
     if recipe.mxfp8():
         return 32
     if recipe.nvfp4():
+        from .constants import fp4_block_scaling_size, uses_standard_mxfp4
+
+        # Standard MXFP4 quantize requires multiples of the 32-wide block size.
+        # CUDA NVFP4 keeps 128-wide token padding for legacy grouped-GEMM layouts.
+        if uses_standard_mxfp4():
+            return fp4_block_scaling_size()
         return 128
     return 16
 
@@ -369,7 +399,11 @@ def is_fp8_block_scaling_available(return_reason: bool = False) -> Union[bool, T
 
 def is_nvfp4_available(return_reason: bool = False) -> Union[bool, Tuple[bool, str]]:
     """
-    Determine if support is available for the NVFP4 recipe.
+    Determine if support is available for the NVFP4BlockScaling recipe.
+
+    On CUDA this requires Blackwell (sm_100+) native NVFP4. On HIP, gfx92a/gfx946
+    use the standard MXFP4 pass (E8M0 block scales, block size 32); other
+    supported gfx936/gfx938 targets use the FP4 software fallback path.
 
     Parameters
     ----------
@@ -738,6 +772,8 @@ class FP8GlobalStateManager:
         """Set state and tracking variables for entry into FP8 region."""
 
         fp8_recipe = get_default_fp8_recipe() if fp8_recipe is None else fp8_recipe
+        if enabled and IS_HIP_EXTENSION and is_gfx936():
+            check_recipe_support(fp8_recipe)
         autocast_key = cls.get_unique_autocast_key(fp8_recipe, fp8_group)
         qstate = cls.quantization_state
         qstate.autocast_arguments[autocast_key] = (
@@ -756,8 +792,9 @@ class FP8GlobalStateManager:
         qstate.autocast_depth += 1
 
         if enabled:
-            fp8_available, reason_for_no_fp8 = cls.is_fp8_available()
-            assert fp8_available, reason_for_no_fp8
+            if not (IS_HIP_EXTENSION and is_gfx936()):
+                fp8_available, reason_for_no_fp8 = cls.is_fp8_available()
+                assert fp8_available, reason_for_no_fp8
             if isinstance(fp8_recipe, MXFP8BlockScaling):
                 mxfp8_available, reason_for_no_mxfp8 = cls.is_mxfp8_available()
                 assert mxfp8_available, reason_for_no_mxfp8
@@ -1637,10 +1674,11 @@ class Float8BlockScalingRecipeState(RecipeState):
 
 
 class NVFP4BlockScalingRecipeState(RecipeState):
-    """Configuration for NVFP4 quantization.
+    """Configuration for NVFP4BlockScaling quantization.
 
-    NVFP4 quantization does not require state.
-
+    On CUDA this uses NVFP4 block scaling (E4M3 scales, 16-wide blocks, optional
+    per-tensor FP32 amax for GEMM). On HIP gfx92a/gfx946 the same recipe drives
+    the standard MXFP4 pass (E8M0 scales, 32-wide blocks, block scales only).
     """
 
     recipe: NVFP4BlockScaling
@@ -1696,6 +1734,8 @@ class NVFP4BlockScalingRecipeState(RecipeState):
             if tensor_type == "weight":
                 return self.recipe.fp4_quant_fwd_weight
             return self.recipe.fp4_quant_fwd_inp
+
+        use_global_amax = not uses_standard_mxfp4()
 
         def _make(tensor_type: str) -> NVFP4Quantizer:
             qparams = _qparams(tensor_type)

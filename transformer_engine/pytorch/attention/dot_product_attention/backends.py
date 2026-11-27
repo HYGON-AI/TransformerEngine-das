@@ -1,9 +1,13 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Attention Backends."""
-
 from contextlib import nullcontext
 from importlib.metadata import version as get_pkg_version
 from importlib.metadata import PackageNotFoundError
@@ -15,6 +19,7 @@ from packaging.version import Version as PkgVersion
 
 import torch
 import torch.nn.functional as F
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.utils import (
     get_device_compute_capability,
@@ -121,7 +126,7 @@ else:
         fa_utils.set_flash_attention_version()
     elif (
         torch.cuda.is_available()
-        and get_device_compute_capability() >= (8, 0)
+        and (IS_HIP_EXTENSION or get_device_compute_capability() >= (8, 0))
         and dpa_utils._NVTE_FLASH_ATTN
     ):
         attn_log.fa_logger.warning(
@@ -136,29 +141,29 @@ else:
             ),
             fa_utils.version,
         )
-
+if not IS_HIP_EXTENSION:
 # Try to import Flash Attention v3
-try:
-    fa_utils.fa3_version = PkgVersion(PkgVersion(get_pkg_version("flash-attn-3")).public)
-except PackageNotFoundError:
-    flash_attn_func_v3 = None
-    flash_attn_varlen_func_v3 = None
-    flash_attn_with_kvcache_v3 = None
-    _flash_attn_fwd_v3 = None
-    _flash_attn_bwd_v3 = None
-    # pass  # only print warning if use_flash_attention_3 = True in get_attention_backend
-else:
-    from flash_attn_interface import flash_attn_func as flash_attn_func_v3
-    from flash_attn_interface import (
-        flash_attn_varlen_func as flash_attn_varlen_func_v3,
-    )
-    from flash_attn_interface import (
-        flash_attn_with_kvcache as flash_attn_with_kvcache_v3,
-    )
-    from flash_attn_interface import _flash_attn_forward as _flash_attn_fwd_v3
-    from flash_attn_interface import _flash_attn_backward as _flash_attn_bwd_v3
+    try:
+        fa_utils.fa3_version = PkgVersion(PkgVersion(get_pkg_version("flash-attn-3")).public)
+    except PackageNotFoundError:
+        flash_attn_func_v3 = None
+        flash_attn_varlen_func_v3 = None
+        flash_attn_with_kvcache_v3 = None
+        _flash_attn_fwd_v3 = None
+        _flash_attn_bwd_v3 = None
+        # pass  # only print warning if use_flash_attention_3 = True in get_attention_backend
+    else:
+        from flash_attn_interface import flash_attn_func as flash_attn_func_v3
+        from flash_attn_interface import (
+            flash_attn_varlen_func as flash_attn_varlen_func_v3,
+        )
+        from flash_attn_interface import (
+            flash_attn_with_kvcache as flash_attn_with_kvcache_v3,
+        )
+        from flash_attn_interface import _flash_attn_forward as _flash_attn_fwd_v3
+        from flash_attn_interface import _flash_attn_backward as _flash_attn_bwd_v3
 
-    fa_utils.set_flash_attention_3_params()
+        fa_utils.set_flash_attention_3_params()
 
 # Try to import Flash Attention v4
 try:
@@ -1154,6 +1159,22 @@ class FlashAttention(torch.nn.Module):
                     else:
                         func = flash_attn_with_kvcache_v3  # pylint: disable=possibly-used-before-assignment
                     if not use_flash_attn_4 and (not use_flash_attn_3 or inference_params is None):
+                        if IS_HIP_EXTENSION and inference_params is not None:
+                            if inference_params.is_paged:
+                                key_layer, value_layer = inference_params.convert_paged_to_nonpaged(
+                                    self.layer_number
+                                )
+                            kv_tokens = key_layer.shape[0] * key_layer.shape[1]
+                            key_layer = tex.convert_bshd_to_thd(
+                                key_layer,
+                                cu_seqlens_kv,
+                                kv_tokens,
+                            )
+                            value_layer = tex.convert_bshd_to_thd(
+                                value_layer,
+                                cu_seqlens_kv,
+                                kv_tokens,
+                            )
                         fa_optional_forward_args_thd.append(
                             cu_seqlens_q_padded if pad_between_seqs else cu_seqlens_q
                         )
@@ -1192,7 +1213,7 @@ class FlashAttention(torch.nn.Module):
                         fa_optional_forward_kwargs["alibi_slopes"] = alibi_slopes
                     if fa_utils.v2_4_1_plus:
                         fa_optional_forward_kwargs["deterministic"] = self.deterministic
-                    if inference_params is not None:
+                    if inference_params is not None and not IS_HIP_EXTENSION:
                         # use block_table kwarg to support thd_2bshd for non-paged
                         fa_optional_forward_kwargs["block_table"] = (
                             inference_params.cache_manager.page_table[:batch_size]

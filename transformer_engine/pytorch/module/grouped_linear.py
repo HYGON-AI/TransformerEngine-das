@@ -1,6 +1,11 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """GroupedLinear API"""
 
@@ -12,6 +17,7 @@ import weakref
 
 import functools
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine_torch as tex
 
@@ -484,12 +490,12 @@ def is_module_grouped_tensor_path_supported(
         return False
 
     device_capability = get_device_compute_capability()
-    if not (9, 0) <= device_capability <= (11, 0):
+    if not (9, 0) <= device_capability <= (11, 0) and not IS_HIP_EXTENSION:
         return False
     cublaslt_version = tex.get_cublasLt_version()
-    if cublaslt_version < 130300:
+    if cublaslt_version < 130300 and not IS_HIP_EXTENSION:
         return False
-    if device_capability < (10, 0) and cublaslt_version < 130400:
+    if device_capability < (10, 0) and cublaslt_version < 130400 and not IS_HIP_EXTENSION:
         return False
 
     if recipe is None:
@@ -499,10 +505,10 @@ def is_module_grouped_tensor_path_supported(
     if recipe.backward_override is not None:
         return False
     if recipe.float8_current_scaling():
-        return device_capability >= (10, 0) or cublaslt_version >= 130500
+        return device_capability >= (10, 0) or cublaslt_version >= 130500 or IS_HIP_EXTENSION
     if recipe.float8_block_scaling():
         # cuBLASLt 13.6 fixes Hopper grouped GEMM algo selection for block-scaled FP8.
-        return device_capability < (10, 0) and cublaslt_version >= 130600
+        return device_capability < (10, 0) and cublaslt_version >= 130600 and not IS_HIP_EXTENSION
     if recipe.mxfp8():
         return device_capability >= (10, 0)
     if recipe.nvfp4():
@@ -1872,6 +1878,13 @@ class _GroupedLinear(torch.autograd.Function):
                     ]
             else:
                 wgrad_list = [None] * ctx.num_gemms
+
+            if ctx.wgrad_store is not None and ctx.wgrad_store.delay_wgrad_compute():
+                # overlap_grad_reduce, dongcl
+                if int(os.getenv("NVTE_OVERLAP_GRAD_REDUCE", "0")):
+                    wgrad_list = [torch.empty(w.size(), dtype=ctx.activation_dtype, device=ctx.device) for w in weights]
+                else:
+                    wgrad_list = [None] * ctx.num_gemms
 
             if not ctx.use_bias or (
                 ctx.wgrad_store is not None

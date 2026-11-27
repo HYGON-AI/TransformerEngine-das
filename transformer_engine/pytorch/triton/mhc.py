@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """PyTorch wrapper functions for mHC (manifold Hyper-Connection) Triton kernels."""
 
@@ -8,6 +10,7 @@ import os
 from typing import Optional
 import torch
 import triton
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.common.triton.mhc import (
     _mhc_projection_bwd_fused_dphi,
@@ -24,7 +27,9 @@ from transformer_engine.common.triton.mhc import (
     _mhc_sinkhorn_fwd_fused,
     _mhc_sinkhorn_bwd_fused,
 )
-from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
+
+if not IS_HIP_EXTENSION:
+    from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
 
 ENFORCE_DETERMINISTIC = os.environ.get("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1") == "0"
 
@@ -534,7 +539,7 @@ class mHCProjectionOp(torch.autograd.Function):
         # See https://github.com/triton-lang/triton/issues/10176 for detail.
         # Therefore, we need to use tf32x3 instead which at least has better accuracy than tf32 just to make the tests pass. In production
         # precision should be tf32 so it's not affected.
-        if precision == "ieee" and x.dtype == torch.bfloat16 and phi.dtype == torch.float32:
+        if not IS_HIP_EXTENSION and precision == "ieee" and x.dtype == torch.bfloat16 and phi.dtype == torch.float32:
             precision = "tf32x3"
         ctx.precision = precision
 
@@ -588,6 +593,9 @@ class mHCProjectionOp(torch.autograd.Function):
         Returns:
         tuple: A tuple with the gradients (grad_x, grad_phi, grad_norm_weight, None).
         """
+        if IS_HIP_EXTENSION:
+            from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
+
         x, phi, ms, norm_weight = ctx.saved_tensors
         M, K = x.shape
         device = x.device

@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "../extensions.h"
@@ -46,12 +51,16 @@ NVTE_Fused_Attn_Backend get_fused_attn_backend(
     float p_dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q,
     size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left,
     int64_t window_size_right, bool return_max_logit, bool cuda_graph, bool deterministic) {
+#ifdef __HIP_PLATFORM_AMD__
+  return NVTE_Fused_Attn_Backend::NVTE_No_Backend;
+#else
   NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
       is_training, static_cast<NVTEDType>(q_dtype), static_cast<NVTEDType>(kv_dtype), qkv_layout,
       bias_type, attn_mask_type, softmax_type, p_dropout, num_attn_heads, num_gqa_groups,
       max_seqlen_q, max_seqlen_kv, head_dim_qk, head_dim_v, window_size_left, window_size_right,
       return_max_logit, cuda_graph, deterministic);
   return fused_attention_backend;
+#endif
 }
 
 // helper function for S and dP quantizers
@@ -124,6 +133,9 @@ std::vector<py::object> fused_attn_fwd(
     py::handle s_quantizer, py::handle o_quantizer, const std::optional<at::Tensor> Bias,
     const std::optional<at::Tensor> SoftmaxOffset, const std::optional<at::Generator> rng_gen,
     size_t rng_elts_per_thread, bool return_max_logit, bool cuda_graph) {
+#ifdef __HIP_PLATFORM_AMD__
+  assert(false);
+#else
   // Ensure that cuDNN handle is created on the correct device,
   // overriding torch.cuda.set_device calls from user side.
   // Assumes all tensors passed are on the same device.
@@ -317,6 +329,7 @@ std::vector<py::object> fused_attn_fwd(
 
   // if training, [O, softmax-related tensors, rng_state]; if inference, [O]
   return output_tensors;
+#endif
 }
 
 // fused attention BWD with separate Q, K and V
@@ -333,6 +346,9 @@ std::vector<py::object> fused_attn_bwd(
     const std::optional<at::Tensor> cu_seqlens_q_padded,
     const std::optional<at::Tensor> cu_seqlens_kv_padded, py::handle s_quantizer,
     py::handle dp_quantizer, py::handle dqkv_quantizer, bool cuda_graph) {
+#ifdef __HIP_PLATFORM_AMD__
+  assert(false);
+#else
   auto none = py::none();
 
   // create QKV, O, dO tensor wrappers
@@ -606,6 +622,7 @@ std::vector<py::object> fused_attn_bwd(
   nvte_tensor_pack_destroy(&nvte_aux_tensor_pack);
 
   return {py_dQ, py_dK, py_dV, py::cast(dBias), py::cast(dSoftmaxOffset)};
+#endif
 }
 
 at::Tensor fa_prepare_fwd(at::Tensor qkvi) {

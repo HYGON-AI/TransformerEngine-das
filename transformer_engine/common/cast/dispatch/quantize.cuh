@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize.cuh
@@ -22,7 +27,9 @@
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
 #include "../mxfp8/group_quantize_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
+#include "../nvfp4/group_quantize_transpose_mxfp4.cuh"
 #include "../nvfp4/group_quantize_transpose_nvfp4.cuh"
+#include "../nvfp4/quantize_transpose_mxfp4.cuh"
 #include "../nvfp4/quantize_4over6_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4.cuh"
 
@@ -100,6 +107,25 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       CheckOutputTensor(*output_tensor, "output", false);
 
       // Choose kernel
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+      if (quant_config_cpp.nvfp4_2d_quantization) {
+        mxfp4::quantize_transpose_mxfp4(
+            *input_tensor, noop_tensor, output_tensor, stream,
+            /*use_2d_quantization=*/true, &quant_config_cpp);
+        break;
+      }
+      if (output_tensor->has_columnwise_data()) {
+        mxfp4::quantize_transpose_mxfp4(*input_tensor, noop_tensor, output_tensor, stream,
+                                        /*use_2d_quantization=*/false, &quant_config_cpp);
+        break;
+      }
+      if (output_tensor->has_data()) {
+        mxfp4::quantize_rowwise(*input_tensor, noop_tensor, output_tensor, stream,
+                                &quant_config_cpp);
+        break;
+      }
+#endif
+
       const auto [rows, cols] = input_tensor->flat_2d_dims();
       auto dtype = input_tensor->dtype();
       const bool row_scaled_nvfp4 = output_tensor->row_scaled_nvfp4;
@@ -133,7 +159,6 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
           (dtype == DType::kBFloat16) && (rows % 32 == 0) && (cols % 32 == 0) &&
           (output_tensor->has_data() ||
            (output_tensor->has_columnwise_data() && quant_config_cpp.nvfp4_2d_quantization));
-
       // Launch NVFP4 quantize kernel
       if (nvfp4_use_4over6) {
         if (quant_config_cpp.nvfp4_2d_quantization) {
@@ -160,7 +185,12 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
             /*scale_inv_t=*/output_tensor->columnwise_scale_inv,
             /*output=*/output_tensor->data, /*output_t=*/output_tensor->columnwise_data,
             /*epsilon=*/0.0f, /*return_identity=*/output_tensor->has_data(),
-            /*return_transpose=*/output_tensor->has_columnwise_data(), /*pow2_scale=*/false,
+            /*return_transpose=*/output_tensor->has_columnwise_data(),
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+            /*pow2_scale=*/true,
+#else
+            /*pow2_scale=*/false,
+#endif
             /*swizzled_scale=*/output_tensor->with_gemm_swizzled_scales,
             /*use_stochastic_rounding=*/quant_config_cpp.stochastic_rounding,
             /*rng_state=*/quant_config_cpp.rng_state,
@@ -276,7 +306,29 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       CheckInputTensor(*grad_tensor, "input");
       CheckOutputTensor(*output_tensor, "output", false);
 
+      NVTE_CHECK(!output_tensor->row_scaled_nvfp4,
+                 "Backward NVFP4 quantization does not support row-scaled outputs.");
+
       // Choose kernel
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+      if (quant_config_cpp.nvfp4_2d_quantization) {
+        mxfp4::quantize_transpose_mxfp4(
+            *grad_tensor, noop_tensor, output_tensor, stream,
+            /*use_2d_quantization=*/true, &quant_config_cpp);
+        break;
+      }
+      if (output_tensor->has_columnwise_data()) {
+        mxfp4::quantize_transpose_mxfp4(*grad_tensor, noop_tensor, output_tensor, stream,
+                                      /*use_2d_quantization=*/false, &quant_config_cpp);
+        break;
+      }
+      if (output_tensor->has_data()) {
+        mxfp4::quantize_rowwise(*grad_tensor, noop_tensor, output_tensor, stream,
+                                &quant_config_cpp);
+        break;
+      }
+#endif
+
       const auto [rows, cols] = grad_tensor->flat_2d_dims();
       auto dtype = grad_tensor->dtype();
       const bool row_scaled_nvfp4 = output_tensor->row_scaled_nvfp4;
@@ -447,10 +499,18 @@ void group_quantize_fwd_host_aware_helper(const NVTETensor input, NVTETensor *ou
       NVTE_CHECK(!nvfp4_use_4over6,
                  "NVFP4 4over6 quantization is not supported for group quantize.");
 
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+      (void)rows;
+      (void)cols;
+      (void)dtype;
+      mxfp4::group_quantize_transpose(*input_tensor, noop_tensor, output_tensors, split_sections,
+                                      num_tensors, &quant_config_cpp, stream);
+#else
       // Launch NVFP4 group quantize kernel
       nvfp4::group_quantize_transpose</*use_2d_quantization*/ false>(
           *input_tensor, noop_tensor, output_tensors, split_sections, num_tensors,
           &quant_config_cpp, stream);
+#endif
       break;
     }
     default:

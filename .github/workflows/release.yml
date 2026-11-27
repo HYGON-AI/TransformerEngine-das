@@ -1,0 +1,174 @@
+# HCU 发布打包流程
+#
+# 参考 pr-test-hcu.yml 的 Build job: 装载 DTK/AICC/torch, 编译 wheel, 经 auditwheel
+# 与 CIUpload REPAIR 得到最终发布形态的 wheel, 再附加到 GitHub Release。
+#
+# 触发方式:
+#   - release published: 用 release 的 tag 构建, 并把 wheel 上传到该 release
+#   - workflow_dispatch: 可指定 tag 构建并上传; release-version 留空时只构建分支并上传 artifact
+
+name: Release (HCU)
+
+on:
+    push:
+        branches:
+         - main
+    workflow_dispatch:
+        inputs:
+            release-version:
+                description: 'Release tag to build and upload to (leave empty to only build the selected branch)'
+                required: false
+                default: ''
+            torch-version:
+                description: 'Torch versions to build, comma separated (e.g. 2.13.0,2.12.0)'
+                required: false
+                default: '2.13.0'
+            image:
+                description: 'build docker image'
+                required: false
+                default: ''
+
+permissions:
+    contents: read
+
+# 发布流程不互相取消, 避免中断正在进行的构建
+concurrency:
+    group: release-hcu-${{ github.event.release.tag_name || github.ref }}
+    cancel-in-progress: false
+
+env:
+    PIP_INDEX_URL: ${{ vars.PIP_INDEX_URL }}
+    PIP_TRUSTED_HOST: ${{ vars.PIP_TRUSTED_HOST }}
+    DEVPI_URL: ${{ vars.DEVPI_URL }}
+
+jobs:
+    # matrix 只能引用 job 输出, 所以先把 push 的默认值或手动输入的逗号分隔版本列表转成 JSON 数组
+    prepare:
+        name: Prepare matrix
+        runs-on: ubuntu-latest
+        outputs:
+            torch_matrix: ${{ steps.matrix.outputs.torch_matrix }}
+        steps:
+            - name: Build torch matrix
+              id: matrix
+              shell: bash
+              env:
+                  # 手动触发时没有输入则回退到默认版本
+                  TORCH_VERSIONS: ${{ inputs.torch-version || '2.11.0,2.13.0' }}
+              run: |
+                  versions=$(printf '%s' "${TORCH_VERSIONS}" | tr ',' '\n' \
+                      | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d')
+                  if [ -z "${versions}" ]; then
+                      echo "torch-version 为空, 无法构建" >&2
+                      exit 1
+                  fi
+                  # jq -R . 逐行转成 JSON 字符串, -s 聚合成数组
+                  matrix=$(printf '%s\n' "${versions}" | jq -R . | jq -cs .)
+                  echo "torch_matrix=${matrix}" >> "$GITHUB_OUTPUT"
+                  echo "torch matrix: ${matrix}"
+
+    build:
+        name: Build (torch ${{ matrix.torch-version }})
+        needs: [ prepare ]
+        strategy:
+            # 一个版本失败不影响其他版本
+            fail-fast: false
+            matrix:
+                torch-version: ${{ fromJSON(needs.prepare.outputs.torch_matrix) }}
+        runs-on: hygon-build
+        timeout-minutes: 720
+        container:
+            image: ${{ inputs.image || vars.IMAGE }}
+        env:
+            # matrix 上下文只在 job 级可用, 不能放在 workflow 级 env
+            TORCH_VERSION: ${{ matrix.torch-version }}
+            PYPI_KEY: ${{ secrets.PYPI_KEY }}
+        steps:
+            # release 事件检出 tag, 手动指定 release-version 时检出该 tag, 否则检出所选分支
+            - name: Checkout release
+              uses: actions/checkout@v4
+              with:
+                ref: ${{ github.event.release.tag_name || inputs.release-version || github.ref }}
+                fetch-depth: 0
+                # Keep the token out of .git/config.
+                persist-credentials: false
+
+            # ${{ github.workspace }} resolves to the host path in container jobs, so derive it inside the container.
+            - name: Set workspace directory
+              run: echo "WORK_SPACE=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+
+            - name: install dtk and aicc
+              shell: bash
+              run: |
+                set -eu
+                # libaio 是 libaio-devel 的依赖, 一次装齐; 单独再装 libaio 必然是空事务,
+                # 而 dnf 在 CI 管道下偶发于空事务("Nothing to do")收尾时收到 SIGPIPE, 以 141 退出,
+                # set -e 会把成功的安装误判为失败(事务已提交, rpm 事务是原子的)。
+                # 因此对 141 放行, 其余退出码照常报错; rpm -q 兜底校验包确实装上了。
+                yum install -y libaio libaio-devel || { rc=$?; [ "$rc" -eq 141 ] || exit "$rc"; }
+                rpm -q libaio libaio-devel
+                # 不指定版本时装目录里最新的 nightly aicc
+                bash .github/scripts/hcu_llvm_installer.sh
+
+            - name: install torch
+              shell: bash
+              run: |
+                # Fall back to the internal nightly index only when vars.PIP_INDEX_URL is not configured.
+                if [ -z "${PIP_INDEX_URL}" ]; then
+                    mkdir -p /root/.pip && printf '[global]\nindex-url = ${DEVPI_URL}/nightly/dtk2610/+simple/\ntrusted-host = ${PIP_TRUSTED_HOST}\n' > /root/.pip/pip.conf
+                fi
+                pip install torch==${TORCH_VERSION}
+
+            - name: replace hipsolvermp
+              shell: bash
+              run: |
+                wget http://42.228.13.241:18000/others/hipsolvermp-1.0.0-dtk26.10-6arch-4aad824.tar.gz
+                tar -xzf hipsolvermp-1.0.0-dtk26.10-6arch-4aad824.tar.gz -C /home
+                rm -rf /home/hipsolverMP-install
+                mv /home/hipsolvermp-install /home/hipsolverMP-install
+                ls /home
+
+            - name: Build whl
+              shell: bash
+              run: |
+                export NVTE_WITH_CUSOLVERMP=1
+                export HIPSOLVERMP_HOME=/home/hipsolverMP-install
+                export LD_LIBRARY_PATH="/home/hipsolverMP-install/lib:/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
+                bash .github/scripts/compile.sh
+
+            # 发布形态的 wheel 必须经过 repair, 缺失就让构建失败, 不回退到原始 wheel
+            - name: repair whl
+              shell: bash
+              run: |
+                bash .github/scripts/repair_manylinux.sh
+                pip install ciupload
+                cd dist
+                new_whl=$(ls -t|head -n 1)
+                mkdir -p repair
+                LOCAL_VER="$(git rev-parse --short=6 HEAD)"
+                CIUpload REPAIR --dtk_version 2610 --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} --outputdir repair -f ${new_whl}
+                pip install --force-reinstall --no-deps repair/*.whl
+                CIUpload NIGHTLY --dtk_version 2610 --password ${PYPI_KEY} -f repair/*.whl
+            # 记录本次构建实际用到的 aicc 与 BLAS 版本, 方便在 release 里回溯
+            - name: Record build versions
+              shell: bash
+              run: |
+                aicc_version=$(sed -n 's/^完整版本:[[:space:]]*//p' /opt/dtk/hcu_llvm.info || true)
+                blas_file=$(basename "$(ls "${WORK_SPACE}"/blas_pkg/*.tar.gz 2>/dev/null | head -n 1)" || true)
+                {
+                    echo "### Build versions"
+                    echo ""
+                    echo "- torch: ${TORCH_VERSION}"
+                    echo "- aicc: ${aicc_version:-unknown}"
+                    echo "- blas: ${blas_file:-unknown}"
+                    echo "- commit: $(git rev-parse HEAD)"
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "aicc=${aicc_version:-unknown}"
+                echo "blas=${blas_file:-unknown}"
+
+            - name: Collect wheel
+              shell: bash
+              run: |
+                mkdir -p "${WORK_SPACE}/wheel"
+                cp "${WORK_SPACE}"/dist/repair/*.whl "${WORK_SPACE}/wheel"/
+                ls -l "${WORK_SPACE}/wheel"

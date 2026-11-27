@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Tests for hybrid quantization (mixed rowwise/columnwise formats)."""
 
@@ -8,6 +10,7 @@ import io
 import warnings
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
@@ -92,7 +95,7 @@ _XFAIL_HOPPER_COLUMNWISE_PER_TENSOR_FP8 = pytest.mark.xfail(
 )
 
 _XFAIL_SELECTIVE_ATTENTION_RECOMPUTE = pytest.mark.xfail(
-    condition=is_non_tn_fp8_gemm_supported(),
+    condition=not IS_HIP_EXTENSION and is_non_tn_fp8_gemm_supported(),
     raises=AttributeError,
     strict=True,
     reason=(
@@ -2314,6 +2317,7 @@ class TestAttentionFactoryNativeRecipeParity:
             local_recipes,
         )
 
+    @pytest.mark.skipif(IS_HIP_EXTENSION, reason="DPA FP8 is not supported on HIP yet.")
     @pytest.mark.parametrize(
         "case_name,native_dpa_recipe,qfactory",
         [
@@ -2426,6 +2430,7 @@ class TestAttentionFactoryNativeRecipeParity:
             },
         )
 
+    @pytest.mark.skipif(IS_HIP_EXTENSION, reason="DPA FP8 is not supported on HIP yet.")
     @pytest.mark.parametrize(
         "case_name,native_dpa_recipe,qfactory,expected_flags",
         [
@@ -3228,6 +3233,10 @@ class TestHybridScalingModeCompatibility:
         out.float().sum().backward()
         assert inp.grad is not None
 
+    @pytest.mark.skipif(
+        IS_HIP_EXTENSION,
+        reason="Mixed NVFP4/FP8 GEMM scaling modes are not supported on HIP yet.",
+    )
     def test_mismatched_columnwise_formats_raise(self):
         """NVFP4 input × FP8 grad_output columnwise → cuBLAS rejects."""
         torch.manual_seed(42)

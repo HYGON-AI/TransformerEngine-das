@@ -1,11 +1,14 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import nvdlfw_inspect.api as debug_api
 import transformer_engine.debug
 import transformer_engine.pytorch as te
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import tempfile
 from transformer_engine.common import recipe
 import pytest
@@ -132,7 +135,6 @@ def read_log(log_dir: str) -> str:
 def test_sanity(feature_dirs):
     if not fp8_available:
         pytest.skip(reason_for_no_fp8)
-
     log_all_stats_config = LOG_QUANTIZED_CONFIG_BASE.format(stats=", ".join(all_stats))
     with debug_session(log_all_stats_config, feature_dirs) as log_dir:
         model = te.Linear(128, 128, params_dtype=torch.bfloat16)
@@ -188,7 +190,6 @@ def test_sanity_log_fp8_model_parameters(feature_dirs):
     """
     if not fp8_available:
         pytest.skip(reason_for_no_fp8)
-
     with debug_session(LOG_FP8_MODEL_PARAMETERS_CONFIG_BASE, feature_dirs) as log_dir:
         with te.fp8_model_init(recipe=recipe.DelayedScaling()):
             model = te.Linear(128, 128, params_dtype=torch.bfloat16)
@@ -374,7 +375,6 @@ def test_log_stats_numerics(feature_dirs, tensor_name):
 def test_log_every_3_or_5_layers(layer, configs_dir, feature_dirs):
     if not fp8_available:
         pytest.skip(reason_for_no_fp8)
-
     # If layer does not invoke any feature in current iteration,
     # then it changed into non-debug mode.
     # This test checks whether this works correctly -
@@ -512,6 +512,9 @@ def test_fp8_stats_allows_nvfp4_with_recipe_prefix(feature_dirs):
     """Test that LogFp8TensorStats allows recipe-prefixed stats with NVFP4 for what-if analysis."""
     if not nvfp4_available:
         pytest.skip(reason_for_no_nvfp4)
+    if IS_HIP_EXTENSION and not mxfp8_available:
+        pytest.skip(reason_for_no_mxfp8)
+
 
     # Use recipe-prefixed stat with NVFP4 - should work (computes MXFP8 separately)
     log_fp8_config = LOG_QUANTIZED_CONFIG_BASE.format(stats="mxfp8_mse")
@@ -536,7 +539,6 @@ def test_fp8_stats_allows_nvfp4_with_recipe_prefix(feature_dirs):
 def test_log_grouped_gemm(feature_dirs):
     if not fp8_available:
         pytest.skip(reason_for_no_fp8)
-
     log_all_stats_config = LOG_QUANTIZED_CONFIG_BASE.format(stats=", ".join(all_stats))
     with debug_session(log_all_stats_config, feature_dirs) as log_dir:
         model = te.GroupedLinear(3, 128, 128, name="linear1", params_dtype=torch.bfloat16)

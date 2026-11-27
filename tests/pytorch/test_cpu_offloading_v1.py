@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import contextlib
 import gc
@@ -37,6 +39,7 @@ if mxfp8_available and nvfp4_available:
 hybrid_quantization_recipes = [
     item for item in quantization_recipes if item is not None and item.custom()
 ]
+
 
 model_config = {
     "small": ModelConfig(8, 512, 8, 64, num_layers=5, eps=0.1),

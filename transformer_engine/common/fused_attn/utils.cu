@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <algorithm>
@@ -14,7 +16,7 @@
 
 namespace transformer_engine {
 namespace fused_attn {
-
+#ifndef __HIP_PLATFORM_AMD__
 using namespace transformer_engine;
 
 // get matrix strides based on matrix type
@@ -542,6 +544,8 @@ size_t get_max_tokens(size_t num_tokens) {
   }
   return max_t;
 }
+
+#endif  // !__HIP_PLATFORM_AMD__
 
 __global__ void populate_rng_state_kernel(int64_t *rng_state_dst, const int64_t *const seed,
                                           int64_t offset) {

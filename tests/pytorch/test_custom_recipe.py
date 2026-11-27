@@ -1,9 +1,12 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
@@ -1108,6 +1111,7 @@ def test_role_change_does_not_invalidate_when_role_unchanged():
     ), "Setting role to an equal value should be a no-op (frozen-dataclass __eq__)"
 
 
+@pytest.mark.skipif(IS_HIP_EXTENSION, reason="DPA FP8 is not supported on HIP yet.")
 def test_custom_recipe_dpa_fp8():
     """DotProductAttention forward+backward with CustomRecipe and role-based DPA quantizers.
 

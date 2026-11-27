@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <cuda_runtime.h>
@@ -157,6 +159,7 @@ void swap_first_dims(const Tensor &input, Tensor &output, cudaStream_t stream) {
   // Choose kernel config with performance heuristics
   const size_t sm_count = static_cast<size_t>(cuda::sm_count());
   KernelConfig config(dim0, dim1, dim2, sm_count, 1);
+#ifndef __HIP_PLATFORM_AMD__
   if (rtc::is_enabled()) {
     auto try_config = [&](size_t vector_size) {
       KernelConfig new_config(dim0, dim1, dim2, sm_count, vector_size);
@@ -169,6 +172,7 @@ void swap_first_dims(const Tensor &input, Tensor &output, cudaStream_t stream) {
     try_config(4);
     try_config(2);
   }
+#endif
   const size_t vector_size = config.vector_size;
 
   // Launch kernel

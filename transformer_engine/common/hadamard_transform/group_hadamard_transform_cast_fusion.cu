@@ -2,15 +2,33 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
+#include <transformer_engine/hadamard_transform.h>
+
+#include "../util/logging.h"
+
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+
+#include "common/common.h"
+#include "common/util/cuda_runtime.h"
+#include "common/util/curanddx.hpp"
+#include "hadamard_transform_utils.cuh"
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 #include <cutlass/arch/barrier.h>
-#include <transformer_engine/hadamard_transform.h>
 
 #include <cuda/barrier>
 #include <cute/tensor.hpp>
@@ -28,17 +46,20 @@
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/command_line.h"
 #include "cutlass/util/print_error.hpp"
+#endif
 
 namespace transformer_engine {
 namespace detail {
 namespace {
 
+#ifndef __HIP_PLATFORM_AMD__
 using namespace cute;
 
 using cute::Shape;   // Avoid conflict with transformer_engine::Shape
 using cute::Tensor;  // Avoid conflict with transformer_engine::Tensor
 
 using Stride2D = cute::Stride<int, cute::Int<1>>;
+#endif
 
 constexpr int kMaxTensorsPerKernel = 64;  // Args must be <4 KB, expand 64 if needed
 struct MultiAmaxHadamardCastFusionArgs {
@@ -52,8 +73,10 @@ struct MultiAmaxHadamardCastFusionArgs {
   int split_sections[kMaxTensorsPerKernel];
   // Prefix sum (with leading zero) of split_sections of each tensor of input
   int split_sections_range[kMaxTensorsPerKernel + 1];
+#ifndef __HIP_PLATFORM_AMD__
   // stride 2D struct for CUTE
   Stride2D output_stride2d_list[kMaxTensorsPerKernel];
+#endif
   // Number of tensors (splits) being processed by kernel
   int num_tensors;
 };
@@ -81,6 +104,85 @@ __device__ __forceinline__ int GetTensorId(MultiAmaxHadamardCastFusionArgs *kern
   return tensor_id;
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+template <int kTileSize, typename TA, typename TB, typename TC, typename TSFC,
+          bool kEnableStochasticRounding, bool kUseFastMath>
+__launch_bounds__(256) __global__ void group_rht_gemm_device(
+    int hidden_size, int packed_sequence_length, const TA *input, const TB *hadamard_matrix,
+    MultiAmaxHadamardCastFusionArgs args, const size_t *rng_state) {
+  const int tile_row = blockIdx.y * kTileSize;
+  const int tile_col = blockIdx.x * kTileSize;
+  if (tile_row >= packed_sequence_length || tile_col >= hidden_size || args.num_tensors == 0) {
+    return;
+  }
+
+  const int x = threadIdx.x % kTileSize;
+  const int y = threadIdx.x / kTileSize;
+  const int tensor_id = GetTensorId(&args, tile_row);
+  const int tensor_rows = args.split_sections[tensor_id];
+  const int local_tile_row = tile_row - args.split_sections_range[tensor_id];
+  const int col = tile_col + x;
+  __shared__ TA input_tile[kTileSize][kTileSize];
+  __shared__ TB matrix_tile[kTileSize][kTileSize];
+  __shared__ float transformed[kTileSize][kTileSize];
+  __shared__ float reciprocal[kTileSize];
+
+  input_tile[y][x] = input[static_cast<size_t>(tile_row + y) * hidden_size + col];
+  matrix_tile[y][x] = hadamard_matrix[y * kTileSize + x];
+  __syncthreads();
+
+  double sum = 0.0;
+#pragma unroll
+  for (int k = 0; k < kTileSize; ++k) {
+    sum += static_cast<double>(static_cast<float>(input_tile[k][x])) *
+           static_cast<double>(static_cast<float>(matrix_tile[k][y]));
+  }
+  const float value = static_cast<float>(sum);
+  if constexpr (kUseFastMath) {
+    transformed[y][x] = value;
+  } else {
+    transformed[y][x] = static_cast<float>(hadamard::float_to_bf16_rne(value));
+  }
+  __syncthreads();
+
+  if (y == 0) {
+    float block_amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kTileSize; ++k) {
+      block_amax = fmaxf(block_amax, fabsf(transformed[k][x]));
+    }
+    const auto scale = hadamard::compute_nvfp4_block_scale_hip(
+        block_amax, GetGlobalAmaxPtrByTensorId(&args, tensor_id));
+    reciprocal[x] = scale.scale_reciprocal;
+    const size_t scale_index =
+        static_cast<size_t>(col) * (tensor_rows / kTileSize) + local_tile_row / kTileSize;
+    reinterpret_cast<TSFC *>(args.output_colwise_scale_inv_list[tensor_id])[scale_index] =
+        scale.decode_scale;
+  }
+  __syncthreads();
+
+  if (y < kTileSize / 2) {
+    uint4 random = {0, 0, 0, 0};
+    if constexpr (kEnableStochasticRounding) {
+      const size_t sequence =
+          (static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x) * kTileSize * kTileSize +
+          y * kTileSize + x;
+      transformer_engine::curanddx::detail::philox4x32_native_state<
+          NVTE_BUILD_NUM_PHILOX_ROUNDS> rng;
+      rng.init(rng_state != nullptr ? rng_state[0] : 0, sequence,
+               rng_state != nullptr ? rng_state[1] : 0);
+      random = rng.generate4();
+    }
+    const auto packed = hadamard::pack_fp4e2m1x2_hip<kEnableStochasticRounding>(
+        transformed[2 * y][x] * reciprocal[x], transformed[2 * y + 1][x] * reciprocal[x],
+        random.x, random.y);
+    const size_t output_index =
+        (static_cast<size_t>(col) * tensor_rows + local_tile_row + 2 * y) / 2;
+    reinterpret_cast<uint8_t *>(args.output_colwise_list[tensor_id])[output_index] =
+        fp4e2m1x2_storage(packed);
+  }
+}
+#else
 // calculate the global encode scale factor for a given global amax.
 __device__ __forceinline__ float ComputeGlobalEncodeScaleFP4(const float global_amax) {
   constexpr float kFP8E4M3Max = 448.0f;
@@ -691,6 +793,7 @@ __global__ static void group_rht_gemm_device(
     }
   }
 }
+#endif  // __HIP_PLATFORM_AMD__
 
 // this function computes RHT-GEMM for
 // A: m x n: col-major
@@ -703,6 +806,25 @@ void group_rht_gemm_ntt_w_sfc(int m, int n, TA const *A, TB const *B,
                               MultiAmaxHadamardCastFusionArgs *kernel_args_ptr,
                               const size_t *rng_state, uint32_t sm_count, cudaStream_t stream,
                               int k_tile_size = 2048) {
+#ifdef __HIP_PLATFORM_AMD__
+#if TE_USE_FP4_FALLBACK
+  NVTE_CHECK(m % 128 == 0, "Inner dimension must be divisible by 128 but got ", m, ".");
+  NVTE_CHECK(n % 64 == 0, "Outer dimension must be divisible by 64 but got ", n, ".");
+  NVTE_CHECK(kernel_args_ptr->split_sections_range[kernel_args_ptr->num_tensors] == n,
+             "Sum of split_sections must match the input row count.");
+  if (m == 0 || n == 0 || kernel_args_ptr->num_tensors == 0) {
+    return;
+  }
+  constexpr int kTileSize = 16;
+  const dim3 block(256);
+  const dim3 grid(m / kTileSize, n / kTileSize);
+  group_rht_gemm_device<kTileSize, TA, TB, TC, TSFC, kEnableStochasticRounding, kUseFastMath>
+      <<<grid, block, 0, stream>>>(m, n, A, B, *kernel_args_ptr, rng_state);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+#else
+  NVTE_ERROR("Grouped columnwise RHT cast fusion requires the HIP FP4 fallback.");
+#endif
+#else
   using namespace cute;
 
   // Define shapes (dynamic)
@@ -813,6 +935,7 @@ void group_rht_gemm_ntt_w_sfc(int m, int n, TA const *A, TB const *B,
                                                           sA, tma_load_a, B, dB, sB, tma_load_b, sC,
                                                           mma, *kernel_args_ptr, rng_state);
   NVTE_CHECK_CUDA(cudaGetLastError());
+#endif
 }
 
 // this function is used to wrap the group_rht_gemm_ntt_w_sfc function
@@ -896,10 +1019,17 @@ void group_hadamard_transform_cast_fusion_columnwise(
   }
 
   // Template arguments
+#ifdef __HIP_PLATFORM_AMD__
+  using TA = bf16;
+  using TB = bf16;
+  using TC = fp4e2m1;
+  using TSFC = fp8e4m3;
+#else
   using TA = cute::bfloat16_t;
   using TB = cute::bfloat16_t;
   using TC = cutlass::float_e2m1_t;
   using TSFC = cutlass::float_ue4m3_t;
+#endif
 
   checkCuDriverContext(stream);
 

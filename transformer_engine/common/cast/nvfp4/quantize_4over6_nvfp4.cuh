@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 /*! \file quantize_4over6_nvfp4.cuh
@@ -20,10 +25,18 @@
 #ifndef TRANSFORMER_ENGINE_QUANTIZE_4OVER6_NVFP4_CUH_
 #define TRANSFORMER_ENGINE_QUANTIZE_4OVER6_NVFP4_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include <hip/hip_fp16.h>
+
+#include "amd_detail/math.h"
+#else
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
 
 #include <cstdint>
@@ -113,7 +126,14 @@ struct FP16ErrorScalePair {
 template <NVTENVFP44Over6Mode kMode>
 __device__ __forceinline__ float compute_error_rn(const float diff) {
   if constexpr (kMode == kNVTENVFP44Over6MinMSE) {
+#ifdef __HIP_PLATFORM_AMD__
+    float squared_error;
+    // Preserve the FP32 rounding point before subsequent error accumulation.
+    asm volatile("v_mul_f32 %0, %1, %1\n" : "=v"(squared_error) : "v"(diff));
+    return squared_error;
+#else
     return __fmul_rn(diff, diff);
+#endif
   } else if constexpr (kMode == kNVTENVFP44Over6MinMAE) {
     return fabsf(diff);
   } else {
@@ -196,9 +216,26 @@ __device__ __forceinline__ void accumulate_dequant_error(const uint32_t dequant_
   constexpr float err_denom = fp4_max * fp8_max;
   const uint16_t half_bits = (dequant_bits >> SHIFT) & 0xFFFF;
   const float dequant = __half2float(__ushort_as_half(half_bits));
+#ifdef __HIP_PLATFORM_AMD__
+  float numerator;
+  asm volatile("v_mul_f32 %0, %1, %2\n"
+               "v_mul_f32 %0, %0, %3\n"
+               : "=&v"(numerator)
+               : "v"(dequant), "v"(sf), "v"(global_amax));
+  const float val = amd_detail::fdiv_rn(numerator, err_denom);
+  float diff;
+  asm volatile("v_sub_f32 %0, %1, %2\n" : "=v"(diff) : "v"(val), "v"(x));
+  const float error = compute_error_rn<Cfg::mode>(diff);
+  float accumulated;
+  asm volatile("v_add_f32 %0, %1, %2\n"
+               : "=v"(accumulated)
+               : "v"(*err), "v"(error));
+  *err = accumulated;
+#else
   const float val = __fdiv_rn(__fmul_rn(__fmul_rn(dequant, sf), global_amax), err_denom);
   const float diff = __fsub_rn(val, x);
   *err = __fadd_rn(*err, compute_error_rn<Cfg::mode>(diff));
+#endif
 }
 
 __device__ __forceinline__ uint8_t fp8_bits(const nvfp4_scale_t sf) {
@@ -209,6 +246,18 @@ __device__ __forceinline__ FP16ErrorScalePair compute_fp16_error_scales(const Sc
   FP16ErrorScalePair result;
   const uint32_t packed_scales = static_cast<uint32_t>(fp8_bits(scales.map4)) |
                                  (static_cast<uint32_t>(fp8_bits(scales.map6)) << 8);
+#ifdef __HIP_PLATFORM_AMD__
+  const __half2 scale_h2(__hip_cvt_fp8x2_to_halfraw2(
+      static_cast<__hip_fp8x2_storage_t>(packed_scales), __HIP_E4M3));
+  const uint32_t map4_h = __half_as_ushort(__low2half(scale_h2));
+  const uint32_t map6_h = __half_as_ushort(__high2half(scale_h2));
+  // Multiplying by 0x10001 duplicates each FP16 bit pattern into both halves.
+  asm volatile(
+      "v_mul_u32_u24 %0, 0x10001, %2\n"
+      "v_mul_u32_u24 %1, 0x10001, %3\n"
+      : "=&v"(result.map4), "=&v"(result.map6)
+      : "v"(map4_h), "v"(map6_h));
+#else
   asm volatile(
       "{\n"
       ".reg .b16 fp8_pair;\n"
@@ -222,12 +271,23 @@ __device__ __forceinline__ FP16ErrorScalePair compute_fp16_error_scales(const Sc
       "}"
       : "=r"(result.map4), "=r"(result.map6)
       : "r"(packed_scales));
+#endif
   return result;
 }
 
 __device__ __forceinline__ float2 f16x2_scaled_to_float2(const uint32_t q_h2,
                                                          const uint32_t scale_h2) {
   float2 result;
+#ifdef __HIP_PLATFORM_AMD__
+  uint32_t prod_h2;
+  asm volatile(
+      "v_pk_mul_f16 %0, %3, %4\n"
+      "v_lshrrev_b32 %2, 16, %0\n"
+      "v_cvt_f32_f16 %1, %0\n"
+      "v_cvt_f32_f16 %2, %2\n"
+      : "=&v"(prod_h2), "=&v"(result.x), "=&v"(result.y)
+      : "v"(q_h2), "v"(scale_h2));
+#else
   asm volatile(
       "{\n"
       ".reg .b16 lo, hi;\n"
@@ -239,6 +299,7 @@ __device__ __forceinline__ float2 f16x2_scaled_to_float2(const uint32_t q_h2,
       "}"
       : "=f"(result.x), "=f"(result.y)
       : "r"(q_h2), "r"(scale_h2));
+#endif
   return result;
 }
 
@@ -249,12 +310,34 @@ __device__ __forceinline__ void accumulate_fp16_scaled_error_pair(const uint32_t
                                                                   const float global_encode_scale,
                                                                   float *err) {
   const float2 candidate = f16x2_scaled_to_float2(q_h2, scale_h2);
+#ifdef __HIP_PLATFORM_AMD__
+  float diff0, diff1;
+  // Keep the multiplication and subtraction rounding points separate.
+  asm volatile(
+      "v_mul_f32 %0, %2, %4\n"
+      "v_mul_f32 %1, %3, %4\n"
+      "v_sub_f32 %0, %5, %0\n"
+      "v_sub_f32 %1, %6, %1\n"
+      : "=&v"(diff0), "=&v"(diff1)
+      : "v"(x0), "v"(x1), "v"(global_encode_scale), "v"(candidate.x), "v"(candidate.y));
+  const float error0 = compute_error_rn<Cfg::mode>(diff0);
+  float accumulated;
+  asm volatile("v_add_f32 %0, %1, %2\n"
+               : "=v"(accumulated)
+               : "v"(*err), "v"(error0));
+  const float error1 = compute_error_rn<Cfg::mode>(diff1);
+  asm volatile("v_add_f32 %0, %1, %2\n"
+               : "=v"(accumulated)
+               : "v"(accumulated), "v"(error1));
+  *err = accumulated;
+#else
   const float original0 = __fmul_rn(x0, global_encode_scale);
   const float original1 = __fmul_rn(x1, global_encode_scale);
   const float diff0 = __fsub_rn(candidate.x, original0);
   const float diff1 = __fsub_rn(candidate.y, original1);
   *err = __fadd_rn(*err, compute_error_rn<Cfg::mode>(diff0));
   *err = __fadd_rn(*err, compute_error_rn<Cfg::mode>(diff1));
+#endif
 }
 
 template <typename Cfg, int E4M3_MAX>
@@ -268,6 +351,32 @@ __device__ __forceinline__ uint32_t cvt_fp32_to_fp4_8x_with_error(
   uint32_t out_dequant_3 = 0;
   uint32_t out_dequant_4 = 0;
 
+#if defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+  // E2M1 magnitudes decoded directly to FP16 bits; preserve the sign bit.
+  constexpr uint16_t fp4_to_fp16[8] = {0x0000, 0x3800, 0x3c00, 0x3e00,
+                                      0x4000, 0x4200, 0x4400, 0x4600};
+  uint32_t dequant[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float scaled0, scaled1;
+    // Keep the FP32 rounding point before the software FP4 conversion.
+    asm volatile(
+        "v_mul_f32 %0, %2, %4\n"
+        "v_mul_f32 %1, %3, %4\n"
+        : "=&v"(scaled0), "=&v"(scaled1)
+        : "v"(x[2 * i]), "v"(x[2 * i + 1]), "v"(block_scale_inverse));
+    const uint32_t q0 = amd_detail::float_to_e2m1(scaled0);
+    const uint32_t q1 = amd_detail::float_to_e2m1(scaled1);
+    out |= (q0 | (q1 << 4)) << (8 * i);
+    const uint32_t h0 = static_cast<uint32_t>(fp4_to_fp16[q0 & 0x7u]) | ((q0 & 0x8u) << 12);
+    const uint32_t h1 = static_cast<uint32_t>(fp4_to_fp16[q1 & 0x7u]) | ((q1 & 0x8u) << 12);
+    dequant[i] = h0 | (h1 << 16);
+  }
+  out_dequant_1 = dequant[0];
+  out_dequant_2 = dequant[1];
+  out_dequant_3 = dequant[2];
+  out_dequant_4 = dequant[3];
+#else
   constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
   if constexpr (is_blackwell) {
     asm volatile(
@@ -294,6 +403,8 @@ __device__ __forceinline__ uint32_t cvt_fp32_to_fp4_8x_with_error(
         "FP4 cvt PTX instructions are architecture-specific. "
         "Try recompiling with sm_XXXa instead of sm_XXX.");
   }
+
+#endif
 
   if constexpr (Cfg::err_use_fast_math) {
     accumulate_fp16_scaled_error_pair<Cfg>(out_dequant_1, x[0], x[1], fp16_error_scale,
@@ -350,9 +461,17 @@ __device__ __forceinline__ float reduce_group_sum_16(float value) {
   const unsigned mask = 0xffffu << group_base;
 #pragma unroll
   for (int offset = kGroupSize / 2; offset > 0; offset /= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+    value += __shfl_down(value, offset, kGroupSize);
+#else
     value += __shfl_down_sync(mask, value, offset, kGroupSize);
+#endif
   }
+#ifdef __HIP_PLATFORM_AMD__
+  return __shfl(value, 0, kGroupSize);
+#else
   return __shfl_sync(mask, value, group_base, kWarpThreads);
+#endif
 }
 
 __device__ __forceinline__ float reduce_group_max_16(float value) {
@@ -361,9 +480,18 @@ __device__ __forceinline__ float reduce_group_max_16(float value) {
   const unsigned mask = 0xffffu << group_base;
 #pragma unroll
   for (int offset = kGroupSize / 2; offset > 0; offset /= 2) {
-    value = fmaxf(value, __shfl_down_sync(mask, value, offset, kGroupSize));
+#ifdef __HIP_PLATFORM_AMD__
+    const float val_other = __shfl_down(value, offset, kGroupSize);
+#else
+    const float val_other = __shfl_down_sync(mask, value, offset, kGroupSize);
+#endif
+    value = fmaxf(value, val_other);
   }
+#ifdef __HIP_PLATFORM_AMD__
+  return __shfl(value, 0, kGroupSize);
+#else
   return __shfl_sync(mask, value, group_base, kWarpThreads);
+#endif
 }
 
 __device__ __forceinline__ void store_packed_group(const uint32_t *packed, fp4e2m1x2 *dst) {
@@ -389,7 +517,12 @@ __device__ __forceinline__ nvfp4_scale_t select_scale(const ScalePair &scales,
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void *dst, const void *src) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__HIP_PLATFORM_AMD__)
+  // Synchronous copy; the caller provides block synchronization.
+  Vec<uint32_t, 4> vec;
+  vec.load_from(src);
+  vec.store_to(dst);
+#elif (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const uint32_t dst_smem_ptr = __cvta_generic_to_shared(dst);
   const uint64_t src_gmem_ptr = reinterpret_cast<uint64_t>(src);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst_smem_ptr),
@@ -400,7 +533,10 @@ __device__ __forceinline__ void cp_async_cg_16(void *dst, const void *src) {
 }
 
 __device__ __forceinline__ void cp_async_commit_group() {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__HIP_PLATFORM_AMD__)
+  // HIP copies are synchronous, so there is no async group to commit.
+  return;
+#elif (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   asm volatile("cp.async.commit_group;\n" ::);
 #else
   NVTE_DEVICE_ERROR("cp.async is only supported on SM 8.0+.");
@@ -409,7 +545,10 @@ __device__ __forceinline__ void cp_async_commit_group() {
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__HIP_PLATFORM_AMD__)
+  // HIP copies are synchronous; the caller provides block synchronization.
+  return;
+#elif (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 #else
   NVTE_DEVICE_ERROR("cp.async is only supported on SM 8.0+.");
@@ -556,7 +695,7 @@ __global__ void __launch_bounds__(kThreads)
                            const float *amax_rowwise, const float *amax_colwise, const size_t rows,
                            const size_t cols, const size_t scale_stride,
                            const size_t scale_stride_t, const float *noop) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if ((defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)) || (defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK)
   if (noop != nullptr && noop[0] == 1.0f) {
     return;
   }
@@ -644,7 +783,12 @@ void launch_quantize_4over6(const Tensor &input, const Tensor *noop, Tensor *out
       TRANSFORMER_ENGINE_SWITCH_CONDITION(row_scaled_nvfp4, ROW_SCALED_NVFP4, {
         auto kernel = quantize_4over6_kernel<USE_2D_QUANTIZATION, RETURN_IDENTITY, RETURN_TRANSPOSE,
                                              ROW_SCALED_NVFP4, Cfg, E4M3_MAX, IType>;
+#ifdef __HIP_PLATFORM_AMD__
+        cudaFuncSetAttribute(reinterpret_cast<const void *>(kernel),
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, shmem);
+#else
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem);
+#endif
         kernel<<<grid, block, shmem, stream>>>(input_ptr, output_ptr, output_t_ptr, scales_ptr,
                                                scales_t_ptr, amax_rowwise_ptr, amax_colwise_ptr,
                                                rows, cols, scale_stride, scale_stride_t, noop_ptr);
@@ -660,6 +804,7 @@ void launch_quantize_4over6(const Tensor &input, const Tensor *noop, Tensor *out
 template <bool use_2d_quantization>
 void quantize_4over6(const Tensor &input, const Tensor *noop, Tensor *output,
                      const QuantizationConfig *quant_config, cudaStream_t stream) {
+
 #if FP4_TYPE_SUPPORTED
   using namespace quantize_4over6_kernel;
 

@@ -2,11 +2,32 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_UTILS_CUH_
 #define TRANSFORMER_ENGINE_COMMON_UTILS_CUH_
 
+#ifdef __HIP_PLATFORM_AMD__
+#ifdef __HIPCC_RTC__
+// HIPRTC already provides device assertions through hiprtc_runtime.h.
+using namespace __hip_internal;
+#else
+#include <cstdint>
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include "amd_detail/te_fp4.h"
+#endif
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+
+typedef uint16_t hip_bfloat16x2 __attribute__((ext_vector_type(2)));
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -28,6 +49,7 @@ static_assert(sizeof(uint8_t) == 1);
 static_assert(sizeof(uint16_t) == 2);
 static_assert(sizeof(uint32_t) == 4);
 static_assert(sizeof(uint64_t) == 8);
+#endif
 #endif
 
 // Minimal subset of <type_traits> used by RTC kernel headers. Keep these in a
@@ -64,6 +86,14 @@ using conditional_t = typename conditional<B, T, F>::type;
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 constexpr uint32_t THREADS_PER_WARP = 32;
+// On Hygon HCU the physical wavefront is 64 lanes; use 64 as shuffle width
+// so that warp-level reductions cover the full wavefront. THREADS_PER_WARP
+// stays 32 to keep tile-geometry calculations (LDGS, THREADS_PER_ROW) unchanged.
+#ifdef __HIP_PLATFORM_AMD__
+constexpr uint32_t WARP_SHUFFLE_WIDTH = 64;
+#else
+constexpr uint32_t WARP_SHUFFLE_WIDTH = THREADS_PER_WARP;
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -87,6 +117,7 @@ constexpr uint32_t THREADS_PER_WARP = 32;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if !defined(USE_HIPBLASLT) && !defined(__HIPCC_RTC__)
 inline __device__ float2 operator+(const float2 &a, const float2 &b) {  // NOLINT(*)
   return {a.x + b.x, a.y + b.y};
 }
@@ -97,6 +128,7 @@ inline __device__ void operator+=(float2 &a, const float2 &b) {  // NOLINT(*)
   a.x += b.x;
   a.y += b.y;
 }
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -108,9 +140,34 @@ struct Sum {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if defined(__gfx938__)
+//fp32转fp8，返回其结构体本身
+__device__ __hip_fp8_storage_t DownCast_to_fp8(const float &from_var, __hip_fp8_interpretation_t interpret) {
+  __hip_fp8_storage_t i8data;
+  union {
+    float fval;
+    unsigned int i32val;
+    unsigned char i8val[4];  // NOTE: not endian independent
+  } val;
+  unsigned int ival = 0;
+  val.fval = from_var;
+  if (interpret == __HIP_E4M3)
+    ival = __builtin_hcu_cvt_pk_fp8_f32(from_var, from_var, ival, false);
+  else if (interpret == __HIP_E5M2)
+    ival = __builtin_hcu_cvt_pk_bf8_f32(from_var, from_var, ival, false);
+  val.i32val = ival;
+  i8data = val.i8val[0];
+  return i8data;
+}
+#endif
+
 template <typename T>
 inline __device__ T warp_shuffle_xor(const T &x, uint32_t idx) {
+#ifdef __HIP_PLATFORM_AMD__
+  return __shfl_xor(x, idx, WARP_SHUFFLE_WIDTH);
+#else
   return __shfl_xor_sync(static_cast<uint32_t>(-1), x, idx);
+#endif
 }
 
 template <>
@@ -120,7 +177,11 @@ inline __device__ float2 warp_shuffle_xor<float2>(const float2 &x, uint32_t idx)
 
 template <typename T>
 inline __device__ T warp_shuffle_down(const T &x, uint32_t idx) {
+#ifdef __HIP_PLATFORM_AMD__
+  return __shfl_down(x, idx, WARP_SHUFFLE_WIDTH);
+#else
   return __shfl_down_sync(static_cast<uint32_t>(-1), x, idx);
+#endif
 }
 
 template <>
@@ -210,10 +271,17 @@ struct TypeToVec2<half> {
   using Type = half2;
 };
 
+#ifdef __HIP_PLATFORM_AMD__
+template <>
+struct TypeToVec2<__hip_bfloat16> {
+  using Type = hip_bfloat16x2;
+};
+#else
 template <>
 struct TypeToVec2<nv_bfloat16> {
   using Type = nv_bfloat162;
 };
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -278,6 +346,20 @@ struct Converter<float2, half2> {
   static inline __device__ half2 convert(const float2 &x) { return __float22half2_rn(x); }
 };
 
+#ifdef __HIP_PLATFORM_AMD__
+template <>
+struct Converter<float2, hip_bfloat16x2> {
+  static inline __device__ hip_bfloat16x2 convert(const float2 &x) {
+    union {
+      hip_bfloat16x2 raw;
+      __hip_bfloat16 elt[2];
+    } tmp;
+    tmp.elt[0] = __hip_bfloat16(x.x);
+    tmp.elt[1] = __hip_bfloat16(x.y);
+    return tmp.raw;
+  }
+};
+#else
 template <>
 struct Converter<float2, nv_bfloat162> {
   static inline __device__ nv_bfloat162 convert(const float2 &x) {
@@ -294,6 +376,7 @@ struct Converter<float2, nv_bfloat162> {
 #endif
   }
 };
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -322,6 +405,12 @@ struct Vec {
   };
 
   Alias_type data;
+#ifdef __HIP_PLATFORM_AMD__
+  __HOST_DEVICE__ Vec& operator=(const Vec& rhs) {
+    data.vec = rhs.data.vec;
+    return *this;
+  }
+#endif
 
   template <typename S>
   inline __device__ void to(Vec<S, NUM_ELT> &other) {  // NOLINT(*)
@@ -402,12 +491,21 @@ struct InterCTASync {
     // BARRIERS ARE ASSUMED TO BE INITIALIZED TO 0!
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+  inline __device__ void spin_wait_(int *barrier, int step, int expected) {
+    __hip_atomic_fetch_add(barrier, step, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    for (int found = -1; found != expected; ) {
+      found = __hip_atomic_load(barrier, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+  }
+#else
   inline __device__ void spin_wait_(int *barrier, int step, int expected) {
     asm volatile("red.release.gpu.global.add.s32 [%0], %1;" ::"l"(barrier), "r"(step));
     for (int found = -1; found != expected;) {
       asm volatile("ld.global.acquire.gpu.b32 %0, [%1];" : "=r"(found) : "l"(barrier));
     }
   }
+#endif
 
   inline __device__ void sync() {
     // ALL THREADS MUST ENTER!
@@ -690,8 +788,13 @@ inline __device__ void warp_chan_upd_dynamic(T &m_a, T &m2_a, T &n_a,
     m2_a = m2_ab;
   }
   // Intra-warp broadcast (only lane 0 has valid stats).
+#ifdef __HIP_PLATFORM_AMD__
+  m_a = __shfl(m_a, 0, WARP_SHUFFLE_WIDTH);
+  m2_a = __shfl(m2_a, 0, WARP_SHUFFLE_WIDTH);
+#else
   m_a = __shfl_sync(static_cast<uint32_t>(-1), m_a, 0);
   m2_a = __shfl_sync(static_cast<uint32_t>(-1), m2_a, 0);
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -867,7 +970,11 @@ __device__ __forceinline__ float warp_reduce_max(const float m) {
   float tmp = m;
 #pragma unroll
   for (int delta = num_elems / 2; delta > 0; delta /= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+    const float other_m = __shfl_down(tmp, delta, WARP_SHUFFLE_WIDTH);
+#else
     const float other_m = __shfl_down_sync(0xFFFFFFFF, tmp, delta);
+#endif
     __builtin_assume(tmp >= 0);
     __builtin_assume(other_m >= 0);
     tmp = fmaxf(tmp, other_m);
@@ -879,14 +986,22 @@ __forceinline__ __device__ float warp_reduce_max_broadcast(const float val) {
   float val_tmp = val;
 #pragma unroll
   for (int offset = THREADS_PER_WARP / 2; offset > 0; offset /= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+    const float val_other = __shfl_down(val_tmp, offset, WARP_SHUFFLE_WIDTH);
+#else
     const float val_other = __shfl_down_sync(0xFFFFFFFF, val_tmp, offset);
+#endif
     __builtin_assume(val_tmp >= 0);
     __builtin_assume(val_other >= 0);
     val_tmp = fmaxf(val_tmp, val_other);
   }
   // Broadcast the amax to other threads of the subwarp from the zero subwarp lane_id
   constexpr int subwarp_lane_zero = 0;
+#ifdef __HIP_PLATFORM_AMD__
+  val_tmp = __shfl(val_tmp, subwarp_lane_zero, WARP_SHUFFLE_WIDTH);
+#else
   val_tmp = __shfl_sync(0xFFFFFFFF, val_tmp, subwarp_lane_zero);
+#endif
   return val_tmp;
 }
 
@@ -920,14 +1035,22 @@ __forceinline__ __device__ float subwarp_reduce_max_broadcast(const float val) {
   float val_tmp = val;
 #pragma unroll
   for (int offset = subwarp_width / 2; offset > 0; offset /= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+    const float val_other = __shfl_down(val_tmp, offset, subwarp_width);
+#else
     const float val_other = __shfl_down_sync(0xFFFFFFFF, val_tmp, offset, subwarp_width);
+#endif
     __builtin_assume(val_tmp >= 0);
     __builtin_assume(val_other >= 0);
     val_tmp = fmaxf(val_tmp, val_other);
   }
   // Broadcast the amax to other threads of the subwarp from the zero subwarp lane_id
   constexpr int subwarp_lane_zero = 0;
+#ifdef __HIP_PLATFORM_AMD__
+  val_tmp = __shfl(val_tmp, subwarp_lane_zero, subwarp_width);
+#else
   val_tmp = __shfl_sync(0xFFFFFFFF, val_tmp, subwarp_lane_zero, subwarp_width);
+#endif
   return val_tmp;
 }
 

@@ -2,13 +2,40 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #ifndef TRANSFORMER_ENGINE_COMMON_COMMON_H_
 #define TRANSFORMER_ENGINE_COMMON_COMMON_H_
 
+#ifdef __HIP_PLATFORM_AMD__
+#define CUDA_VERSION 0
+#define FP4_TYPE_SUPPORTED 1
+#ifndef MXFP4_TYPE_SUPPORTED
+#if defined(__gfx92a__) || defined(__gfx946__)
+#define MXFP4_TYPE_SUPPORTED 1
+#else
+#define MXFP4_TYPE_SUPPORTED 0
+#endif
+#endif
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include "util/system.h"
+#include "amd_detail/te_fp4.h"
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+#include <hip/hip_fp4.h>
+#endif
+#else
 #include <cudaTypedefs.h>
 #define FP4_TYPE_SUPPORTED (CUDA_VERSION >= 12080)
+#define MXFP4_TYPE_SUPPORTED 0
 
 #ifndef NVTE_BUILD_NUM_PHILOX_ROUNDS
 #define NVTE_BUILD_NUM_PHILOX_ROUNDS 10
@@ -25,7 +52,14 @@ static_assert(NVTE_BUILD_NUM_PHILOX_ROUNDS > 0,
 #endif
 
 #include <cuda_runtime_api.h>
+#endif
 #include <transformer_engine/transformer_engine.h>
+
+#ifdef __HIP_PLATFORM_AMD__
+#define NVTE_WARP_FULL_MASK 0xffffffffull
+#else
+#define NVTE_WARP_FULL_MASK 0xffffffffu
+#endif
 
 #include <algorithm>
 #include <array>
@@ -74,6 +108,10 @@ inline std::string to_string(const DType type) {
   }
 }
 std::string to_string(const NVTEScalingMode &mode);
+
+inline int blockwise_fp8_block_len() {
+  return ::transformer_engine::getenv<int>("NVTE_BLOCKWISE_FP8_BLOCK_LEN", 128);
+}
 
 inline std::string to_string_like(const DType &val) { return to_string(val); }
 
@@ -650,9 +688,39 @@ using fp8e5m2 = __nv_fp8_e5m2;
 using fp8e8m0 = __nv_fp8_e8m0;
 #endif
 #if FP4_TYPE_SUPPORTED
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+using fp4e2m1 = __hip_fp4_e2m1;
+using fp4e2m1x2 = __hip_fp4x2_e2m1;
+using fp4e2m1x4 = __hip_fp4x4_e2m1;
+#elif defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+using fp4e2m1 = amd_detail::__te_fp4_e2m1;
+using fp4e2m1x2 = amd_detail::__te_fp4x2_e2m1;
+using fp4e2m1x4 = amd_detail::__te_fp4x4_e2m1;
+using amd_detail::float_to_e2m1;
+#else
 using fp4e2m1 = __nv_fp4_e2m1;
 using fp4e2m1x2 = __nv_fp4x2_e2m1;
 using fp4e2m1x4 = __nv_fp4x4_e2m1;
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ uint8_t fp4e2m1x2_storage(const fp4e2m1x2 packed) {
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  return packed.__x;
+#else
+  return packed.data;
+#endif
+}
+
+__device__ __forceinline__ fp4e2m1x2 fp4e2m1x2_from_storage(const uint8_t packed) {
+  fp4e2m1x2 result;
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+  result.__x = packed;
+#else
+  result.data = packed;
+#endif
+  return result;
+}
+#endif
 #endif
 using e8m0_t = uint8_t;
 
@@ -678,7 +746,13 @@ TRANSFORMER_ENGINE_TYPE_NAME(__nv_fp8_e5m2)
 TRANSFORMER_ENGINE_TYPE_NAME(__nv_fp8_e8m0)
 #endif
 #if FP4_TYPE_SUPPORTED
+#if defined(__HIP_PLATFORM_AMD__) && MXFP4_TYPE_SUPPORTED
+TRANSFORMER_ENGINE_TYPE_NAME(__hip_fp4_e2m1)
+#elif defined(__HIP_PLATFORM_AMD__) && TE_USE_FP4_FALLBACK
+TRANSFORMER_ENGINE_TYPE_NAME(fp4e2m1)
+#else
 TRANSFORMER_ENGINE_TYPE_NAME(__nv_fp4_e2m1)
+#endif
 #endif
 #undef TRANSFORMER_ENGINE_TYPE_NAME
 
@@ -742,17 +816,24 @@ struct BitsNumber {
 template <typename T>
 struct TypeInfo {
 #if FP4_TYPE_SUPPORTED
-  using types = std::tuple<byte, int16, int32, int64, fp32, fp16, bf16, fp8e4m3, fp8e5m2, fp4e2m1
+  using types = std::tuple<byte, int16, int32, int64, fp32, fp16, bf16, fp8e4m3, fp8e5m2
 #if CUDA_VERSION >= 12080
                            ,
                            fp8e8m0
+#else
+                           ,
+                           e8m0_t
 #endif
-                           >;
+                           ,
+                           fp4e2m1>;
 #else
   using types = std::tuple<byte, int16, int32, int64, fp32, fp16, bf16, fp8e4m3, fp8e5m2
 #if CUDA_VERSION >= 12080
                            ,
                            fp8e8m0
+#else
+                           ,
+                           e8m0_t
 #endif
                            >;
 #endif
@@ -761,7 +842,9 @@ struct TypeInfo {
   struct Helper {
     constexpr static DType getType() {
       constexpr int i = static_cast<int>(current);
-      if (std::is_same<U, typename std::tuple_element<i, types>::type>::value) {
+      if constexpr (i >= std::tuple_size_v<types>) {
+        return DType::kNumTypes;
+      } else if (std::is_same<U, typename std::tuple_element<i, types>::type>::value) {
         return current;
       } else {
         return Helper<U, static_cast<DType>(i + 1)>::getType();
@@ -904,26 +987,24 @@ struct TypeInfo {
                  "Float8E5M2, Float8E4M3.");                                        \
   }
 
-#define TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(dtype, type, ...)         \
-  switch (dtype) {                                                           \
-    using namespace transformer_engine;                                      \
-    case DType::kFloat32: {                                                  \
-      using type = float;                                                    \
-      { __VA_ARGS__ }                                                        \
-    } break;                                                                 \
-    case DType::kFloat16: {                                                  \
-      using type = fp16;                                                     \
-      { __VA_ARGS__ }                                                        \
-    } break;                                                                 \
-    case DType::kBFloat16: {                                                 \
-      using type = bf16;                                                     \
-      { __VA_ARGS__ }                                                        \
-    } break;                                                                 \
-    default:                                                                 \
-      NVTE_ERROR("Unsupported dtype ", to_string(static_cast<DType>(dtype)), \
-                 ". Expected one of: Float32, Float16, BFloat16.");          \
+#define TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(dtype, type, ...) \
+  switch (dtype) {                                                   \
+    using namespace transformer_engine;                              \
+    case DType::kFloat32: {                                          \
+      using type = float;                                            \
+      { __VA_ARGS__ }                                                \
+    } break;                                                         \
+    case DType::kFloat16: {                                          \
+      using type = fp16;                                             \
+      { __VA_ARGS__ }                                                \
+    } break;                                                         \
+    case DType::kBFloat16: {                                         \
+      using type = bf16;                                             \
+      { __VA_ARGS__ }                                                \
+    } break;                                                         \
+    default:                                                         \
+      NVTE_ERROR("Invalid type.");                                   \
   }
-
 #define TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(dtype, type, ...)           \
   switch (dtype) {                                                           \
     using namespace transformer_engine;                                      \
@@ -969,37 +1050,56 @@ struct TypeInfo {
                  ". Expected one of: Float8E5M2, Float8E4M3.");              \
   }
 
-#define TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(dtype, type, ...)                     \
-  switch (dtype) {                                                                 \
-    using namespace transformer_engine;                                            \
-    case DType::kFloat32: {                                                        \
-      using type = float;                                                          \
-      { __VA_ARGS__ }                                                              \
-    } break;                                                                       \
-    case DType::kFloat16: {                                                        \
-      using type = fp16;                                                           \
-      { __VA_ARGS__ }                                                              \
-    } break;                                                                       \
-    case DType::kBFloat16: {                                                       \
-      using type = bf16;                                                           \
-      { __VA_ARGS__ }                                                              \
-    } break;                                                                       \
-    case DType::kFloat8E5M2:                                                       \
-    case DType::kFloat8E4M3: {                                                     \
-      NVTE_ERROR("FP8 dtype ", to_string(static_cast<DType>(dtype)),               \
-                 " is not instantiated for input. "                                \
-                 "Expected one of: Float32, Float16, BFloat16.");                  \
-    } break;                                                                       \
-    case DType::kFloat4E2M1: {                                                     \
-      NVTE_ERROR(                                                                  \
-          "FP4 dtype Float4E2M1 is not instantiated "                              \
-          "for input. Expected one of: Float32, Float16, "                         \
-          "BFloat16.");                                                            \
-    } break;                                                                       \
-    default:                                                                       \
-      NVTE_ERROR("Unsupported input dtype ", to_string(static_cast<DType>(dtype)), \
-                 ". Expected one of: Float32, Float16, BFloat16.");                \
+#if FP4_TYPE_SUPPORTED
+#define TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(dtype, type, ...) \
+  switch (dtype) {                                             \
+    using namespace transformer_engine;                        \
+    case DType::kFloat32: {                                    \
+      using type = float;                                      \
+      { __VA_ARGS__ }                                          \
+    } break;                                                   \
+    case DType::kFloat16: {                                    \
+      using type = fp16;                                       \
+      { __VA_ARGS__ }                                          \
+    } break;                                                   \
+    case DType::kBFloat16: {                                   \
+      using type = bf16;                                       \
+      { __VA_ARGS__ }                                          \
+    } break;                                                   \
+    case DType::kFloat8E5M2:                                   \
+    case DType::kFloat8E4M3: {                                 \
+      NVTE_ERROR("FP8 type not instantiated for input.");      \
+    } break;                                                   \
+    case DType::kFloat4E2M1: {                                 \
+      NVTE_ERROR("FP4 type not instantiated for input.");      \
+    } break;                                                   \
+    default:                                                   \
+      NVTE_ERROR("Invalid type.");                             \
   }
+#else
+#define TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(dtype, type, ...) \
+  switch (dtype) {                                             \
+    using namespace transformer_engine;                        \
+    case DType::kFloat32: {                                    \
+      using type = float;                                      \
+      { __VA_ARGS__ }                                          \
+    } break;                                                   \
+    case DType::kFloat16: {                                    \
+      using type = fp16;                                       \
+      { __VA_ARGS__ }                                          \
+    } break;                                                   \
+    case DType::kBFloat16: {                                   \
+      using type = bf16;                                       \
+      { __VA_ARGS__ }                                          \
+    } break;                                                   \
+    case DType::kFloat8E5M2:                                   \
+    case DType::kFloat8E4M3: {                                 \
+      NVTE_ERROR("FP8 type not instantiated for input.");      \
+    } break;                                                   \
+    default:                                                   \
+      NVTE_ERROR("Invalid type.");                             \
+  }
+#endif
 
 #define TRANSFORMER_ENGINE_TYPE_SWITCH_16BIT(dtype, type, ...)                      \
   switch (dtype) {                                                                  \
@@ -1198,6 +1298,7 @@ void update_tensor_scale_inv(Tensor *t, cudaStream_t stream);
 
 void checkCuDriverContext(CUstream stream);
 
+#ifndef __HIP_PLATFORM_AMD__
 CUtensorMapDataType get_CUtensorMapDataType(DType dtype);
 
 // Set up parameters to create TMA descriptor.
@@ -1206,6 +1307,7 @@ void create_2D_tensor_map(
     const uint64_t globalX, const uint32_t shmemY, const uint32_t shmemX,
     const uint32_t stride_elems, const uint32_t offset_elems, const size_t type_num_bits,
     const CUtensorMapSwizzle swizzle = CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_NONE);
+#endif
 
 bool is_supported_by_CC_100();
 

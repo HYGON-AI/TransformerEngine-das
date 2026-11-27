@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include <ATen/cuda/CUDAContext.h>
@@ -16,9 +21,15 @@
 
 namespace transformer_engine::pytorch {
 
+#ifdef USE_ROCM
+size_t get_cublasLt_version() { int version = 10000000; return version; }
+
+size_t get_cudnn_version() { int version = 0; return version; }
+#else
 size_t get_cublasLt_version() { return cublasLtGetVersion(); }
 
 size_t get_cudnn_version() { return cudnnGetVersion(); }
+#endif
 
 at::Tensor splits_to_offsets(const at::Tensor &first_dims, int64_t logical_last_dim) {
   NVTE_CHECK(first_dims.is_cuda(), "first_dims must be on CUDA.");

@@ -2,6 +2,11 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
 #include "../util/rtc.h"
@@ -11,8 +16,13 @@
 #include <utility>
 
 #include "../common.h"
+#ifdef USE_ROCM
+#include "../util/hip_driver.h"
+#include "../util/hip_runtime.h"
+#else
 #include "../util/cuda_driver.h"
 #include "../util/cuda_runtime.h"
+#endif
 #include "../util/string.h"
 #include "../util/system.h"
 
@@ -26,6 +36,7 @@ namespace {
 #include "string_code_util_math_h.h"
 #include "string_code_utils_cuh.h"
 
+#ifndef USE_ROCM
 /*! \brief Latest compute capability that NVRTC supports
  *
  * \return Compute capability as int. Last digit is minor revision,
@@ -43,6 +54,7 @@ inline int max_supported_sm_arch() {
   }
   return arch_;
 }
+#endif // USE_ROCM
 
 }  // namespace
 
@@ -62,6 +74,9 @@ Kernel::~Kernel() {
   for (int device_id = 0; device_id < static_cast<int>(modules_.size()); ++device_id) {
     // Unload CUDA modules if needed
     if (modules_[device_id] != null_module) {
+#ifdef USE_ROCM
+      (void)cuda_driver::call("hipModuleUnload", modules_[device_id]);
+#else
       CUdevice device;
       CUcontext context;
       if (cuda_driver::call("cuDeviceGet", &device, device_id) != CUDA_SUCCESS) {
@@ -75,6 +90,7 @@ Kernel::~Kernel() {
       }
       cuda_driver::call("cuModuleUnload", modules_[device_id]);
       cuda_driver::call("cuDevicePrimaryCtxRelease", device);
+#endif // USE_ROCM
     }
   }
 }
@@ -127,8 +143,12 @@ void Kernel::set_function_cache_config(int device_id, CUfunc_cache cache_config)
   NVTE_CALL_CHECK_CUDA_DRIVER(cuFuncSetCacheConfig, get_function(device_id), cache_config);
 }
 
-void Kernel::set_function_attribute(int device_id, CUfunction_attribute attr, int value) {
+void Kernel::set_function_attribute(int device_id, FunctionAttribute attr, int value) {
+#ifdef USE_ROCM
+  NVTE_CALL_CHECK_CUDA_DRIVER(hipDrvFuncSetAttribute, get_function(device_id), attr, value);
+#else
   NVTE_CALL_CHECK_CUDA_DRIVER(cuFuncSetAttribute, get_function(device_id), attr, value);
+#endif
 }
 
 int Kernel::occupancy_max_active_blocks_per_sm(int device_id, int block_size,
@@ -157,9 +177,11 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
   }
 
   // Choose whether to compile to PTX or cubin
+#ifndef USE_ROCM
   const int sm_arch_ = cuda::sm_arch(device_id);
   const int compile_sm_arch = std::min(sm_arch_, max_supported_sm_arch());
   const bool compile_ptx = sm_arch_ != compile_sm_arch;
+#endif // USE_ROCM
 
   // Compilation flags
   std::vector<std::string> opts = {
@@ -167,12 +189,17 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
       "-G",
 #endif
       "--std=c++17"};
+
+#ifdef USE_ROCM
+  opts.emplace_back("-D__HIP_PLATFORM_AMD__=1");
+#else
   if (compile_ptx) {
     opts.push_back(concat_strings("--gpu-architecture=compute_", compile_sm_arch));
   } else {
     opts.push_back(concat_strings("--gpu-architecture=sm_", compile_sm_arch));
   }
   opts.push_back(concat_strings("-I", cuda::include_directory(true)));
+#endif //USE_ROCM
   opts.insert(opts.end(), extra_options.begin(), extra_options.end());
   std::vector<const char*> opts_ptrs;
   for (const auto& opt : opts) {
@@ -182,7 +209,11 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
   // Compile source
   nvrtcProgram program;
   std::vector<const char*> headers = {string_code_utils_cuh, string_code_util_math_h};
+#ifdef USE_ROCM
+  std::vector<const char*> include_names = {"utils_hip.cuh", "util/math.h"};
+#else
   std::vector<const char*> include_names = {"utils.cuh", "util/math.h"};
+#endif
   headers.reserve(headers.size() + extra_headers.size());
   include_names.reserve(include_names.size() + extra_headers.size());
   for (const auto& header : extra_headers) {
@@ -215,6 +246,7 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
     if (nvrtcVersion(&nvrtc_version_major, &nvrtc_version_minor) == NVRTC_SUCCESS) {
       nvrtc_version = nvrtc_version_major * 1000 + nvrtc_version_minor * 10;
     }
+#ifndef USE_ROCM
     const int header_version = cuda::include_directory_version();
     log += concat_strings("Compile-time CUDA version: ", version_string(build_version), "\n",
                           "Run-time NVRTC version: ", version_string(nvrtc_version), "\n",
@@ -227,6 +259,10 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
           "Consider changing the CUDA header search path (by setting NVTE_CUDA_INCLUDE_DIR) "
           "or the linked CUDA Runtime (by setting CUDA_HOME or LD_LIBRARY_PATH).\n\n");
     }
+#else
+    log += concat_strings("Compile-time HIP version: ", version_string(build_version), "\n",
+                          "Run-time HIPRTC version: ", version_string(nvrtc_version), "\n");
+#endif
 
     // Get build log
     log += concat_strings("NVRTC compilation log for ", filename, ":\n");
@@ -248,6 +284,14 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
 
   // Get compiled code
   std::string compiled_code;
+#ifdef USE_ROCM
+  {
+    size_t compiled_size;
+    NVTE_CHECK_NVRTC(hiprtcGetCodeSize(program, &compiled_size));
+    compiled_code.resize(compiled_size);
+    NVTE_CHECK_NVRTC(hiprtcGetCode(program, compiled_code.data()));
+  }
+#else
   if (compile_ptx) {
     size_t compiled_size;
     NVTE_CHECK_NVRTC(nvrtcGetPTXSize(program, &compiled_size));
@@ -259,6 +303,7 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
     compiled_code.resize(compiled_size);
     NVTE_CHECK_NVRTC(nvrtcGetCUBIN(program, compiled_code.data()));
   }
+#endif //USE_ROCM
 
   // Cache compiled code
   kernel_cache_.insert({key, Kernel(mangled_name, std::move(compiled_code))});
@@ -277,7 +322,7 @@ void KernelManager::set_cache_config(const std::string& kernel_label, CUfunc_cac
 }
 
 void KernelManager::set_function_attribute(const std::string& kernel_label,
-                                           CUfunction_attribute attr, int value) {
+                                           FunctionAttribute attr, int value) {
   const int device_id = cuda::current_device();
   const auto key = get_kernel_cache_key(kernel_label, device_id);
   std::shared_lock<std::shared_mutex> lock_guard_(lock_);
@@ -304,7 +349,11 @@ bool KernelManager::is_compiled(const std::string& kernel_label, int device_id) 
 
 std::string KernelManager::get_kernel_cache_key(const std::string& kernel_label,
                                                 int device_id) const {
+#ifdef USE_ROCM
+  return concat_strings(cuda::sm_arch_name(device_id), ",", kernel_label);
+#else
   return concat_strings("sm=", cuda::sm_arch(device_id), ",", kernel_label);
+#endif
 }
 
 }  // namespace rtc

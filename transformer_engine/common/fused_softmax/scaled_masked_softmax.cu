@@ -2,9 +2,14 @@
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
+ *
+ * Copyright (c) 2026, Hygon Information Technology Co., Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Hygon Information Technology Co., Ltd., 2026.
  ************************************************************************/
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 #include "utils.cuh"
 #else
 #include <assert.h>
@@ -27,7 +32,7 @@
 
 namespace transformer_engine {
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 using bf16 = nv_bfloat16;
 #endif
 
@@ -439,7 +444,7 @@ __global__ void scaled_masked_softmax_warp_backward(output_t *gradInput, const i
   }
 }
 
-#ifdef __CUDACC_RTC__
+#if defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 
 #else
 
@@ -511,7 +516,12 @@ void dispatch_scaled_softmax_forward(output_t *dst, const input_t *src, const in
         rtc_manager.compile(
             kernel_label,
             make_softmax_rtc_kernel_name<input_t>("scaled_softmax_warp_forward", log2_elements),
-            make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile, {"--use_fast_math"});
+            make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+            {"-ffast-math"});
+#else
+            {"--use_fast_math"});
+#endif
       }
       const acc_t rtc_scale = static_cast<acc_t>(scale);
       rtc_manager.launch(kernel_label, blocks, threads, 0, stream, dst, src, rtc_scale, batch_count,
@@ -592,8 +602,8 @@ void dispatch_scaled_softmax_forward(output_t *dst, const input_t *src, const in
 }
 
 template <typename input_t, typename output_t, typename acc_t>
-void dispatch_scaled_masked_softmax_forward(output_t *dst, const input_t *src, const uint8_t *mask,
-                                            const input_t scale, int query_seq_len, int key_seq_len,
+void dispatch_scaled_masked_softmax_forward(output_t *dst, const input_t *src, const uint8_t *mask, const input_t scale,
+                                            int query_seq_len, int key_seq_len,
                                             int batches, int attn_heads, int pad_batches,
                                             cudaStream_t stream) {
   NVTE_CHECK(key_seq_len >= 0 && key_seq_len <= 16384, "Unsupported shape.");
@@ -629,7 +639,11 @@ void dispatch_scaled_masked_softmax_forward(output_t *dst, const input_t *src, c
                             make_softmax_rtc_kernel_name<input_t>(
                                 "scaled_masked_softmax_warp_forward", log2_elements),
                             make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                            {"-ffast-math"});
+#else
                             {"--use_fast_math"});
+#endif
       }
       const acc_t rtc_scale = static_cast<acc_t>(scale);
       rtc_manager.launch(kernel_label, blocks, threads, 0, stream, dst, src, mask, rtc_scale,
@@ -761,7 +775,11 @@ void dispatch_scaled_masked_softmax_backward(output_t *grad_input, const input_t
                             make_softmax_rtc_kernel_name<input_t>(
                                 "scaled_masked_softmax_warp_backward", log2_elements),
                             make_softmax_rtc_code<input_t>(log2_elements), kRtcSourceFile,
+#ifdef __HIP_PLATFORM_AMD__
+                            {"-ffast-math"});
+#else
                             {"--use_fast_math"});
+#endif
       }
       rtc_manager.launch(kernel_label, blocks, threads, 0, stream, grad_input, grad, output, scale,
                          batch_count, key_seq_len);
@@ -925,11 +943,11 @@ void scaled_masked_softmax_backward(Tensor output_grads, const Tensor incoming_g
           query_seq_len, key_seq_len, batches, attn_heads, stream););
 }
 
-#endif  // __CUDACC_RTC__
+#endif  // __CUDACC_RTC__ || __HIPCC_RTC__
 
 }  // end namespace transformer_engine
 
-#ifndef __CUDACC_RTC__
+#if !defined(__CUDACC_RTC__) && !defined(__HIPCC_RTC__)
 
 void nvte_scaled_softmax_forward(const NVTETensor input, NVTETensor softmax_results,
                                  float scale_factor, cudaStream_t stream) {
@@ -968,4 +986,4 @@ void nvte_scaled_masked_softmax_backward(const NVTETensor incoming_grads,
                                  *convertNVTETensorCheck(softmax_results), scale_factor, stream);
 }
 
-#endif  // __CUDACC_RTC__
+#endif  // !__CUDACC_RTC__ && !__HIPCC_RTC__

@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
+#
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 """Fused Adam optimizer."""
 from __future__ import annotations
@@ -17,7 +19,7 @@ from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor, Float8
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
 from ..constants import DType
 from .multi_tensor_apply import multi_tensor_applier
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 def get_fp8_meta(fp8_tensor):
     """FP8 metadata getter."""
