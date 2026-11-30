@@ -38,7 +38,7 @@ def install_requirements() -> List[str]:
             "packaging",
             "pydantic",
             "nvdlfw-inspect",
-            "nvidia-cudnn-frontend>=1.25.0",
+            "nvidia-cudnn-frontend>=1.28.0",
         ]
     else:
         return ["torch>=2.1", "einops", "packaging", "pydantic", "nvdlfw-inspect"]
