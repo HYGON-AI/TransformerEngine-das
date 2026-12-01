@@ -6,8 +6,10 @@
 
 #include "config_and_params.h"
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cudnn.h>
 #include <cudnn_frontend_version.h>
+#endif
 
 #include <cinttypes>
 #include <cstdio>
@@ -32,6 +34,7 @@ void uint8_to_bool(const void *in, bool &out) {
 namespace transformer_engine {
 
 namespace fused_attn {
+#ifndef __HIP_PLATFORM_AMD__
 
 // Forward declarations
 size_t get_max_batch_size(size_t batch_size);
@@ -172,6 +175,7 @@ FusedAttnConfig FusedAttnConfig::make_cache_key(Pass pass) const {
 
   return cache_cfg;
 }
+#endif  // __HIP_PLATFORM_AMD__
 
 std::string FusedAttnConfig::to_string() const {
   char buf[1024];

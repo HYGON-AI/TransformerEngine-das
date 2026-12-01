@@ -734,6 +734,25 @@ void nvte_populate_rng_state_async(NVTETensor rng_state_dst, const NVTETensor se
 
 #else
 
+NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig config,
+                                                    const char **message) {
+  NVTE_API_CALL(nvte_get_fused_attn_backend_v2);
+  if (message != nullptr) {
+    *message = "CUDA fused attention is unavailable on HIP.";
+  }
+  return NVTE_No_Backend;
+}
+
+void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) {
+  NVTE_API_CALL(nvte_fused_attn_fwd_v2);
+  NVTE_ERROR("nvte_fused_attn_fwd_v2 is not supported on ROCm.");
+}
+
+void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params) {
+  NVTE_API_CALL(nvte_fused_attn_bwd_v2);
+  NVTE_ERROR("nvte_fused_attn_bwd_v2 is not supported on ROCm.");
+}
+
 NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
     bool is_training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_QKV_Layout qkv_layout,
     NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
