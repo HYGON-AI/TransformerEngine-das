@@ -6,16 +6,22 @@
 name: 'Minimum supported versions'
 on:
   pull_request:
+  # Use the base branch workflow for approved HCU PRs, like pr-test-hcu.yml.
+  pull_request_target:
+    branches: [main, 'release_*']
+    types: [labeled]
   workflow_dispatch:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 env:
   MIN_TORCH_VERSION: "2.8.0"
   MIN_JAX_VERSION: "0.5.3"
 jobs:
+  # NVIDIA jobs are skipped in TransformerEngine-das.
   min-pytorch:
     name: 'Minimum supported PyTorch'
+    if: github.event.repository.name != 'TransformerEngine-das' && github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
     container:
       image: nvcr.io/nvidia/cuda:12.8.0-devel-ubuntu22.04
@@ -54,6 +60,7 @@ jobs:
           python3.10 tests/pytorch/test_sanity_import.py
   min-jax:
     name: 'Minimum supported JAX'
+    if: github.event.repository.name != 'TransformerEngine-das' && github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
     container:
       image: nvcr.io/nvidia/cuda:12.8.0-devel-ubuntu22.04
@@ -83,3 +90,72 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
       - name: 'Sanity check'
         run: python3.10 tests/jax/test_sanity_import.py
+  # HCU uses the DTK PyTorch wheel and the Hygon build runner.
+  min-pytorch-hcu:
+    name: 'Minimum supported PyTorch (HCU)'
+    if: >-
+      github.event.repository.name == 'TransformerEngine-das' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request_target' && github.event.label.name == 'ok-to-test'))
+    permissions:
+      contents: read
+    runs-on: hygon-build
+    timeout-minutes: 720
+    container:
+      image: ${{ vars.IMAGE }}
+    env:
+      MIN_HCU_TORCH_VERSION: '2.11.0'
+      PIP_INDEX_URL: ${{ vars.PIP_INDEX_URL }}
+      PIP_TRUSTED_HOST: ${{ vars.PIP_TRUSTED_HOST }}
+      DEVPI_URL: ${{ vars.DEVPI_URL }}
+    steps:
+      - name: 'Checkout'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
+          fetch-depth: 2
+          persist-credentials: false
+          submodules: recursive
+      - name: 'Verify approved PR revision'
+        if: github.event_name == 'pull_request_target'
+        shell: bash
+        env:
+          APPROVED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD^2)" != "$APPROVED_HEAD" ]; then
+            echo 'The PR head changed after approval. Apply ok-to-test to the current revision.' >&2
+            exit 1
+          fi
+      - name: 'Install AICC in the DTK image'
+        shell: bash
+        run: |
+          yum install -y libaio libaio-devel || { rc=$?; [ "$rc" -eq 141 ] || exit "$rc"; }
+          rpm -q libaio libaio-devel
+          bash .github/scripts/hcu_llvm_installer.sh
+      - name: 'Install DTK PyTorch'
+        shell: bash
+        run: |
+          source /opt/dtk/env.sh
+          if [ -z "$PIP_INDEX_URL" ]; then
+            : "${DEVPI_URL:?Configure PIP_INDEX_URL or DEVPI_URL for DTK PyTorch wheels}"
+            export PIP_INDEX_URL="${DEVPI_URL%/}/nightly/dtk2610/+simple/"
+          fi
+          python3 -m pip install "torch==${MIN_HCU_TORCH_VERSION}"
+          python3 - <<'PY'
+          import os
+          import torch
+
+          if torch.__version__.split('+', 1)[0] != os.environ['MIN_HCU_TORCH_VERSION'] or not torch.version.hip:
+              raise RuntimeError(f'Expected minimum DTK PyTorch, got {torch.__version__} (HIP {torch.version.hip})')
+          print(f'PyTorch {torch.__version__}, HIP {torch.version.hip}')
+          PY
+      - name: 'Build HIP wheel'
+        shell: bash
+        run: bash .github/scripts/compile.sh
+      - name: 'Sanity check'
+        shell: bash
+        run: |
+          source /opt/dtk/env.sh
+          python3 -m pip install --force-reinstall --no-deps dist/transformer_engine-*.whl
+          cd /tmp
+          python3 "$GITHUB_WORKSPACE/tests/pytorch/test_sanity_import.py"
