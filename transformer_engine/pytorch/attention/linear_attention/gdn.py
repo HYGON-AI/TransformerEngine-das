@@ -13,6 +13,7 @@ from functools import lru_cache
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
@@ -32,6 +33,19 @@ def _import_gated_delta_net() -> Callable:
             "GDN attention requires a nvidia-cudnn-frontend installation that provides "
             "cudnn.linear_attention.ops.gated_delta_net and its kernel runtime. Install "
             "cuDNN frontend from the matching source revision with the 'cutedsl' extra."
+        ) from exc
+
+
+@lru_cache(maxsize=1)
+def _import_flash_train_gdn() -> Callable:
+    """Import the FlashTrain GDN autograd wrapper lazily."""
+    try:
+        ops = importlib.import_module("flash_train.torch")
+        return ops.chunk_gated_delta_rule
+    except (AttributeError, ImportError, OSError) as exc:
+        raise ImportError(
+            "HIP GDN attention requires a flash-train wheel that provides "
+            "flash_train.torch.chunk_gated_delta_rule and matches the installed PyTorch and DTK."
         ) from exc
 
 
@@ -175,33 +189,45 @@ class _GDNKernelAdapter(torch.nn.Module):
                 "GDN g and beta must both have shape "
                 f"{expected_gate_shape}; got {tuple(g.shape)} and {tuple(beta.shape)}."
             )
-        if qkv_format == "thd":
-            if cu_seqlens is None:
-                raise ValueError("cu_seqlens is required for GDN with qkv_format='thd'.")
-            _validate_cu_seqlens(
-                cu_seqlens,
-                device=device,
-                name="cu_seqlens",
-            )
-        else:
+        if IS_HIP_EXTENSION:
+            if qkv_format == "thd":
+                raise ValueError("FlashTrain GDN requires a dense bshd or sbhd input.")
             if cu_seqlens is not None:
-                raise ValueError(
-                    "Dense GDN inputs do not accept cu_seqlens. "
-                    "Use qkv_format='thd' for packed or ragged batches."
-                )
+                raise ValueError("FlashTrain GDN does not support cu_seqlens.")
             if qkv_format == "bshd":
                 batch_size, sequence_length = query_layer.shape[:2]
             else:
                 sequence_length, batch_size = query_layer.shape[:2]
-            cache_key = (device, batch_size, sequence_length)
-            if self._dense_cu_seqlens_key != cache_key:
-                self._dense_cu_seqlens = (
-                    torch.arange(batch_size + 1, dtype=torch.int32, device=device) * sequence_length
+        else:
+            if qkv_format == "thd":
+                if cu_seqlens is None:
+                    raise ValueError("cu_seqlens is required for GDN with qkv_format='thd'.")
+                _validate_cu_seqlens(
+                    cu_seqlens,
+                    device=device,
+                    name="cu_seqlens",
                 )
-                self._dense_cu_seqlens_key = cache_key
-            cu_seqlens = self._dense_cu_seqlens
+            else:
+                if cu_seqlens is not None:
+                    raise ValueError(
+                        "Dense GDN inputs do not accept cu_seqlens. "
+                        "Use qkv_format='thd' for packed or ragged batches."
+                    )
+                if qkv_format == "bshd":
+                    batch_size, sequence_length = query_layer.shape[:2]
+                else:
+                    sequence_length, batch_size = query_layer.shape[:2]
+                cache_key = (device, batch_size, sequence_length)
+                if self._dense_cu_seqlens_key != cache_key:
+                    self._dense_cu_seqlens = (
+                        torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+                        * sequence_length
+                    )
+                    self._dense_cu_seqlens_key = cache_key
+                cu_seqlens = self._dense_cu_seqlens
 
-        batch_size = cu_seqlens.shape[0] - 1
+            batch_size = cu_seqlens.shape[0] - 1
+
         expected_state_shape = (
             batch_size,
             num_output_heads,
@@ -223,30 +249,51 @@ class _GDNKernelAdapter(torch.nn.Module):
                     f"got {tuple(initial_state.shape)}."
                 )
 
-        q_thd = _to_thd(query_layer, qkv_format)
-        k_thd = _to_thd(key_layer, qkv_format)
-        v_thd = _to_thd(value_layer, qkv_format)
-        g_thd = _to_thd(g, qkv_format)
-        beta_thd = _to_thd(beta, qkv_format)
-        gated_delta_net = _import_gated_delta_net()
-        try:
-            output, final_state = gated_delta_net(
-                q_thd,
-                k_thd,
-                v_thd,
-                g_thd,
-                beta_thd,
-                cu_seqlens,
-                scale=self.scale,
-                initial_state=initial_state,
-                output_final_state=output_final_state,
-                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            )
-        except ImportError as exc:
-            raise ImportError(
-                "The cuDNN frontend GDN kernel runtime is unavailable. Install cuDNN "
-                "frontend from the matching source revision with the 'cutedsl' extra."
-            ) from exc
+        if IS_HIP_EXTENSION:
+            if query_layer.dtype != torch.bfloat16:
+                raise TypeError("FlashTrain GDN requires bfloat16 Q, K, and V.")
+            dense_inputs = (*qkv, g, beta)
+            if qkv_format == "sbhd":
+                dense_inputs = tuple(tensor.transpose(0, 1) for tensor in dense_inputs)
+            if initial_state is not None:
+                # FlashTrain stores the state as [batch, heads, qk_head_dim, v_head_dim].
+                initial_state = initial_state.transpose(-1, -2).contiguous()
+            flash_train_gdn = _import_flash_train_gdn()
+            with torch.cuda.device(device):
+                output, final_state = flash_train_gdn(
+                    *(tensor.contiguous() for tensor in dense_inputs),
+                    scale=self.scale,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                )
+            if final_state is not None:
+                final_state = final_state.transpose(-1, -2).contiguous()
+        else:
+            q_thd = _to_thd(query_layer, qkv_format)
+            k_thd = _to_thd(key_layer, qkv_format)
+            v_thd = _to_thd(value_layer, qkv_format)
+            g_thd = _to_thd(g, qkv_format)
+            beta_thd = _to_thd(beta, qkv_format)
+            gated_delta_net = _import_gated_delta_net()
+            try:
+                output, final_state = gated_delta_net(
+                    q_thd,
+                    k_thd,
+                    v_thd,
+                    g_thd,
+                    beta_thd,
+                    cu_seqlens,
+                    scale=self.scale,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                )
+            except ImportError as exc:
+                raise ImportError(
+                    "The cuDNN frontend GDN kernel runtime is unavailable. Install cuDNN "
+                    "frontend from the matching source revision with the 'cutedsl' extra."
+                ) from exc
 
         if qkv_format == "thd":
             output = output.reshape(output.shape[0], -1)
@@ -272,7 +319,7 @@ def _needs_eager_gdn_attention(call: Dict[str, Any]) -> Optional[str]:
 
 
 class GatedDeltaNetAttention(TransformerEngineBaseModule):
-    """Apply Gated DeltaNet linear attention through the cuDNN frontend.
+    """Apply Gated DeltaNet linear attention through cuDNN on CUDA or FlashTrain on HIP.
 
     This module is **experimental** and subject to change.
 

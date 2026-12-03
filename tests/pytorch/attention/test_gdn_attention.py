@@ -12,6 +12,7 @@ from typing import Optional, Tuple
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch import GatedDeltaNetAttention, autocast, is_fp8_available
 
@@ -19,6 +20,13 @@ from transformer_engine.pytorch import GatedDeltaNetAttention, autocast, is_fp8_
 def _gdn_available() -> bool:
     if not torch.cuda.is_available():
         return False
+    if IS_HIP_EXTENSION:
+        try:
+            from flash_train.torch import chunk_gated_delta_rule
+        except (ImportError, OSError, RuntimeError):
+            return False
+        return callable(chunk_gated_delta_rule)
+
     try:
         from cudnn.linear_attention.ops import gated_delta_net  # noqa: F401
     except (AttributeError, ImportError):
@@ -33,6 +41,8 @@ def _gdn_available() -> bool:
 
 _GDN_AVAILABLE = _gdn_available()
 if os.getenv("NVTE_GDN_TEST_REQUIRED", "0") == "1" and not _GDN_AVAILABLE:
+    if IS_HIP_EXTENSION:
+        raise RuntimeError("NVTE_GDN_TEST_REQUIRED=1, but the FlashTrain GDN op is unavailable.")
     raise RuntimeError(
         "NVTE_GDN_TEST_REQUIRED=1, but the cuDNN frontend GDN op or its "
         "cutedsl runtime is unavailable."
@@ -40,7 +50,7 @@ if os.getenv("NVTE_GDN_TEST_REQUIRED", "0") == "1" and not _GDN_AVAILABLE:
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 requires_gdn = pytest.mark.skipif(
-    not _GDN_AVAILABLE, reason="GDN requires a supported cuDNN frontend kernel runtime"
+    not _GDN_AVAILABLE, reason="GDN requires a supported cuDNN or FlashTrain frontend kernel runtime"
 )
 
 _FWD_TOL = {torch.bfloat16: 2e-2, torch.float16: 1e-2}
@@ -217,6 +227,9 @@ def test_gdn_thd_forward_final_state_and_backward(
 
     head_dim=128 exercises the FROST engine, while head_dim=64 falls back to cuTile.
     """
+    if IS_HIP_EXTENSION:
+        pytest.skip("FlashTrain GDN does not support THD inputs")
+
     batch, sequence, heads = 2, 128, 2
     q, k, v, g, beta = (
         tensor.reshape(batch * sequence, *tensor.shape[2:]).requires_grad_(True)
@@ -295,6 +308,9 @@ def test_gdn_thd_forward_final_state_and_backward(
 @requires_gdn
 def test_gdn_dense_layout(qkv_format, dtype):
     """Dense TE layouts and supported input dtypes match a PyTorch reference."""
+    if IS_HIP_EXTENSION:
+        pytest.skip("FlashTrain GDN does not support in-kernel Q/K L2 normalization")
+
     batch, sequence, heads, dim = 1, 128, 2, 64
     q, k, v, g, beta = _inputs(batch, sequence, heads, heads, dim, dim, dtype)
     with torch.no_grad():
@@ -379,6 +395,9 @@ def test_gdn_state_round_trip_matches_single_shot():
 )
 def test_gdn_thd_ragged_sequences(bounds):
     """Packed GDN handles unequal lengths and empty sequences."""
+    if IS_HIP_EXTENSION:
+        pytest.skip("FlashTrain GDN does not support packed THD inputs with cu_seqlens")
+
     total_tokens, heads, dim = bounds[-1], 2, 64
     q, k, v, g, beta = (
         tensor.squeeze(0) for tensor in _inputs(1, total_tokens, heads, heads, dim, dim)
