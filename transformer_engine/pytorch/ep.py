@@ -165,7 +165,7 @@ def ep_bootstrap(
         raise ValueError("ep_bootstrap: drop_on_overflow requires recv_capacity_per_rank")
     _check_nccl_runtime_version()
     if zero_copy:
-        if not tex.ep_zero_copy_supported():
+        if not IS_HIP_EXTENSION and not tex.ep_zero_copy_supported():
             raise RuntimeError(
                 "ep_bootstrap: zero_copy=True requires the Transformer Engine torch extension "
                 "built with NCCL symm-mem support (torch >= 2.11 with USE_NCCL)."
@@ -311,6 +311,10 @@ class EpBuffer:
     ) -> None:
         if not _BOOTSTRAPPED:
             raise RuntimeError("EpBuffer requires ep_bootstrap() to be called first.")
+        if IS_HIP_EXTENSION and (
+            dispatch_fwd_quant_recipe is not None or combine_bwd_quant_recipe is not None
+        ):
+            raise NotImplementedError("HIP EP does not support MXFP8 quantization")
         if device is None:
             device = torch.device("cuda", torch.cuda.current_device())
         alignment = int(alignment)
@@ -460,6 +464,21 @@ def _prepare_and_dispatch_op(
     recv_scale_inv: Optional[torch.Tensor] = None,
     tokens_scale_inv: Optional[torch.Tensor] = None,
 ) -> None:
+    if IS_HIP_EXTENSION:
+        ep_deepep.prepare_and_dispatch(
+            _HIP_EP_CONTEXT,
+            handle_mem,
+            topk_idx,
+            tokens,
+            topk_weights,
+            tokens_per_expert,
+            total_recv_tokens,
+            top_k,
+            alignment,
+            recv_tokens,
+            recv_topk_weights,
+        )
+        return
     tex.ep_prepare_and_dispatch(
         handle_mem,
         topk_idx,
@@ -654,21 +673,34 @@ def _ep_prepare_and_dispatch_fwd(
 
     recv_scale_inv = None
     if eager:
-        # The C++ op sizes and allocates the recv outputs from the host recv-count and returns
-        # them (called directly, not via torch.library: eager forbids graph capture).
-        outs = tex.ep_prepare_and_dispatch(
-            handle_mem,
-            topk_idx,
-            dispatch_tokens,
-            topk_weights,
-            tokens_per_expert,
-            total_recv_tokens,
-            top_k,
-            alignment,
-            tokens_scale_inv=tokens_scale_inv,
-        )
-        recv_tokens, recv_topk_weights = outs[0], outs[1]
-        recv_scale_inv = outs[2] if is_scaled else None
+        if IS_HIP_EXTENSION:
+            recv_tokens, recv_topk_weights = ep_deepep.prepare_and_dispatch(
+                _HIP_EP_CONTEXT,
+                handle_mem,
+                topk_idx,
+                dispatch_tokens,
+                topk_weights,
+                tokens_per_expert,
+                total_recv_tokens,
+                top_k,
+                alignment,
+            )
+        else:
+            # The C++ op sizes and allocates the recv outputs from the host recv-count and returns
+            # them (called directly, not via torch.library: eager forbids graph capture).
+            outs = tex.ep_prepare_and_dispatch(
+                handle_mem,
+                topk_idx,
+                dispatch_tokens,
+                topk_weights,
+                tokens_per_expert,
+                total_recv_tokens,
+                top_k,
+                alignment,
+                tokens_scale_inv=tokens_scale_inv,
+            )
+            recv_tokens, recv_topk_weights = outs[0], outs[1]
+            recv_scale_inv = outs[2] if is_scaled else None
     else:
         device = tokens_data.device
         zero_copy = buffer.zero_copy
@@ -749,9 +781,14 @@ def _ep_dispatch_bwd(
     )
     # Eager is not graph-capturable, so call the backend op directly and skip torch.library.
     if state.eager:
-        tex.ep_dispatch_bwd(
-            handle_mem, g_recv_tokens, g_recv_topk_weights, grad_tokens, grad_topk_weights
-        )
+        if IS_HIP_EXTENSION:
+            ep_deepep.dispatch_bwd(
+                _HIP_EP_CONTEXT, handle_mem, g_recv_tokens, g_recv_topk_weights, grad_tokens, grad_topk_weights,
+            )
+        else:
+            tex.ep_dispatch_bwd(
+                handle_mem, g_recv_tokens, g_recv_topk_weights, grad_tokens, grad_topk_weights
+            )
     else:
         torch.ops.transformer_engine_ep.dispatch_bwd(
             handle_mem,
@@ -853,7 +890,10 @@ def _ep_combine_fwd(
     device = expert_out.device
     result = torch.empty(num_local_tokens, buffer.hidden_dim, dtype=expert_out.dtype, device=device)
     if eager:
-        tex.ep_combine(handle_mem, expert_out, result)
+        if IS_HIP_EXTENSION:
+            ep_deepep.combine(_HIP_EP_CONTEXT, handle_mem, expert_out, result)
+        else:
+            tex.ep_combine(handle_mem, expert_out, result)
     else:
         torch.ops.transformer_engine_ep.combine(handle_mem, expert_out, result)
     state = _CombineState(
@@ -885,7 +925,10 @@ def _ep_combine_bwd(state: "_CombineState", g_result: torch.Tensor):
                 state.expert_out_shape, state.expert_out_dtype, state.device, state.zero_copy
             )
         if state.eager:
-            tex.ep_combine_bwd(handle_mem, g_result, grad_expert_out, None, None)
+            if IS_HIP_EXTENSION:
+                ep_deepep.combine_bwd(_HIP_EP_CONTEXT, handle_mem, g_result, grad_expert_out)
+            else:
+                tex.ep_combine_bwd(handle_mem, g_result, grad_expert_out, None, None)
         else:
             torch.ops.transformer_engine_ep.combine_bwd(handle_mem, g_result, grad_expert_out)
     else:
