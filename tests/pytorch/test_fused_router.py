@@ -6,6 +6,7 @@ from typing import Optional
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch.router import (
     QBHistogramMode,
@@ -485,7 +486,11 @@ def test_qb_topk_histogram(histogram_mode, topk, routing_output_mode):
         )
     else:
         torch.testing.assert_close(fused_routing_output, reference["routing_map"])
-    torch.testing.assert_close(fused_histogram, reference["histogram"])
+    if IS_HIP_EXTENSION:
+        # FP32 rounding can move one count across a bin boundary on HIP.
+        torch.testing.assert_close(fused_histogram, reference["histogram"], atol=1, rtol=0)
+    else:
+        torch.testing.assert_close(fused_histogram, reference["histogram"])
 
     grad = torch.randn_like(fused_probs)
     reference["probs"].backward(grad)
