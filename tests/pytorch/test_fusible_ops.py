@@ -2740,8 +2740,6 @@ class TestBasicOps:
             pytest.skip("Quantized group GEMM is only supported with BF16/FP16")
         if quantization == "nvfp4_4over6":
             pytest.skip("NVFP4 4over6 grouped quantization is not supported")
-        if IS_HIP_EXTENSION and quantization == "fp8_block_scaling":
-            pytest.skip("Grouped FP8 block-scaling GEMM is not supported on ROCm.")
 
         # Random data
         x_ref, x_test = make_reference_and_test_tensors(
@@ -4218,8 +4216,6 @@ class TestSequentialModules:
             pytest.skip("Quantized group GEMM is only supported with BF16/FP16")
         if activation == "scaled_srelu" and quantization == "nvfp4_rht" and bias:
             pytest.skip("NVFP4 RHT SReLU grouped MLP coverage is limited to no-bias")
-        if IS_HIP_EXTENSION and quantization == "fp8_block_scaling":
-            pytest.skip("Grouped FP8 block-scaling GEMM is not supported on ROCm.")
 
         # Random data
         x_ref, x_test = make_reference_and_test_tensors(
