@@ -513,7 +513,7 @@ def is_module_grouped_tensor_path_supported(
         return device_capability >= (10, 0) or cublaslt_version >= 130500
     if recipe.float8_block_scaling():
         # cuBLASLt 13.6 fixes Hopper grouped GEMM algo selection for block-scaled FP8.
-        return device_capability < (10, 0) and cublaslt_version >= 130600 and not IS_HIP_EXTENSION
+        return (device_capability < (10, 0) and cublaslt_version >= 130600) or IS_HIP_EXTENSION
     if recipe.mxfp8():
         return device_capability >= (10, 0)
     if recipe.nvfp4():
