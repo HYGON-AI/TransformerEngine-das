@@ -866,6 +866,9 @@ def get_attention_backend(
                 "head_dim <= 256, and no context parallelism)"
             )
             use_flash_attention_3 = False
+        if use_flash_attention_2 and IS_HIP_EXTENSION:
+            logger.debug("Disabling FlashAttention 2 as the HIP backend does not support softcap")
+            use_flash_attention_2 = False
         if use_flash_attention_2 and not FlashAttentionUtils.v2_6_0_plus:
             logger.debug("Disabling FlashAttention 2 for softcap (requires flash-attn >= 2.6.0)")
             use_flash_attention_2 = False

@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 from torch.fx.experimental.symbolic_shapes import guard_scalar
 from torch.nn.parameter import Parameter
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.common.recipe import (
     Format,
@@ -1588,11 +1589,20 @@ class DotProductAttention(TransformerEngineBaseModule):
         for policy in policies:
             if policy["sequence_ids"].numel() == 0:
                 continue
-            *_, available_backends = _get_thd_policy_attention_backend(
-                policy,
-                attention_params_kwargs,
-                True,
-            )
+            if IS_HIP_EXTENSION:
+                use_flash_attention, flash_attention_backend, *_, available_backends = (
+                    _get_thd_policy_attention_backend(policy, attention_params_kwargs, True)
+                )
+                if use_flash_attention and flash_attention_backend == FlashAttentionUtils.version:
+                    # HIP FA2 needs compact tokens to skip gaps between sequences.
+                    grouped_policies.append(policy)
+                    continue
+            else:
+                *_, available_backends = _get_thd_policy_attention_backend(
+                    policy,
+                    attention_params_kwargs,
+                    True,
+                )
             if any(available_backends):
                 padded_policies.append(policy)
             else:
@@ -1850,6 +1860,7 @@ class DotProductAttention(TransformerEngineBaseModule):
             thd_attention_policy_dispatch != "grouped"
             and len(nonempty_policies) == 1
             and nonempty_policies[0]["sequence_ids"].numel() == batch_size
+            and not (IS_HIP_EXTENSION and pad_between_seqs)
         ):
             policy = nonempty_policies[0]
             _get_thd_policy_attention_backend(
