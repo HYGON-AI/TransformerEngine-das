@@ -22,6 +22,7 @@
 #include <transformer_engine/transformer_engine.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
@@ -1628,16 +1629,30 @@ inline bool validate_rocm_grouped_fp8_types(transformer_engine::DType a_dtype,
                                             NVTEScalingMode a_scaling_mode,
                                             NVTEScalingMode b_scaling_mode) {
   using namespace transformer_engine;
-  NVTE_CHECK(!is_mxfp_scaling(a_scaling_mode) && !is_mxfp_scaling(b_scaling_mode),
-             "ROCm hipBLASLt grouped GEMM does not support MXFP8 scaling yet.");
   const bool a_is_fp8 = is_fp8_dtype(a_dtype);
   const bool b_is_fp8 = is_fp8_dtype(b_dtype);
+  const bool a_is_blockwise = is_fp8_block_scaling(a_scaling_mode);
+  const bool b_is_blockwise = is_fp8_block_scaling(b_scaling_mode);
+  NVTE_CHECK(a_is_blockwise == b_is_blockwise,
+             "ROCm hipBLASLt grouped GEMM requires A and B to both use FP8 block scaling or "
+             "both not.");
   NVTE_CHECK(a_is_fp8 == b_is_fp8,
              "ROCm hipBLASLt grouped GEMM requires A and B to both be FP8 or both be non-FP8.");
   if (a_is_fp8) {
-    NVTE_CHECK(a_scaling_mode == NVTE_DELAYED_TENSOR_SCALING &&
-                   b_scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
-               "ROCm hipBLASLt grouped GEMM supports only FP8 tensor scaling.");
+    if (a_is_blockwise) {
+      const bool supported_types =
+          (a_dtype == DType::kFloat8E4M3 &&
+           (b_dtype == DType::kFloat8E4M3 || b_dtype == DType::kFloat8E5M2)) ||
+          (a_dtype == DType::kFloat8E5M2 && b_dtype == DType::kFloat8E4M3);
+      NVTE_CHECK(supported_types,
+                 "ROCm hipBLASLt grouped GEMM supports FP8 E4M3 x E4M3, E4M3 x E5M2, "
+                 "and E5M2 x E4M3 for block scaling.");
+    } else {
+      NVTE_CHECK(!is_mxfp_scaling(a_scaling_mode) && !is_mxfp_scaling(b_scaling_mode) &&
+                     a_scaling_mode == NVTE_DELAYED_TENSOR_SCALING &&
+                     b_scaling_mode == NVTE_DELAYED_TENSOR_SCALING,
+                 "ROCm hipBLASLt grouped GEMM supports FP8 tensor scaling or FP8 block scaling.");
+    }
   }
   return a_is_fp8;
 }
@@ -1646,18 +1661,21 @@ inline const float *get_rocm_grouped_scale_inv(
     const transformer_engine::GroupedTensor *tensor,
     const GroupedOperandSelection &selection, size_t groups, const char *name) {
   using namespace transformer_engine;
-  NVTE_CHECK(selection.scale_inv != nullptr,
-             "ROCm hipBLASLt grouped GEMM requires ", name, " scale_inv for FP8.");
-  const SimpleTensor *scale_inv = nullptr;
-  if (selection.scale_inv == tensor->scale_inv.dptr) {
-    scale_inv = &tensor->scale_inv;
-  } else if (selection.scale_inv == tensor->columnwise_scale_inv.dptr) {
-    scale_inv = &tensor->columnwise_scale_inv;
+  if (selection.scale_inv != nullptr) {
+    const SimpleTensor *scale_inv = nullptr;
+    if (selection.scale_inv == tensor->scale_inv.dptr) {
+      scale_inv = &tensor->scale_inv;
+    } else if (selection.scale_inv == tensor->columnwise_scale_inv.dptr) {
+      scale_inv = &tensor->columnwise_scale_inv;
+    }
+    const bool blockwise = transformer_engine::is_fp8_block_scaling(selection.scaling_mode);
+    NVTE_CHECK(scale_inv != nullptr && scale_inv->dtype == DType::kFloat32 &&
+                   scale_inv->shape.size() == 1 &&
+                   (blockwise ? scale_inv->numel() >= groups : scale_inv->numel() == groups),
+               "ROCm hipBLASLt grouped GEMM requires ",
+               blockwise ? "a contiguous FP32 blockwise " : "one FP32 ", name,
+               " scale_inv per group in the selected layout.");
   }
-  NVTE_CHECK(scale_inv != nullptr && scale_inv->dtype == DType::kFloat32 &&
-                 scale_inv->numel() == groups,
-             "ROCm hipBLASLt grouped GEMM requires one FP32 ", name,
-             " scale_inv per group in the selected layout.");
   return static_cast<const float *>(selection.scale_inv);
 }
 
@@ -1683,15 +1701,39 @@ __device__ __forceinline__ int64_t grouped_last_dim(const TensorShapeInfo &shape
   return shape.last_dims ? shape.last_dims[id] : shape.uniform_last;
 }
 
+__device__ __forceinline__ int64_t grouped_block_scale_inv_offset(
+    const TensorShapeInfo &shape, size_t id, bool rowwise, NVTEScalingMode scaling_mode) {
+  int64_t offset = 0;
+  const int64_t groups_to_sum = (shape.first_dims != nullptr || shape.last_dims != nullptr) ? id : 0;
+  for (int64_t i = 0; i < groups_to_sum; ++i) {
+    const int64_t first = grouped_first_dim(shape, static_cast<size_t>(i));
+    const int64_t last = grouped_last_dim(shape, static_cast<size_t>(i));
+    offset += scaling_mode == NVTE_BLOCK_SCALING_1D
+                  ? padded_block_1d_scale_inv_floats(first, last, rowwise)
+                  : padded_block_2d_scale_inv_floats(first, last, rowwise);
+  }
+  if (shape.first_dims == nullptr && shape.last_dims == nullptr) {
+    offset = static_cast<int64_t>(id) *
+             (scaling_mode == NVTE_BLOCK_SCALING_1D
+                  ? padded_block_1d_scale_inv_floats(shape.uniform_first, shape.uniform_last,
+                                                     rowwise)
+                  : padded_block_2d_scale_inv_floats(shape.uniform_first, shape.uniform_last,
+                                                     rowwise));
+  }
+  return offset;
+}
+
 // Storage mode is explicit: an empty contiguous allocation may have a null base.
-// TensorShapeInfo describes the selected physical storage, including column-wise A/B.
+// TensorShapeInfo describes logical dimensions; selected transposed storage is applied below.
 __global__ void build_user_args(
     size_t num_tensors, hipblaslt_ext::UserArguments *args, TensorShapeInfo a_shape,
     TensorShapeInfo b_shape, TensorShapeInfo c_shape, TensorShapeInfo d_shape,
     const char *a_base, const char *b_base, const char *c_base, char *d_base,
     const float *alpha, const float *beta, const float *a_scale_inv,
     const float *b_scale_inv, bool transa, bool transb,
-    bool a_is_discrete, bool c_is_discrete, bool d_is_discrete,
+    bool a_is_discrete, bool c_is_discrete, bool d_is_discrete, bool a_storage_transposed,
+    bool b_storage_transposed, bool a_rowwise, bool b_rowwise, NVTEScalingMode a_scaling_mode,
+    NVTEScalingMode b_scaling_mode,
     size_t a_size, size_t b_size, size_t c_size, size_t d_size,
     MultiTensorGroupGemmInputArgs a_multi_tensor_args,
     MultiTensorGroupGemmOutputArgs c_multi_tensor_args,
@@ -1699,10 +1741,20 @@ __global__ void build_user_args(
   const size_t id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= num_tensors) return;
 
-  const int64_t a_first = a_is_discrete ? a_multi_tensor_args.cols[id] : grouped_first_dim(a_shape, id);
-  const int64_t a_last = a_is_discrete ? a_multi_tensor_args.rows[id] : grouped_last_dim(a_shape, id);
-  const int64_t b_first = grouped_first_dim(b_shape, id);
-  const int64_t b_last = grouped_last_dim(b_shape, id);
+  int64_t a_first = a_is_discrete ? a_multi_tensor_args.cols[id] : grouped_first_dim(a_shape, id);
+  int64_t a_last = a_is_discrete ? a_multi_tensor_args.rows[id] : grouped_last_dim(a_shape, id);
+  int64_t b_first = grouped_first_dim(b_shape, id);
+  int64_t b_last = grouped_last_dim(b_shape, id);
+  if (!a_is_discrete && a_storage_transposed) {
+    const int64_t tmp = a_first;
+    a_first = a_last;
+    a_last = tmp;
+  }
+  if (b_storage_transposed) {
+    const int64_t tmp = b_first;
+    b_first = b_last;
+    b_last = tmp;
+  }
   const int64_t c_first = c_is_discrete ? c_multi_tensor_args.cols[id] : grouped_first_dim(c_shape, id);
   const int64_t c_last = c_is_discrete ? c_multi_tensor_args.rows[id] : grouped_last_dim(c_shape, id);
   const int64_t d_first = d_is_discrete ? d_multi_tensor_args.cols[id] : grouped_first_dim(d_shape, id);
@@ -1745,10 +1797,26 @@ __global__ void build_user_args(
   args[id].strideD1 = static_cast<uint32_t>(d_last);
   args[id].strideD2 = static_cast<uint32_t>(d_first * d_last);
   if (b_scale_inv != nullptr) {
-    args[id].scaleA = a_is_discrete ? a_multi_tensor_args.scale_inv_ptrs[id]
-                                 : (a_scale_inv == nullptr ? nullptr
-                                                          : const_cast<float *>(a_scale_inv + id));
-    args[id].scaleB = const_cast<float *>(b_scale_inv + id);
+    if (a_is_discrete && a_multi_tensor_args.scale_inv_ptrs[id] != nullptr) {
+      args[id].scaleA = a_multi_tensor_args.scale_inv_ptrs[id];
+    } else if (a_scale_inv != nullptr &&
+               (a_scaling_mode == NVTE_BLOCK_SCALING_1D ||
+                a_scaling_mode == NVTE_BLOCK_SCALING_2D)) {
+      const int64_t offset =
+          grouped_block_scale_inv_offset(a_shape, id, a_rowwise, a_scaling_mode);
+      args[id].scaleA = const_cast<float *>(a_scale_inv + offset);
+    } else {
+      args[id].scaleA = a_scale_inv == nullptr ? nullptr
+                                               : const_cast<float *>(a_scale_inv + id);
+    }
+    if (b_scaling_mode == NVTE_BLOCK_SCALING_1D ||
+        b_scaling_mode == NVTE_BLOCK_SCALING_2D) {
+      const int64_t offset =
+          grouped_block_scale_inv_offset(b_shape, id, b_rowwise, b_scaling_mode);
+      args[id].scaleB = const_cast<float *>(b_scale_inv + offset);
+    } else {
+      args[id].scaleB = const_cast<float *>(b_scale_inv + id);
+    }
   }
 
   union FloatBits {
@@ -1768,6 +1836,10 @@ struct RocmGroupedGemmProblem {
   bool a_is_discrete = false;
   bool c_is_discrete = false;
   bool d_is_discrete = false;
+  bool a_storage_transposed = false;
+  bool b_storage_transposed = false;
+  bool a_rowwise = true;
+  bool b_rowwise = true;
   bool varying_k = false;
   int64_t total_tokens = 0;
   int64_t heuristic_m = 1;
@@ -1790,6 +1862,8 @@ struct RocmGroupedGemmProblem {
   transformer_engine::DType b_dtype = transformer_engine::DType::kNumTypes;
   transformer_engine::DType c_dtype = transformer_engine::DType::kNumTypes;
   transformer_engine::DType d_dtype = transformer_engine::DType::kNumTypes;
+  NVTEScalingMode a_scaling_mode = NVTE_DELAYED_TENSOR_SCALING;
+  NVTEScalingMode b_scaling_mode = NVTE_DELAYED_TENSOR_SCALING;
 
   MultiTensorGroupGemmInputArgs a_multi_tensor_args{};
   MultiTensorGroupGemmOutputArgs c_multi_tensor_args{};
@@ -1850,7 +1924,19 @@ inline void execute_rocm_grouped_gemm(
       HIPBLAS_COMPUTE_32F);
 
   // setProblem reserves the total token extent; UserArguments supplies each group's actual size.
-  // Empty packed buffers have null pointers, so every reserved group must also be empty.
+  const bool blockwise = is_fp8_block_scaling(problem.a_scaling_mode);
+  const float *a_scale_inv = problem.a_scale_inv;
+  const float *b_scale_inv = problem.b_scale_inv;
+  const float *dummy_scale_inv = nullptr;
+  if (blockwise && problem.total_tokens == 0 && a_scale_inv == nullptr &&
+      b_scale_inv == nullptr) {
+    // hipBLASLt's grouped blockwise heuristic and kernel require non-null scale pointers.
+    // Zero-work inputs have no real scales, so use a valid FP32 device pointer as a harmless
+    // placeholder. Zero-token GEMMs do not consume A/B values, so this scale value is unused.
+    dummy_scale_inv = static_cast<const float *>(alpha_tensor->data.dptr);
+    a_scale_inv = dummy_scale_inv;
+    b_scale_inv = dummy_scale_inv;
+  }
   const int64_t token_hint = problem.total_tokens == 0 ? 0 : 1;
   std::vector<int64_t> m_vec(problem.groups, problem.heuristic_m);
   std::vector<int64_t> n_vec(problem.groups, problem.varying_k ? problem.heuristic_n : token_hint);
@@ -1879,14 +1965,28 @@ inline void execute_rocm_grouped_gemm(
     inputs[i].setAlpha(&alpha_host[i]);
     inputs[i].setBeta(&beta_host[i]);
     if (use_fp8) {
-      const void *a_scale_inv = problem.a_is_discrete
-                                    ? problem.a_multi_tensor_args.scale_inv_ptrs[i]
-                                    : static_cast<const void *>(problem.a_scale_inv);
-      const void *b_scale_inv = problem.b_scale_inv;
-      epilogues[i].setScalingAType(HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
-      epilogues[i].setScalingBType(HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
-      inputs[i].setScaleA(a_scale_inv);
-      inputs[i].setScaleB(b_scale_inv);
+      const void *a_scale_inv_ptr = problem.a_is_discrete
+                                        ? problem.a_multi_tensor_args.scale_inv_ptrs[i]
+                                        : static_cast<const void *>(a_scale_inv);
+      const void *b_scale_inv_ptr = b_scale_inv;
+      if (dummy_scale_inv != nullptr) {
+        if (a_scale_inv_ptr == nullptr) a_scale_inv_ptr = dummy_scale_inv;
+        if (b_scale_inv_ptr == nullptr) b_scale_inv_ptr = dummy_scale_inv;
+      }
+      const hipblasLtMatmulMatrixScale_t scale_mode_a =
+          blockwise ? (problem.a_scaling_mode == NVTE_BLOCK_SCALING_1D
+                           ? HIPBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F
+                           : HIPBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F)
+                    : HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
+      const hipblasLtMatmulMatrixScale_t scale_mode_b =
+          blockwise ? (problem.b_scaling_mode == NVTE_BLOCK_SCALING_1D
+                           ? HIPBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F
+                           : HIPBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F)
+                    : HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
+      epilogues[i].setScalingAType(scale_mode_a);
+      epilogues[i].setScalingBType(scale_mode_b);
+      inputs[i].setScaleA(a_scale_inv_ptr);
+      inputs[i].setScaleB(b_scale_inv_ptr);
     }
   }
   NVTE_CHECK_HIPBLASLT(
@@ -1909,9 +2009,11 @@ inline void execute_rocm_grouped_gemm(
       device_args, problem.a_shape, problem.b_shape, problem.c_shape,
       problem.d_shape, problem.a_base, problem.b_base, problem.c_base, problem.d_base,
       static_cast<const float *>(alpha_tensor->data.dptr),
-      static_cast<const float *>(beta_tensor->data.dptr), problem.a_scale_inv,
-      problem.b_scale_inv, problem.transa, problem.transb,
+      static_cast<const float *>(beta_tensor->data.dptr), a_scale_inv,
+      b_scale_inv, problem.transa, problem.transb,
       problem.a_is_discrete, problem.c_is_discrete, problem.d_is_discrete,
+      problem.a_storage_transposed, problem.b_storage_transposed, problem.a_rowwise,
+      problem.b_rowwise, problem.a_scaling_mode, problem.b_scaling_mode,
       typeToSize(problem.a_dtype), typeToSize(problem.b_dtype),
       typeToSize(problem.c_dtype), typeToSize(problem.d_dtype), problem.a_multi_tensor_args,
       problem.c_multi_tensor_args, problem.d_multi_tensor_args);
@@ -1988,6 +2090,12 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
   problem.b_dtype = B_sel.dtype;
   problem.c_dtype = inputC->dtype();
   problem.d_dtype = outputD->dtype();
+  problem.a_storage_transposed = A_sel.storage_transposed;
+  problem.b_storage_transposed = B_sel.storage_transposed;
+  problem.a_rowwise = A_sel.rowwise;
+  problem.b_rowwise = B_sel.rowwise;
+  problem.a_scaling_mode = A_sel.scaling_mode;
+  problem.b_scaling_mode = B_sel.scaling_mode;
   if (use_fp8) {
     problem.a_scale_inv = get_rocm_grouped_scale_inv(inputA, A_sel, num_tensors, "A");
     problem.b_scale_inv = get_rocm_grouped_scale_inv(inputB, B_sel, num_tensors, "B");
@@ -2105,10 +2213,11 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
   const auto B_sel = select_grouped_operand(inputB, static_cast<bool>(transb), /*is_A=*/false);
   const DType a_rep_dtype = A_list_info.all_row ? A_list_info.row_dtype : A_list_info.col_dtype;
   const bool a_is_fp8 = is_fp8_dtype(a_rep_dtype);
+  const bool fp8_block = is_fp8_block_scaling(A_list_info.scaling_mode);
   const auto choice = choose_grouped_operand_storage(
       static_cast<bool>(transa), /*is_A=*/true, /*mxfp8=*/false, a_is_fp8,
-      /*nvfp4=*/false, /*fp8_block=*/is_fp8_block_scaling(A_list_info.scaling_mode),
-      /*non_tn_fp8_ok=*/true, A_list_info.all_row, A_list_info.all_col, "A");
+      /*nvfp4=*/false, fp8_block,
+      /*non_tn_fp8_ok=*/!fp8_block, A_list_info.all_row, A_list_info.all_col, "A");
   const DType a_dtype = choice.use_rowwise ? A_list_info.row_dtype : A_list_info.col_dtype;
   NVTE_CHECK(a_dtype == DType::kBFloat16 || a_dtype == DType::kFloat16 ||
                  is_fp8_dtype(a_dtype),
@@ -2117,7 +2226,7 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
                                 {inputC_raw, outputD});
   const bool use_fp8 = validate_rocm_grouped_fp8_types(
       a_dtype, B_sel.dtype, A_list_info.scaling_mode, B_sel.scaling_mode);
-  if (use_fp8) {
+  if (use_fp8 && !fp8_block) {
     for (size_t i = 0; i < num_tensors; ++i) {
       const Tensor *a_tensor = convertNVTETensorCheck(A_list[i]);
       const SimpleTensor &scale_inv =
@@ -2156,6 +2265,12 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
   problem.b_dtype = B_sel.dtype;
   problem.c_dtype = inputC->dtype();
   problem.d_dtype = outputD->dtype();
+  problem.a_storage_transposed = choice.storage_transposed;
+  problem.b_storage_transposed = B_sel.storage_transposed;
+  problem.a_rowwise = choice.use_rowwise;
+  problem.b_rowwise = B_sel.rowwise;
+  problem.a_scaling_mode = A_list_info.scaling_mode;
+  problem.b_scaling_mode = B_sel.scaling_mode;
   problem.a_multi_tensor_args = a_multi_tensor_args;
   if (use_fp8) {
     problem.b_scale_inv = get_rocm_grouped_scale_inv(inputB, B_sel, num_tensors, "B");
@@ -2379,6 +2494,12 @@ void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
   problem.b_dtype = B_sel.dtype;
   problem.c_dtype = d_dtype;
   problem.d_dtype = d_dtype;
+  problem.a_storage_transposed = A_sel.storage_transposed;
+  problem.b_storage_transposed = B_sel.storage_transposed;
+  problem.a_rowwise = A_sel.rowwise;
+  problem.b_rowwise = B_sel.rowwise;
+  problem.a_scaling_mode = A_sel.scaling_mode;
+  problem.b_scaling_mode = B_sel.scaling_mode;
   if (use_fp8) {
     problem.a_scale_inv = get_rocm_grouped_scale_inv(inputA, A_sel, num_tensors, "A");
     problem.b_scale_inv = get_rocm_grouped_scale_inv(inputB, B_sel, num_tensors, "B");
