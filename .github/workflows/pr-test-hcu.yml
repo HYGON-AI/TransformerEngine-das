@@ -1,4 +1,18 @@
 name: PR Test (HCU)
+run-name: >-
+    ${{
+        github.event_name == 'pull_request_target' &&
+        format(
+            '{0} · PR #{1} → {2}',
+            github.event.label.name == 'ok-to-test' && 'HCU 冒烟' || 'HCU PR 标签事件',
+            github.event.pull_request.number,
+            github.event.pull_request.base.ref
+        ) ||
+        github.event_name == 'schedule' && format('HCU 定时全量 · {0}', github.ref_name) ||
+        github.event_name == 'workflow_dispatch' && inputs['pr-number'] != '' &&
+        format('HCU 手动全量 · PR #{0} → {1}', inputs['pr-number'], github.ref_name) ||
+        format('HCU 手动全量 · {0}', github.ref_name)
+    }}
 
 on:
     # Run the workflow file from the base branch so PRs (including forks) cannot alter the CI definition.
@@ -55,6 +69,23 @@ jobs:
         container:
             image: ${{ inputs.image || vars.IMAGE }}
         steps:
+            - name: Add run information to summary
+              shell: bash
+              env:
+                PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
+                TARGET_BRANCH: ${{ github.event.pull_request.base.ref || github.ref_name }}
+                TEST_SCOPE: ${{ github.event_name == 'pull_request_target' && 'Build + L0 单卡冒烟' || 'Build + L0 单卡全量 + L1 八卡全量' }}
+              run: |
+                {
+                    printf '### 运行信息\n\n'
+                    if [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+                        printf -- '- 被测 PR：[PR #%s](%s/%s/pull/%s)\n' \
+                            "$PR_NUMBER" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PR_NUMBER"
+                    fi
+                    printf -- '- 目标分支：%s\n- 请求的 Torch 版本：%s\n- 测试范围：%s\n' \
+                        "$TARGET_BRANCH" "$TORCH_VERSION" "$TEST_SCOPE"
+                } >> "$GITHUB_STEP_SUMMARY"
+
             # PR runs test against the latest base branch; manual runs use the branch picked in the UI.
             - name: Checkout base branch
               uses: actions/checkout@v4
