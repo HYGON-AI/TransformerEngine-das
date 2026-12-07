@@ -28,9 +28,9 @@ on:
                 required: false
                 default: ''
             torch-version:
-                description: 'Torch version to test'
+                description: 'Torch version to test (leave empty to use the branch default)'
                 required: false
-                default: '2.13.0'
+                default: ''
             image:
                 description: 'build docker image'
                 required: false
@@ -53,7 +53,11 @@ env:
   DEVPI_URL: ${{ vars.DEVPI_URL }}
   # PR runs have no inputs, so fall back to the defaults.
   DTK_PKG: ${{ inputs.dtk-pkg || '/ArchivedFile/dtk-pkg/dtk26.10/DTK-26.10-Rocky8.6-x86_64.tar.gz' }}
-  TORCH_VERSION: ${{ inputs.torch-version || '2.13.0' }}
+  # Use the PR target branch for smoke tests and the selected ref for other runs.
+  TORCH_VERSION: >-
+    ${{ inputs.torch-version ||
+        (github.base_ref || github.ref_name) == 'release_v2.20' && '2.14.1' ||
+        '2.13.0' }}
   HCU_DTK_VERSION: '2610'
 
 jobs:
