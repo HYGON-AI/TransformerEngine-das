@@ -1,0 +1,45 @@
+name: HCU Full Test Prototype
+
+on:
+    workflow_dispatch:
+        inputs:
+            pr-number:
+                description: 'Test PR number for this CPU fixture'
+                required: true
+                type: number
+            generation:
+                description: 'Fixture generation to distinguish two completed runs'
+                type: choice
+                options: ['1', '2']
+                default: '1'
+
+permissions:
+    contents: read
+
+jobs:
+    full_fixture:
+        name: Produce a reusable full-test result
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+              with:
+                  python-version: '3.11'
+            - name: Build fixture wheel and collect L0 and L1 failures
+              env:
+                  PR_NUMBER: ${{ inputs.pr-number }}
+                  GENERATION: ${{ inputs.generation }}
+              run: |
+                  python -m pip install pytest==8.2.1
+                  python .github/scripts/hcu_failure_fixture.py --pr "$PR_NUMBER" --generation "$GENERATION"
+            - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+              with:
+                  name: hcu-full-pr-${{ inputs.pr-number }}
+                  path: full-artifact/
+                  if-no-files-found: error
+                  retention-days: 7
+            - name: Record the expected failing full test result
+              run: exit 1
