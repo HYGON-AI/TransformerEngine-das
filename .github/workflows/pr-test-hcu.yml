@@ -5,7 +5,7 @@ on:
     pull_request_target:
         branches:
          - main
-         - release/*
+         - 'release_v*'
         types: [ labeled ]
     workflow_dispatch:
         inputs:
