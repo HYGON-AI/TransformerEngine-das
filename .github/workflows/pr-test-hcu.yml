@@ -54,6 +54,7 @@ env:
   # PR runs have no inputs, so fall back to the defaults.
   DTK_PKG: ${{ inputs.dtk-pkg || '/ArchivedFile/dtk-pkg/dtk26.10/DTK-26.10-Rocky8.6-x86_64.tar.gz' }}
   TORCH_VERSION: ${{ inputs.torch-version || '2.13.0' }}
+  HCU_DTK_VERSION: '2610'
 
 jobs:
     run_information:
@@ -76,8 +77,8 @@ jobs:
                         printf -- '- Pull request: [PR #%s](%s/%s/pull/%s)\n' \
                             "$PR_NUMBER" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PR_NUMBER"
                     fi
-                    printf -- '- Target branch: %s\n- Requested PyTorch version: %s\n- Test scope: %s\n' \
-                        "$TARGET_BRANCH" "$TORCH_VERSION" "$TEST_SCOPE"
+                    printf -- '- Target branch: %s\n- Requested PyTorch version: %s\n- Configured DTK version: dtk%s\n- Test scope: %s\n' \
+                        "$TARGET_BRANCH" "$TORCH_VERSION" "$HCU_DTK_VERSION" "$TEST_SCOPE"
                 } >> "$GITHUB_STEP_SUMMARY"
 
     build:
@@ -193,7 +194,7 @@ jobs:
                 new_whl=$(ls -t|head -n 1)
                 mkdir -p repair
                 LOCAL_VER="$(git rev-parse --short=6 HEAD)"
-                CIUpload REPAIR --dtk_version 2610 --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} --outputdir repair -f ${new_whl}
+                CIUpload REPAIR --dtk_version "$HCU_DTK_VERSION" --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} --outputdir repair -f ${new_whl}
                 pip install --force-reinstall --no-deps repair/*.whl
 
             # repair 产物在 dist/repair (repair 步骤先 `cd dist`)。这里不再回退到原始
