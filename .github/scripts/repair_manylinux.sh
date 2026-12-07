@@ -57,7 +57,6 @@ auditwheel repair --plat "${PLATFORM}" --strip \
     --exclude 'libroctx64.so*' \
     --exclude 'libhipprof_tracer.so*' \
     --exclude 'libhipprof_utils.so*' \
-    --exclude 'lib*solverMp.so*' \
   -w ${WORK_SPACE}/dist/ \
   ${WORK_SPACE}/dist/*.whl
 cd ${WORK_SPACE}/dist/
