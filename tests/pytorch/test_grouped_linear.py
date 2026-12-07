@@ -1335,9 +1335,6 @@ def test_grouped_gemm_grouped_tensor_zero_work(layout, accumulate, quant_type) -
     if not is_bf16_available():
         pytest.skip("bfloat16 is required for grouped GEMM test.")
 
-    if quant_type == "fp8_block_scaling" and not fp8_block_scaling_available:
-        pytest.skip("FP8 block scaling is unavailable.")
-
     z = 4
     k, n = 256, 256
     dtype = torch.bfloat16
