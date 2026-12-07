@@ -22,7 +22,6 @@
 #include <transformer_engine/transformer_engine.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
