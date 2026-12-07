@@ -1,0 +1,35 @@
+name: HCU Summary Preview
+run-name: HCU Summary Preview · ${{ github.ref_name }}
+
+on:
+    push:
+        branches: [ci/hcu-run-title]
+        paths: [.github/workflows/hcu-summary-preview.yml]
+
+permissions: {}
+
+jobs:
+    summary:
+        name: Summary Preview
+        if: github.repository == 'tangao11/TransformerEngine-das-fork'
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            - name: Add run information to summary
+              shell: bash
+              env:
+                PR_NUMBER: ''
+                TARGET_BRANCH: ${{ github.ref_name }}
+                TORCH_VERSION: '2.13.0'
+                TEST_SCOPE: Build + L0 single-GPU full suite + L1 8-GPU full suite
+              run: |
+                {
+                    printf '### Run information\n\n'
+                    if [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+                        printf -- '- Pull request: [PR #%s](%s/%s/pull/%s)\n' \
+                            "$PR_NUMBER" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PR_NUMBER"
+                    fi
+                    printf -- '- Target branch: %s\n- Requested PyTorch version: %s\n- Test scope: %s\n' \
+                        "$TARGET_BRANCH" "$TORCH_VERSION" "$TEST_SCOPE"
+                } >> "$GITHUB_STEP_SUMMARY"
+                cat "$GITHUB_STEP_SUMMARY"
