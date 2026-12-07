@@ -56,18 +56,12 @@ env:
   TORCH_VERSION: ${{ inputs.torch-version || '2.13.0' }}
 
 jobs:
-    build:
-        name: Build
+    run_information:
+        name: Run information
         if: github.event_name != 'pull_request_target' || github.event.label.name == 'ok-to-test'
-        # 测试 job 按这里记录的版本安装 aicc / BLAS, 保证两个 job 环境完全一致
-        outputs:
-            aicc_version: ${{ steps.pin.outputs.aicc_version }}
-            blas_file: ${{ steps.pin.outputs.blas_file }}
-            wheel_dir: ${{ steps.stage.outputs.wheel_dir }}
-        runs-on: hygon-build
-        timeout-minutes: 720
-        container:
-            image: ${{ inputs.image || vars.IMAGE }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions: {}
         steps:
             - name: Add run information to summary
               shell: bash
@@ -86,6 +80,19 @@ jobs:
                         "$TARGET_BRANCH" "$TORCH_VERSION" "$TEST_SCOPE"
                 } >> "$GITHUB_STEP_SUMMARY"
 
+    build:
+        name: Build
+        if: github.event_name != 'pull_request_target' || github.event.label.name == 'ok-to-test'
+        # 测试 job 按这里记录的版本安装 aicc / BLAS, 保证两个 job 环境完全一致
+        outputs:
+            aicc_version: ${{ steps.pin.outputs.aicc_version }}
+            blas_file: ${{ steps.pin.outputs.blas_file }}
+            wheel_dir: ${{ steps.stage.outputs.wheel_dir }}
+        runs-on: hygon-build
+        timeout-minutes: 720
+        container:
+            image: ${{ inputs.image || vars.IMAGE }}
+        steps:
             # PR runs test against the latest base branch; manual runs use the branch picked in the UI.
             - name: Checkout base branch
               uses: actions/checkout@v4
