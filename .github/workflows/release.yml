@@ -12,7 +12,7 @@ name: Release (HCU)
 on:
     push:
         branches:
-         - main
+         - 'release_v*'
     workflow_dispatch:
         inputs:
             release-version:
@@ -20,9 +20,9 @@ on:
                 required: false
                 default: ''
             torch-version:
-                description: 'Torch versions to build, comma separated (e.g. 2.13.0,2.12.0)'
+                description: 'Torch versions, comma separated (leave empty to use release defaults)'
                 required: false
-                default: '2.13.0'
+                default: ''
             image:
                 description: 'build docker image'
                 required: false
@@ -53,9 +53,17 @@ jobs:
               id: matrix
               shell: bash
               env:
-                  # 手动触发时没有输入则回退到默认版本
-                  TORCH_VERSIONS: ${{ inputs.torch-version || '2.11.0,2.13.0' }}
+                  # 手动输入优先，留空时按实际构建的 release 分支/tag 选择默认版本
+                  TORCH_VERSIONS: ${{ inputs.torch-version }}
+                  RELEASE_REF: ${{ github.event.release.tag_name || inputs.release-version || github.ref }}
               run: |
+                  if [ -z "${TORCH_VERSIONS}" ]; then
+                      case "${RELEASE_REF##*/}" in
+                          release_v2.20|release_v2.20.*|v2.20|v2.20.*|2.20|2.20.*)
+                              TORCH_VERSIONS="2.14.0" ;;
+                          *) TORCH_VERSIONS="2.13.0" ;;
+                      esac
+                  fi
                   versions=$(printf '%s' "${TORCH_VERSIONS}" | tr ',' '\n' \
                       | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d')
                   if [ -z "${versions}" ]; then
