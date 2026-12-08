@@ -1,4 +1,18 @@
 name: PR Test (HCU)
+run-name: >-
+    ${{
+        github.event_name == 'pull_request_target' &&
+        format(
+            '{0} · PR #{1} → {2}',
+            github.event.label.name == 'ok-to-test' && 'HCU Smoke Test' || 'HCU PR Label Event',
+            github.event.pull_request.number,
+            github.event.pull_request.base.ref
+        ) ||
+        github.event_name == 'schedule' && format('HCU Scheduled Full Test · {0}', github.ref_name) ||
+        github.event_name == 'workflow_dispatch' && inputs['pr-number'] != '' &&
+        format('HCU Manual Full Test · PR #{0} → {1}', inputs['pr-number'], github.ref_name) ||
+        format('HCU Manual Full Test · {0}', github.ref_name)
+    }}
 
 on:
     # Run the workflow file from the base branch so PRs (including forks) cannot alter the CI definition.
@@ -40,8 +54,33 @@ env:
   # PR runs have no inputs, so fall back to the defaults.
   DTK_PKG: ${{ inputs.dtk-pkg || '/ArchivedFile/dtk-pkg/dtk26.10/DTK-26.10-Rocky8.6-x86_64.tar.gz' }}
   TORCH_VERSION: ${{ inputs.torch-version || '2.13.0' }}
+  HCU_DTK_VERSION: '2610'
 
 jobs:
+    run_information:
+        name: Run information
+        if: github.event_name != 'pull_request_target' || github.event.label.name == 'ok-to-test'
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions: {}
+        steps:
+            - name: Add run information to summary
+              shell: bash
+              env:
+                PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
+                TARGET_BRANCH: ${{ github.event.pull_request.base.ref || github.ref_name }}
+                TEST_SCOPE: ${{ github.event_name == 'pull_request_target' && 'Build + L0 single-GPU smoke test' || 'Build + L0 single-GPU full suite + L1 8-GPU full suite' }}
+              run: |
+                {
+                    printf '### Run information\n\n'
+                    if [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+                        printf -- '- Pull request: [PR #%s](%s/%s/pull/%s)\n' \
+                            "$PR_NUMBER" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PR_NUMBER"
+                    fi
+                    printf -- '- Target branch: %s\n- Requested PyTorch version: %s\n- Configured DTK version: dtk%s\n- Test scope: %s\n' \
+                        "$TARGET_BRANCH" "$TORCH_VERSION" "$HCU_DTK_VERSION" "$TEST_SCOPE"
+                } >> "$GITHUB_STEP_SUMMARY"
+
     build:
         name: Build
         if: github.event_name != 'pull_request_target' || github.event.label.name == 'ok-to-test'
@@ -155,7 +194,7 @@ jobs:
                 new_whl=$(ls -t|head -n 1)
                 mkdir -p repair
                 LOCAL_VER="$(git rev-parse --short=6 HEAD)"
-                CIUpload REPAIR --dtk_version 2610 --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} --outputdir repair -f ${new_whl}
+                CIUpload REPAIR --dtk_version "$HCU_DTK_VERSION" --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} --outputdir repair -f ${new_whl}
                 pip install --force-reinstall --no-deps repair/*.whl
 
             # repair 产物在 dist/repair (repair 步骤先 `cd dist`)。这里不再回退到原始
