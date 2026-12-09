@@ -45,7 +45,6 @@ from transformer_engine.pytorch.quantization import (
     get_align_size_for_quantization,
 )
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
-from transformer_engine.pytorch.utils import is_gfx936
 import transformer_engine_torch as tex
 from utils import (
     ModelConfig,
@@ -60,12 +59,6 @@ fp8_available, reason_for_no_fp8 = te.is_fp8_available(return_reason=True)
 fp8_block_scaling_available, _ = te.is_fp8_block_scaling_available(return_reason=True)
 mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
 nvfp4_available, reason_for_no_nvfp4 = te.is_nvfp4_available(return_reason=True)
-
-# Low-level grouped GEMM tests can bypass autocast's FP8 capability checks.
-_SKIP_FP8_GEMM_ON_GFX936 = pytest.mark.skipif(
-    is_gfx936(),
-    reason="FP8 GEMM (including MXFP8 and block scaling) is not supported on gfx936.",
-)
 
 seed = 1234
 reset_rng_states()
@@ -1318,13 +1311,7 @@ def test_grouped_gemm_grouped_tensor_zero_work_bias(use_bias_scale) -> None:
 @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
 @pytest.mark.parametrize("accumulate", [False, True])
 @pytest.mark.parametrize(
-    "quant_type",
-    [
-        "bf16",
-        pytest.param("fp8_current_scaling", marks=_SKIP_FP8_GEMM_ON_GFX936),
-        pytest.param("mxfp8", marks=_SKIP_FP8_GEMM_ON_GFX936),
-        pytest.param("fp8_block_scaling", marks=_SKIP_FP8_GEMM_ON_GFX936),
-    ],
+    "quant_type", ["bf16", "fp8_current_scaling", "mxfp8", "fp8_block_scaling"]
 )
 def test_grouped_gemm_grouped_tensor_zero_work(layout, accumulate, quant_type) -> None:
     """Grouped GEMM with all-zero split sizes (zero total work).
@@ -1530,7 +1517,6 @@ def _per_tensor_quantize_mxfp8(
 @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
 @pytest.mark.parametrize("case", ["no_discrete", "discrete_in", "discrete_out"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@_SKIP_FP8_GEMM_ON_GFX936
 def test_grouped_gemm_grouped_tensor_mxfp8(
     shape, accumulate, layout: str, case: str, dtype: torch.dtype
 ) -> None:
@@ -1632,7 +1618,6 @@ def test_grouped_gemm_grouped_tensor_mxfp8(
     ],
 )
 @pytest.mark.parametrize("accumulate", [False, True])
-@_SKIP_FP8_GEMM_ON_GFX936
 def test_fp8_grouped_gemm(shape, accumulate):
     if not fp8_available:
         pytest.skip(reason_for_no_fp8)
