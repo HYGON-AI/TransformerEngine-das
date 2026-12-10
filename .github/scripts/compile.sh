@@ -70,7 +70,7 @@ install_dependencies() {
     pip install transformers -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
 }
 download_blas(){
-    BASE_URL="http://42.228.13.241:18000/dtk-archived/nightly/${1}/groupgemm/"
+    BASE_URL="http://42.228.13.241:18000/dtk-archived/nightly/${1}/groupedgemm-1210/"
     # 目标变体：centos8 / cut-centos8 / ubuntu20.04 / cut-ubuntu20.04
     VARIANT="${VARIANT:-cut-centos8-x86_64}"
     # 保存目录
@@ -97,7 +97,7 @@ download_blas(){
         LATEST=$(printf '%s\n' "$INDEX_HTML" \
         | grep -oE 'href="[^"]+"' \
         | sed 's/^href="//; s/"$//' \
-        | grep -E "groupedGemm-[0-9]+-${VARIANT}\.tar\.gz$" \
+        | grep -iE "groupedGemm-[0-9]+-${VARIANT}\.tar\.gz$" \
         | sort \
         | tail -n 1) || true
 
