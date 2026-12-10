@@ -68,6 +68,10 @@ install_dependencies() {
     pip install setuptools==79.0.1 -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
     pip install onnxruntime_extensions onnxscript transformers tensorrt -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
     pip install transformers -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    if [[ "${TORCH_VERSION:-}" == "2.14.1" ]]; then
+        python3 -m pip install cloudpickle \
+            -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
+    fi
 }
 download_blas(){
     BASE_URL="http://42.228.13.241:18000/dtk-archived/nightly/${1}/latest/"

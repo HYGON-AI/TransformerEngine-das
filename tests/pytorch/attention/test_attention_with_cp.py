@@ -426,6 +426,7 @@ def test_cp_with_flash_attention(cp_pool, dtype, model, qkv_format, cp_comm_type
     )
 
 
+@pytest.mark.skipif(IS_HIP_EXTENSION, reason="HIP FlashAttention does not support softcap.")
 @pytest.mark.skipif(
     not FlashAttentionUtils.v2_6_0_plus, reason="CP softcap requires flash-attn 2.6.0+."
 )

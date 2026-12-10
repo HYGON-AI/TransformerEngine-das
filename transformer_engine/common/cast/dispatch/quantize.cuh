@@ -26,7 +26,9 @@
 #include "../fp8/quantize_fp8.cuh"
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
 #include "../mxfp8/group_quantize_mxfp8.cuh"
+#ifndef __HIP_PLATFORM_AMD__
 #include "../mxfp8/group_scaled_swiglu_mxfp8.cuh"
+#endif
 #include "../mxfp8/quantize_mxfp8.cuh"
 #include "../nvfp4/group_quantize_transpose_mxfp4.cuh"
 #include "../nvfp4/group_quantize_transpose_nvfp4.cuh"
@@ -588,6 +590,9 @@ void group_scaled_swiglu_fwd_helper(const NVTEGroupedTensor input, const NVTETen
                                     NVTEGroupedTensor output, const ParamOP &p,
                                     const NVTEQuantizationConfig quant_config,
                                     cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("Grouped MXFP8 scaled SwiGLU is not supported on HCU platform.");
+#else
   using namespace detail;
 
   NVTEScalingMode scaling_mode = nvte_grouped_tensor_scaling_mode(output);
@@ -619,6 +624,7 @@ void group_scaled_swiglu_fwd_helper(const NVTEGroupedTensor input, const NVTETen
       NVTE_ERROR("group_scaled_swiglu only supports NVTE_MXFP8_1D_SCALING, got: " +
                  to_string(scaling_mode) + ".");
   }
+#endif  // __HIP_PLATFORM_AMD__
 }
 
 template <bool IS_DBIAS, bool IS_DACT, typename ParamOP, float (*OP)(float, const ParamOP &)>

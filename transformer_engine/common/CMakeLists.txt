@@ -529,6 +529,7 @@ else()
       cudnn_utils.cpp
       transformer_engine.cpp
       fused_attn/fused_attn.cpp
+      fused_attn/config_and_params.cpp
       gemm/config.cpp
       normalization/common.cpp
       normalization/rtc_dispatch.cpp
@@ -595,23 +596,35 @@ else()
       activation/gelu.cu
       activation/gelu_dbias.cu
       activation/gelu_grouped.cu
+      activation/gelu_grouped_bwd.cu
       activation/gelu_grouped_dbias.cu
+      activation/qgelu_grouped.cu
+      activation/qgelu_grouped_bwd.cu
+      activation/qgelu_grouped_dbias.cu
       activation/glu.cu
       activation/relu.cu
       activation/relu_dbias.cu
       activation/relu_grouped.cu
+      activation/relu_grouped_bwd.cu
       activation/relu_grouped_dbias.cu
+      activation/srelu_grouped.cu
+      activation/srelu_grouped_bwd.cu
+      activation/srelu_grouped_dbias.cu
       activation/scaled_activation.cu
+      activation/scaled_clamped_swiglu_grouped.cu
       activation/scaled_srelu.cu
       activation/scaled_swiglu.cu
+      activation/scaled_swiglu_grouped.cu
       activation/swiglu.cu
       activation/swiglu_dbias.cu
       activation/swiglu_grouped.cu
+      activation/swiglu_grouped_bwd.cu
       activation/swiglu_grouped_dbias.cu
       cast/cast.cu
       cast/cast_dbias.cu
       cast/cast_grouped.cu
       cast/cast_grouped_dbias.cu
+      cast/fused_group_requantize.cu
       gemm/cutlass_grouped_gemm.cu
       hadamard_transform/group_hadamard_transform.cu
       hadamard_transform/graph_safe_group_hadamard_transform.cu

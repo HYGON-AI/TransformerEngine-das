@@ -22,7 +22,6 @@ from packaging.version import Version as PkgVersion
 import torch
 import torch.nn.functional as F
 from torch.utils.cpp_extension import IS_HIP_EXTENSION
-import transformer_engine_torch as tex
 from transformer_engine.pytorch.utils import (
     get_device_compute_capability,
     split_tensor_along_dim,
@@ -1235,12 +1234,12 @@ class FlashAttention(torch.nn.Module):
                                     self.layer_number
                                 )
                             kv_tokens = key_layer.shape[0] * key_layer.shape[1]
-                            key_layer = tex.convert_bshd_to_thd(
+                            key_layer = convert_bshd_to_thd(
                                 key_layer,
                                 cu_seqlens_kv,
                                 kv_tokens,
                             )
-                            value_layer = tex.convert_bshd_to_thd(
+                            value_layer = convert_bshd_to_thd(
                                 value_layer,
                                 cu_seqlens_kv,
                                 kv_tokens,

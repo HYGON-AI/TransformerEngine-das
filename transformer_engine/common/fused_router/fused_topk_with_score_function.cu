@@ -80,7 +80,11 @@ __device__ inline CompType extract_qb_cutoff_and_compact(int *topk_indices, Comp
       }
     }
     __syncwarp();
+#ifdef __HIP_PLATFORM_AMD__
+    return __shfl_sync((unsigned long long)0xffffffff, cutoff, 0, kThreadsPerWarp);
+#else
     return __shfl_sync(0xffffffff, cutoff, 0);
+#endif
   }
 }
 
@@ -983,9 +987,15 @@ void qb_histogram_accumulate(const Tensor raw_scores, const Tensor cutoff, const
   const size_t shared_memory_size =
       static_cast<size_t>(kQBExpertsPerBlock) * num_bins * sizeof(int32_t);
   check_shared_memory_capacity_num_experts(shared_memory_size, num_experts);
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_CHECK_CUDA(hipFuncSetAttribute(reinterpret_cast<const void *>(qb_histogram_accumulate_kernel),
+                                     hipFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(shared_memory_size)));
+#else
   NVTE_CHECK_CUDA(cudaFuncSetAttribute(qb_histogram_accumulate_kernel,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        static_cast<int>(shared_memory_size)));
+#endif
   qb_histogram_accumulate_kernel<<<grid, kQBHistogramThreads, shared_memory_size, stream>>>(
       reinterpret_cast<const CompType *>(raw_scores.data.dptr),
       reinterpret_cast<const CompType *>(cutoff.data.dptr), num_tokens, num_experts,

@@ -143,7 +143,9 @@ struct FusedAttnConfig {
   bool needs_64bit_ragged_offset = false;
   DType ragged_offset_type_fwd = DType::kInt32;
   DType ragged_offset_type_bwd = DType::kInt32;
+#ifndef __HIP_PLATFORM_AMD__
   RaggedOffsetMultipliers ragged_offset_mults;
+#endif
 
   static constexpr size_t attr_sizes[] = {
       // Basic attention settings

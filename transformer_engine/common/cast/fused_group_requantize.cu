@@ -9,7 +9,9 @@
  */
 
 #include <cuda.h>
+#ifndef __HIP_PLATFORM_AMD__
 #include <cudaTypedefs.h>
+#endif
 #include <cuda_runtime.h>
 #include <transformer_engine/cast.h>
 
@@ -24,6 +26,7 @@
 namespace transformer_engine {
 namespace requantize {
 namespace {
+#ifndef __HIP_PLATFORM_AMD__
 
 constexpr int MXFP8_SCALE_DIM = 32;
 constexpr int kTileRows = MXFP8_SCALE_DIM;
@@ -532,6 +535,7 @@ void fused_group_requantize(const Tensor &input, Tensor *output, const Tensor &t
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
+#endif  // __HIP_PLATFORM_AMD__
 }  // namespace
 }  // namespace requantize
 }  // namespace transformer_engine
@@ -542,6 +546,9 @@ void nvte_group_requantize(const NVTETensor input, NVTETensor output,
   using namespace transformer_engine;
   NVTE_API_CALL(nvte_group_requantize);
 
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("Fused grouped MXFP8 requantization is not supported on HCU platform.");
+#else
   const Tensor *input_cu = convertNVTETensorCheck(input);
   Tensor *output_cu = convertNVTETensorCheck(output);
   const Tensor *tensor_offsets_cu = convertNVTETensorCheck(tensor_offsets);
@@ -549,4 +556,5 @@ void nvte_group_requantize(const NVTETensor input, NVTETensor output,
   const auto *quant_config_cu = reinterpret_cast<const QuantizationConfig *>(quant_config);
   requantize::fused_group_requantize(*input_cu, output_cu, *tensor_offsets_cu, dequantized_cu,
                                      quant_config_cu, stream);
+#endif
 }

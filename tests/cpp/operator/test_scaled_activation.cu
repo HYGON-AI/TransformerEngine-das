@@ -222,8 +222,15 @@ void run_scaled_activation_test(ScaledActivationCase activation, const size_t ro
     // Scale gradients are floating-point reductions, so their CUDA and CPU summation orders can
     // differ. Use a wider absolute tolerance near zero while retaining the dtype-relative bound.
     constexpr double kGradScaleAtol = 5e-5;
+#ifdef __HIP_PLATFORM_AMD__
+    // hipify rewrites std::max to ::max, whose HIP host overload takes ints.
+    const double grad_scale_atol = atol < kGradScaleAtol ? kGradScaleAtol : atol;
+    compareResults("scaled_activation_grad_scales", grad_scales, ref_grad_scales.get(), true,
+                   grad_scale_atol, rtol);
+#else
     compareResults("scaled_activation_grad_scales", grad_scales, ref_grad_scales.get(), true,
                    std::max(atol, kGradScaleAtol), rtol);
+#endif
   }
 }
 

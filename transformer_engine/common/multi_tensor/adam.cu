@@ -924,18 +924,33 @@ void multi_tensor_adam_capturable_cuda(int chunk_size, Tensor noop_flag,
   const auto moment_type_te = tensor_lists[2][0]->dtype();
 
   // Launch kernel
+#ifdef __HIP_PLATFORM_AMD__
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       p_in_type_te, p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           g_in_type_te, g_in_type,
           TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
               moment_type_te, moment_type,
-              multi_tensor_apply<4>(
-                  BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+              multi_tensor_apply<BLOCK_SIZE, 4>(
+                  chunk_size, noop_flag, tensor_lists,
                   AdamCapturableFunctor<p_in_type, g_in_type, moment_type>(), stream, beta1, beta2,
                   reinterpret_cast<int *>(step.data.dptr), bias_correction, epsilon,
                   reinterpret_cast<float *>(lr.data.dptr), (adamMode_t)mode, weight_decay,
                   reinterpret_cast<float *>(inv_scale.data.dptr));)))
+#else
+  TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+      p_in_type_te, p_in_type,
+      TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+          g_in_type_te, g_in_type,
+          TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
+              moment_type_te, moment_type,
+              multi_tensor_apply<BLOCK_SIZE, 4>(
+                  chunk_size, noop_flag, tensor_lists,
+                  AdamCapturableFunctor<p_in_type, g_in_type, moment_type>(), stream, beta1, beta2,
+                  reinterpret_cast<int *>(step.data.dptr), bias_correction, epsilon,
+                  reinterpret_cast<float *>(lr.data.dptr), (adamMode_t)mode, weight_decay,
+                  reinterpret_cast<float *>(inv_scale.data.dptr));)))
+#endif
 
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
@@ -986,18 +1001,33 @@ void multi_tensor_adam_capturable_master_cuda(int chunk_size, Tensor noop_flag,
   const auto moment_type_te = tensor_lists[2][0]->dtype();
 
   // Launch kernel
+#ifdef __HIP_PLATFORM_AMD__
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       p_in_type_te, p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           g_in_type_te, g_in_type,
           TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
               moment_type_te, moment_type,
-              multi_tensor_apply<5>(
-                  BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+              multi_tensor_apply<BLOCK_SIZE, 5>(
+                  chunk_size, noop_flag, tensor_lists,
                   AdamCapturableMasterFunctor<p_in_type, g_in_type, float, moment_type>(), stream,
                   beta1, beta2, reinterpret_cast<int *>(step.data.dptr), bias_correction, epsilon,
                   reinterpret_cast<float *>(lr.data.dptr), (adamMode_t)mode, weight_decay,
                   reinterpret_cast<float *>(inv_scale.data.dptr));)))
+#else
+  TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+      p_in_type_te, p_in_type,
+      TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+          g_in_type_te, g_in_type,
+          TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
+              moment_type_te, moment_type,
+              multi_tensor_apply<BLOCK_SIZE, 5>(
+                  chunk_size, noop_flag, tensor_lists,
+                  AdamCapturableMasterFunctor<p_in_type, g_in_type, float, moment_type>(), stream,
+                  beta1, beta2, reinterpret_cast<int *>(step.data.dptr), bias_correction, epsilon,
+                  reinterpret_cast<float *>(lr.data.dptr), (adamMode_t)mode, weight_decay,
+                  reinterpret_cast<float *>(inv_scale.data.dptr));)))
+#endif
 
   NVTE_CHECK_CUDA(cudaGetLastError());
 }

@@ -195,9 +195,10 @@ def _run_layer_with_overlap(
     if (
         IS_HIP_EXTENSION
         and layer_type == te.TransformerLayer.__name__
-        and quantization == "fp8_current_scaling"
+        and num_layers == 2
+        and (not fp8 or quantization == "fp8_current_scaling")
     ):
-        # Candidate 1 keeps full and overlap-split FP8 GEMMs numerically consistent.
+        # Candidate 1 keeps full and overlap-split GEMMs within tolerance for these cases.
         test_env["TE_HIPBLASLT_ALGO_SELECTION"] = "1"
 
     result = subprocess.run(test_cmd, env=test_env, capture_output=True, text=True, check=False)

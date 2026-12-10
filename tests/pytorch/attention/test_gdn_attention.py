@@ -12,6 +12,7 @@ from typing import Optional, Tuple
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch import GatedDeltaNetAttention, autocast, is_fp8_available
 
@@ -31,14 +32,17 @@ def _gdn_available() -> bool:
     return has_cutlass or has_cu_tile
 
 
-_GDN_AVAILABLE = _gdn_available()
-if os.getenv("NVTE_GDN_TEST_REQUIRED", "0") == "1" and not _GDN_AVAILABLE:
+_GDN_AVAILABLE = not IS_HIP_EXTENSION and _gdn_available()
+if not IS_HIP_EXTENSION and os.getenv("NVTE_GDN_TEST_REQUIRED", "0") == "1" and not _GDN_AVAILABLE:
     raise RuntimeError(
         "NVTE_GDN_TEST_REQUIRED=1, but the cuDNN frontend GDN op or its "
         "cutedsl runtime is unavailable."
     )
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+pytestmark = [
+    pytest.mark.skipif(IS_HIP_EXTENSION, reason="GDN is not supported on HIP"),
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required"),
+]
 requires_gdn = pytest.mark.skipif(
     not _GDN_AVAILABLE, reason="GDN requires a supported cuDNN frontend kernel runtime"
 )

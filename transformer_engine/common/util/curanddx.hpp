@@ -22,7 +22,14 @@ __forceinline__ __device__ unsigned int mulhilo32(unsigned int a, unsigned int b
                                                   unsigned int* hip) {
   // Returns uint64_t(a) * b in two uint32 halves
   uint64_t product;
+#ifdef __HIP_PLATFORM_AMD__
+  uint64_t carry;
+  asm("v_mad_u64_u32 %0, %1, %2, %3, 0"
+      : "=v"(product), "=s"(carry)
+      : "v"(a), "v"(b));
+#else
   asm("mul.wide.u32 %0, %1, %2;" : "=l"(product) : "r"(a), "r"(b));
+#endif
   *hip = static_cast<unsigned int>(product >> 32);
   return static_cast<unsigned int>(product);
 }

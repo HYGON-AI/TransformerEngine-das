@@ -35,6 +35,7 @@ namespace transformer_engine {
 namespace dispatch {
 namespace mxfp8 {
 namespace group_quantize_kernel {
+#ifndef __HIP_PLATFORM_AMD__
 
 using namespace dispatch::common;
 
@@ -1121,6 +1122,7 @@ __global__ void __launch_bounds__(CastTraits::THREADS_PER_CHUNK) group_quantize_
   destroy_barriers<BUFFS_NUM>(IN_buff_readable_mbar, leading_thread);
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
+#endif  // __HIP_PLATFORM_AMD__
 }  // namespace group_quantize_kernel
 
 template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
@@ -1129,6 +1131,9 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
                     const Tensor *noop, GroupedTensor *output, GroupedTensor *dbias,
                     Tensor *workspace, const QuantizationConfig *quant_config,
                     cudaStream_t stream) {
+#ifdef __HIP_PLATFORM_AMD__
+  NVTE_ERROR("Grouped MXFP8 quantization is not supported on HCU platform.");
+#else
   using namespace group_quantize_kernel;
 
   checkCuDriverContext(stream);
@@ -1229,9 +1234,6 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
       return;
     }
   }
-#ifdef __HIP_PLATFORM_AMD__
-    NVTE_ERROR("group_quantize is not supported on HCU platform.");
-#else
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       input->dtype(), IType,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(

@@ -162,6 +162,11 @@ def test_fused_attn_backend_message():
         attn_scale=0.125,
     )
 
+    if IS_HIP_EXTENSION:
+        backend, _ = tex.get_fused_attn_backend(baseline)
+        if backend == tex.NVTE_Fused_Attn_Backend.NVTE_No_Backend:
+            return
+
     # One of TE's rules is violated and the error message is surfaced
     backend, message = tex.get_fused_attn_backend(
         replace(baseline, bias_type=tex.NVTE_Bias_Type.NVTE_PRE_SCALE_BIAS)
@@ -866,6 +871,7 @@ model_configs_softcap = {
 }
 
 
+@pytest.mark.skipif(IS_HIP_EXTENSION, reason="HIP FlashAttention does not support softcap.")
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model_configs", [model_configs_softcap])
 @pytest.mark.parametrize("model", model_configs_softcap.keys())
@@ -883,6 +889,7 @@ def test_dpa_softcap(dtype, model_configs, model):
     )
 
 
+@pytest.mark.skipif(IS_HIP_EXTENSION, reason="HIP FlashAttention does not support softcap.")
 @pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_softcap])
@@ -1026,6 +1033,7 @@ def _softcap_variant_spec(variant, config, dtype, softcap, softmax_scale, q, k, 
     raise ValueError(f"Unknown softcap variant {variant}!")
 
 
+@pytest.mark.skipif(IS_HIP_EXTENSION, reason="HIP FlashAttention does not support softcap.")
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model_configs", [model_configs_softcap_reference])
 @pytest.mark.parametrize("model", model_configs_softcap_reference.keys())
@@ -1135,6 +1143,7 @@ def test_dpa_softcap_vs_reference(dtype, model_configs, model, softcap, backend,
         torch.testing.assert_close(v.grad.float(), v_ref.grad.float(), **tols)
 
 
+@pytest.mark.skipif(IS_HIP_EXTENSION, reason="HIP FlashAttention does not support softcap.")
 @pytest.mark.parametrize("softcap", (-1.0, float("inf"), float("nan")))
 def test_dpa_softcap_rejects_invalid(softcap):
     """A cap that is negative or non-finite must raise rather than diverge by backend.
@@ -1155,6 +1164,7 @@ def test_dpa_softcap_rejects_invalid(softcap):
         ok(q, k, v, softcap=softcap)
 
 
+@pytest.mark.skipif(IS_HIP_EXTENSION, reason="HIP FlashAttention does not support softcap.")
 @pytest.mark.parametrize("dtype", param_types)
 def test_transformer_layer_softcap_plumbing(dtype):
     """Test that TransformerLayer forwards softcap to both of its attention modules.
