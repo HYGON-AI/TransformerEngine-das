@@ -256,6 +256,37 @@ constexpr size_t kCublasFp8TensorScalingGroupedGemmHopperVersion = 130500;
 constexpr size_t kCublasWorkspaceBytes = 32ull * 1024 * 1024;
 
 inline std::string grouped_gemm_skip_reason(const TestParams& params) {
+#ifdef __HIP_PLATFORM_AMD__
+  if (params.shape_case != ShapeCase::kAllSameMul128 &&
+      params.shape_case != ShapeCase::kAllSameMul32) {
+    return "ROCm grouped GEMM tests require uniform shapes.";
+  }
+  if (params.recipe == InputRecipe::kBF16) {
+    return {};
+  }
+
+  const auto& arch_name = transformer_engine::cuda::sm_arch_name();
+  const auto arch = arch_name.substr(0, arch_name.find(':'));
+  if (params.recipe == InputRecipe::kFP8Current) {
+    if (arch == "gfx938" || arch == "gfx92a" || arch == "gfx946") {
+      return {};
+    }
+    return "FP8Current grouped GEMM is not supported on " + arch + ".";
+  } else if (params.recipe == InputRecipe::kFP8BlockScaling1D1D ||
+             params.recipe == InputRecipe::kFP8BlockScaling2D1D) {
+    if (arch == "gfx938" || arch == "gfx92a" || arch == "gfx946") {
+      return {};
+    }
+    return "FP8 block scaling grouped GEMM is not supported on " + arch + ".";
+  } else if (params.recipe == InputRecipe::kMXFP8) {
+    if (arch != "gfx92a" && arch != "gfx946") {
+      return "MXFP8 is not supported on " + arch + ".";
+    }
+    return "ROCm hipBLASLt grouped GEMM does not support MXFP8 scaling yet.";
+  } else {
+    return std::string(recipe_name(params.recipe)) + " grouped GEMM is not supported on HIP.";
+  }
+#else
   const size_t cublas_ver = transformer_engine::cuda::cublas_version();
   if (cublas_ver < kCublasGroupedGemmVersion) {
     return "Grouped GEMM requires cuBLAS 13.3+, but run-time cuBLAS version is " +
@@ -293,6 +324,7 @@ inline std::string grouped_gemm_skip_reason(const TestParams& params) {
     }
   }
   return "";
+#endif
 }
 
 // Reference setup shared by the three run_* variants: builds A/B/D tensors per recipe,
@@ -480,11 +512,9 @@ inline void compare_grouped_d_to_multi(
 }
 
 void run_grouped_gemm_case(const TestParams& params) {
-#ifndef __HIP_PLATFORM_AMD__
   if (auto reason = grouped_gemm_skip_reason(params); !reason.empty()) {
     GTEST_SKIP() << reason;
   }
-#endif
   auto ref = make_grouped_gemm_ref(params);
   const auto& shapes = ref.shapes;
   const size_t num_gemms = ref.num_gemms;
@@ -553,11 +583,9 @@ void run_grouped_gemm_case(const TestParams& params) {
 }
 
 void run_grouped_gemm_discrete_out_case(const TestParams& params) {
-#ifndef __HIP_PLATFORM_AMD__
   if (auto reason = grouped_gemm_skip_reason(params); !reason.empty()) {
     GTEST_SKIP() << reason;
   }
-#endif
   auto ref = make_grouped_gemm_ref(params);
   const auto& shapes = ref.shapes;
   const size_t num_gemms = ref.num_gemms;
@@ -647,11 +675,9 @@ void run_grouped_gemm_discrete_out_case(const TestParams& params) {
 }
 
 void run_grouped_gemm_discrete_in_case(const TestParams& params) {
-#ifndef __HIP_PLATFORM_AMD__
   if (auto reason = grouped_gemm_skip_reason(params); !reason.empty()) {
     GTEST_SKIP() << reason;
   }
-#endif
   auto ref = make_grouped_gemm_ref(params);
   const auto& shapes = ref.shapes;
   const size_t num_gemms = ref.num_gemms;
@@ -967,35 +993,14 @@ void run_grouped_gemm_discrete_in_graph_case(const TestParams& params) {
 class GroupedGemmTest : public ::testing::TestWithParam<TestParams> {};
 
 TEST_P(GroupedGemmTest, CompareWithMultiTensorGemm) {
-#ifdef __HIP_PLATFORM_AMD__
-  if ((GetParam().recipe != InputRecipe::kBF16 && GetParam().recipe != InputRecipe::kFP8Current) ||
-      (GetParam().shape_case != ShapeCase::kAllSameMul128 && GetParam().shape_case != ShapeCase::kAllSameMul32)) {
-    GTEST_SKIP() << "ROCm grouped GEMM test supports BF16/FP8 tensor scaling "
-                    "with uniform shapes; MXFP8 and other shapes remain unsupported here.";
-  }
-#endif
   run_grouped_gemm_case(GetParam());
 }
 
 TEST_P(GroupedGemmTest, CompareWithMultiTensorGemmDiscreteOut) {
-#ifdef __HIP_PLATFORM_AMD__
-  if ((GetParam().recipe != InputRecipe::kBF16 && GetParam().recipe != InputRecipe::kFP8Current) ||
-      (GetParam().shape_case != ShapeCase::kAllSameMul128 && GetParam().shape_case != ShapeCase::kAllSameMul32)) {
-    GTEST_SKIP() << "ROCm discrete-output grouped GEMM test supports BF16/FP8 tensor scaling "
-                    "with uniform shapes; MXFP8 and other shapes remain unsupported here.";
-  }
-#endif
   run_grouped_gemm_discrete_out_case(GetParam());
 }
 
 TEST_P(GroupedGemmTest, CompareWithMultiTensorGemmDiscreteIn) {
-#ifdef __HIP_PLATFORM_AMD__
-  if ((GetParam().recipe != InputRecipe::kBF16 && GetParam().recipe != InputRecipe::kFP8Current) ||
-      (GetParam().shape_case != ShapeCase::kAllSameMul128 && GetParam().shape_case != ShapeCase::kAllSameMul32)) {
-    GTEST_SKIP() << "ROCm discrete-input grouped GEMM test supports BF16/FP8 tensor scaling "
-                    "with uniform shapes; MXFP8 and other shapes remain unsupported here.";
-  }
-#endif
   run_grouped_gemm_discrete_in_case(GetParam());
 }
 

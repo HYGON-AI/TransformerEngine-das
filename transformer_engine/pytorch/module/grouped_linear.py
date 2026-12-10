@@ -48,6 +48,9 @@ from ..utils import (
     requires_grad,
     resolve_grouped_linear_single_param_flags,
     get_nvtx_range_context,
+    is_gfx938,
+    is_gfx92a,
+    is_gfx946,
 )
 from ..distributed import (
     set_tensor_model_parallel_attributes,
@@ -505,10 +508,14 @@ def is_module_grouped_tensor_path_supported(
     if recipe.backward_override is not None:
         return False
     if recipe.float8_current_scaling():
-        return device_capability >= (10, 0) or cublaslt_version >= 130500 or IS_HIP_EXTENSION
+        if IS_HIP_EXTENSION:
+            return is_gfx938() or is_gfx92a() or is_gfx946()
+        return device_capability >= (10, 0) or cublaslt_version >= 130500
     if recipe.float8_block_scaling():
         # cuBLASLt 13.6 fixes Hopper grouped GEMM algo selection for block-scaled FP8.
-        return device_capability < (10, 0) and cublaslt_version >= 130600 and not IS_HIP_EXTENSION
+        if IS_HIP_EXTENSION:
+            return is_gfx938() or is_gfx92a() or is_gfx946()
+        return device_capability < (10, 0) and cublaslt_version >= 130600
     if recipe.mxfp8():
         return device_capability >= (10, 0)
     if recipe.nvfp4():

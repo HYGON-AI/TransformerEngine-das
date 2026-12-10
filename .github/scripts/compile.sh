@@ -70,7 +70,7 @@ install_dependencies() {
     pip install transformers -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
 }
 download_blas(){
-    BASE_URL="http://42.228.13.241:18000/dtk-archived/nightly/${1}/latest/"
+    BASE_URL="http://42.228.13.241:18000/dtk-archived/nightly/${1}/groupedgemm-1210/"
     # 目标变体：centos8 / cut-centos8 / ubuntu20.04 / cut-ubuntu20.04
     VARIANT="${VARIANT:-cut-centos8-x86_64}"
     # 保存目录
@@ -97,7 +97,7 @@ download_blas(){
         LATEST=$(printf '%s\n' "$INDEX_HTML" \
         | grep -oE 'href="[^"]+"' \
         | sed 's/^href="//; s/"$//' \
-        | grep -E "blas-nightly-[0-9]+-${VARIANT}\.tar\.gz$" \
+        | grep -iE "groupedGemm-[0-9]+-${VARIANT}\.tar\.gz$" \
         | sort \
         | tail -n 1) || true
 
@@ -137,14 +137,15 @@ install_latest_blas() {
     local PKG_DIR="${WORK_SPACE}/blas_pkg"
     rm -rf "${PKG_DIR}" && mkdir -p "${PKG_DIR}"
     # 清理此前误下载到仓库根目录的残留包
-    rm -f "${WORK_SPACE}"/[Dd][Tt][Kk]-*blas-nightly-*.tar.gz
+    rm -f "${WORK_SPACE}"/[Dd][Tt][Kk]-*blas-nightly-*.tar.gz \
+          "${WORK_SPACE}"/[Dd][Tt][Kk]-*groupedGemm-*.tar.gz
     local blas_version="${1:-dtk-26.10}"
     echo "下载最新 nightly blas 包 (版本: ${blas_version})..."
     DEST_DIR="${PKG_DIR}" download_blas "${blas_version}"
 
-    # 包名形如 DTK-26.10-blas-nightly-1028-cut-centos8-x86_64.tar.gz，前缀大小写不定
+    # 包名形如 DTK-26.10-groupedGemm-1204-cut-centos8-x86_64.tar.gz，前缀大小写不定
     local TARBALL
-    TARBALL="$(find "${PKG_DIR}" -maxdepth 1 -iname '*blas-nightly-*.tar.gz' | head -n 1)"
+    TARBALL="$(find "${PKG_DIR}" -maxdepth 1 -iname '*groupedGemm-*.tar.gz' | head -n 1)"
     if [ -z "${TARBALL}" ]; then
         echo "错误：未找到下载的 blas 包" >&2
         return 1
@@ -153,9 +154,9 @@ install_latest_blas() {
     echo "解压 ${TARBALL} ..."
     tar -xzf "${TARBALL}" -C "${PKG_DIR}"
 
-    # 解压后的顶层目录形如 dtk/DTK-<版本>-blas-nightly-<日期>，大小写与日期动态解析
+    # 解压后的顶层目录形如 dtk-<版本>-groupedGemm-<日期>，大小写与日期动态解析
     local SRC_DIR LIB_DIR
-    SRC_DIR="$(find "${PKG_DIR}" -mindepth 1 -maxdepth 2 -type d -iname 'dtk-*-blas-nightly-*' | head -n 1)"
+    SRC_DIR="$(find "${PKG_DIR}" -mindepth 1 -maxdepth 2 -type d -iname 'dtk-*-groupedGemm-*' | head -n 1)"
     if [ -z "${SRC_DIR}" ]; then
         # 兜底1：查找包含 lib 的子目录的父目录
         LIB_DIR="$(find "${PKG_DIR}" -mindepth 2 -maxdepth 3 -type d -name 'lib' 2>/dev/null | head -n 1)"
