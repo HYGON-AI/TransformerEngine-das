@@ -15,13 +15,13 @@
 
 #ifdef USE_HIPBLASLT
 #include <hipblaslt/hipblaslt.h>
+#include <hipblaslt/hipblaslt-ext.hpp>
 #include <unistd.h>
 #include "../util/hip_runtime.h"
 #endif
 #ifdef USE_ROCBLAS
 #define ROCBLAS_BETA_FEATURES_API
 #include <rocblas/rocblas.h>
-#include <hipblaslt/hipblaslt-ext.hpp>
 #include <hipcub/hipcub.hpp>
 #endif
 #else
@@ -1397,18 +1397,28 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
                     bool grad, void* workspace, size_t workspaceSize, float alpha, bool accumulate,
                     bool use_split_accumulator, int math_sm_count, int m_split, int n_split,
                     bool gemm_producer, const Tensor* inputCounter, hipStream_t stream) {
-  void* A = inputA->data.dptr;
-  void* A_scale_inverse = inputA->scale_inv.dptr;
-  void* B = inputB->data.dptr;
-  void* B_scale_inverse = inputB->scale_inv.dptr;
+  // Blockwise inputs use the TE view selected by the logical transpose flags.
+  // Tensorwise inputs keep their rowwise storage and let BLAS apply the transpose.
+  const bool a_use_columnwise =
+      is_fp8_block_scaling(inputA->scaling_mode) && transa == HIPBLAS_OP_N;
+  const bool b_use_columnwise =
+      is_fp8_block_scaling(inputB->scaling_mode) && transb == HIPBLAS_OP_T;
+  const auto &a_data = a_use_columnwise ? inputA->columnwise_data : inputA->data;
+  const auto &b_data = b_use_columnwise ? inputB->columnwise_data : inputB->data;
+  void* A = a_data.dptr;
+  void* A_scale_inverse =
+      a_use_columnwise ? inputA->columnwise_scale_inv.dptr : inputA->scale_inv.dptr;
+  void* B = b_data.dptr;
+  void* B_scale_inverse =
+      b_use_columnwise ? inputB->columnwise_scale_inv.dptr : inputB->scale_inv.dptr;
   void* D = outputD->data.dptr;
   void* bias_ptr = (inputBias != nullptr) ? inputBias->data.dptr : nullptr;
   const bool bias = bias_ptr != nullptr;
   void* pre_gelu_out = (outputPreGelu != nullptr) ? outputPreGelu->data.dptr : nullptr;
   const bool gelu = pre_gelu_out != nullptr;
-  const bool use_fp8 = is_fp8_dtype(inputA->data.dtype) || is_fp8_dtype(inputB->data.dtype);
-  hipDataType A_type = get_hipblaslt_dtype(inputA->data.dtype);
-  hipDataType B_type = get_hipblaslt_dtype(inputB->data.dtype);
+  const bool use_fp8 = is_fp8_dtype(a_data.dtype) || is_fp8_dtype(b_data.dtype);
+  hipDataType A_type = get_hipblaslt_dtype(a_data.dtype);
+  hipDataType B_type = get_hipblaslt_dtype(b_data.dtype);
   const hipDataType D_type = get_hipblaslt_dtype(outputD->data.dtype);
   const hipDataType bias_type =
       (inputBias != nullptr) ? get_hipblaslt_dtype(inputBias->data.dtype) : HIP_R_32F;
@@ -1424,9 +1434,9 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
   void *temporary_blockwise_accumulate_C = nullptr;
   void *temporary_tuning_D = nullptr;
 
-  NVTE_CHECK(!is_fp8_dtype(inputA->data.dtype) || A_scale_inverse != nullptr,
+  NVTE_CHECK(!is_fp8_dtype(a_data.dtype) || A_scale_inverse != nullptr,
              "FP8 input to GEMM requires inverse of scale!");
-  NVTE_CHECK(!is_fp8_dtype(inputB->data.dtype) || B_scale_inverse != nullptr,
+  NVTE_CHECK(!is_fp8_dtype(b_data.dtype) || B_scale_inverse != nullptr,
              "FP8 input to GEMM requires inverse of scale!");
   const bool use_blockwise_dgelu_workaround =
       use_fp8 && gelu && is_block_scaling(inputA->scaling_mode) &&
@@ -1461,8 +1471,8 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
                  "Only 1D by 1D, 1D by 2D, and 2D by 1D block scaling GEMM is supported, "
                  "but got 2D by 2D");
       // Keep the cuBLAS error spelling through hipify for the shared constraint tests.
-      NVTE_CHECK(inputA->data.dtype != DType::kFloat8E5M2 ||
-                     inputB->data.dtype != DType::kFloat8E5M2,
+      NVTE_CHECK(a_data.dtype != DType::kFloat8E5M2 ||
+                     b_data.dtype != DType::kFloat8E5M2,
                  "CUBLAS_STATUS_" "NOT_SUPPORTED");
       // Match cuBLAS blockwise FP8's split-accumulator requirement and error text.
       // hipBLASLt has no FAST_ACCUM attribute, so reject fast accumulation here.
@@ -1482,8 +1492,7 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
       const std::vector<size_t> selected_A_scale_shape =
           layout_tn ? static_cast<std::vector<size_t>>(inputA->scale_inv.shape)
                     : static_cast<std::vector<size_t>>(inputA->columnwise_scale_inv.shape);
-      const hipDataType selected_A_type = get_hipblaslt_dtype(
-          layout_tn ? inputA->data.dtype : inputA->columnwise_data.dtype);
+      const hipDataType selected_A_type = A_type;
 
       void* selected_B_data = layout_nt ? inputB->columnwise_data.dptr : inputB->data.dptr;
       void* selected_B_scale =
@@ -1491,8 +1500,7 @@ void hipblaslt_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
       const std::vector<size_t> selected_B_scale_shape =
           layout_nt ? static_cast<std::vector<size_t>>(inputB->columnwise_scale_inv.shape)
                     : static_cast<std::vector<size_t>>(inputB->scale_inv.shape);
-      const hipDataType selected_B_type = get_hipblaslt_dtype(
-          layout_nt ? inputB->columnwise_data.dtype : inputB->data.dtype);
+      const hipDataType selected_B_type = B_type;
 
       NVTE_CHECK(selected_A_data != nullptr && selected_A_scale != nullptr,
                  "hipBLASLt blockwise FP8 GEMM requires the selected A data/scale view");
@@ -2140,11 +2148,25 @@ void hipblaslt_groupedgemm(std::vector<const Tensor*>& inputA, std::vector<const
   hipblaslt_ext::UserArguments* host_args = host_user_args.getArgs();
   hipEvent_t host_event = host_user_args.getEvent();
 
-  const hipDataType A_type = get_hipblaslt_dtype(inputA[0]->data.dtype);
-  const hipDataType B_type = get_hipblaslt_dtype(inputB[0]->data.dtype);
+  const bool blockwise = is_block_scaling(inputA[0]->scaling_mode) ||
+                         is_block_scaling(inputB[0]->scaling_mode);
+  const bool a_columnwise = blockwise && transa == HIPBLAS_OP_N;
+  const bool b_columnwise = blockwise && transb == HIPBLAS_OP_T;
+  const auto &a_data = a_columnwise ? inputA[0]->columnwise_data : inputA[0]->data;
+  const auto &b_data = b_columnwise ? inputB[0]->columnwise_data : inputB[0]->data;
+  NVTE_CHECK(!blockwise || (a_data.dptr != nullptr && b_data.dptr != nullptr),
+             "hipBLASLt grouped GEMM requires the selected FP8 data views.");
+  const hipDataType A_type = get_hipblaslt_dtype(a_data.dtype);
+  const hipDataType B_type = get_hipblaslt_dtype(b_data.dtype);
   const hipDataType D_type = get_hipblaslt_dtype(outputD[0]->data.dtype);
   hipblasComputeType_t computeType = HIPBLAS_COMPUTE_32F;
-  const bool use_fp8_input = is_fp8_dtype(inputA[0]->data.dtype) || is_fp8_dtype(inputB[0]->data.dtype);
+  const bool use_fp8_input = is_fp8_dtype(a_data.dtype) || is_fp8_dtype(b_data.dtype);
+  if (blockwise) {
+    NVTE_CHECK(use_fp8_input && is_fp8_dtype(a_data.dtype) && is_fp8_dtype(b_data.dtype),
+               "hipBLASLt grouped GEMM block scaling requires FP8 A and B.");
+    NVTE_CHECK(!use_bias || !grad,
+               "hipBLASLt grouped GEMM FP8 block scaling does not support bias gradients.");
+  }
 
   float one = 1.0;
   float zero = 0.0;
@@ -2152,15 +2174,20 @@ void hipblaslt_groupedgemm(std::vector<const Tensor*>& inputA, std::vector<const
   // No action needed, default is HIPBLASLT_EPILOGUE_DEFAULT. (Gemm only)
   std::vector<hipblaslt_ext::GemmEpilogueV2> epilogue{hipblaslt_ext::GemmEpilogueV2()};
   const hipDataType bias_type = use_bias ? get_hipblaslt_dtype(bias[0]->data.dtype) : HIP_R_32F;
-  if (use_bias && !grad) {
+  if (use_bias && !grad && !blockwise) {
     NVTE_CHECK(bias_type == HIP_R_32F || bias_type == HIP_R_16BF || bias_type == HIP_R_16F);
     epilogue[0].setMode(HIPBLASLT_EPILOGUE_BIAS);
     epilogue[0].setBiasDataType(bias_type);
   }
   if (use_fp8_input) {
-    const hipblasLtMatmulMatrixScale_t scale_mode = HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
-    epilogue[0].setScalingAType(scale_mode);
-    epilogue[0].setScalingBType(scale_mode);
+    epilogue[0].setScalingAType(
+        blockwise ? hipblaslt_blockwise_scale_mode(
+                        is_1d_block_scaling(inputA[0]->scaling_mode), 128)
+                  : HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
+    epilogue[0].setScalingBType(
+        blockwise ? hipblaslt_blockwise_scale_mode(
+                        is_1d_block_scaling(inputB[0]->scaling_mode), 128)
+                  : HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
   }
   std::vector<hipblaslt_ext::GemmInputsV2> inputs(m.size());
   for (int i = 0; i < m.size(); i++) {
@@ -2168,20 +2195,22 @@ void hipblaslt_groupedgemm(std::vector<const Tensor*>& inputA, std::vector<const
     assert(n[i] != 0);
     assert(k[i] != 0);
     assert(b[i] != 0);
-    inputs[i].setA(inputA[i]->data.dptr);
-    inputs[i].setB(inputB[i]->data.dptr);
+    const auto &a_view = a_columnwise ? inputA[i]->columnwise_data : inputA[i]->data;
+    const auto &b_view = b_columnwise ? inputB[i]->columnwise_data : inputB[i]->data;
+    inputs[i].setA(a_view.dptr);
+    inputs[i].setB(b_view.dptr);
     inputs[i].setC(outputD[i]->data.dptr);
     inputs[i].setD(outputD[i]->data.dptr);
     inputs[i].setBias((bias[i] != nullptr) ? bias[i]->data.dptr : nullptr);
     inputs[i].setAlpha(&one);
     inputs[i].setBeta(&beta);
     if (use_fp8_input) {
-      NVTE_CHECK(is_fp8_dtype(inputA[i]->data.dtype) && is_fp8_dtype(inputB[i]->data.dtype),
+      NVTE_CHECK(is_fp8_dtype(a_view.dtype) && is_fp8_dtype(b_view.dtype),
                  "hipBLASLt grouped GEMM with FP8 input requires both A and B to be FP8.");
-      NVTE_CHECK(!is_block_scaling(inputA[i]->scaling_mode) && !is_block_scaling(inputB[i]->scaling_mode),
-                 "hipBLASLt grouped GEMM currently does not support blockwise FP8 scaling.");
-      void* A_scale_inverse = inputA[i]->scale_inv.dptr;
-      void* B_scale_inverse = inputB[i]->scale_inv.dptr;
+      const auto &a_scale = a_columnwise ? inputA[i]->columnwise_scale_inv : inputA[i]->scale_inv;
+      const auto &b_scale = b_columnwise ? inputB[i]->columnwise_scale_inv : inputB[i]->scale_inv;
+      void* A_scale_inverse = a_scale.dptr;
+      void* B_scale_inverse = b_scale.dptr;
       NVTE_CHECK(A_scale_inverse != nullptr && B_scale_inverse != nullptr,
                  "FP8 input to grouped GEMM requires A/B scale_inv.");
       inputs[i].setScaleA(A_scale_inverse);
@@ -2195,6 +2224,12 @@ void hipblaslt_groupedgemm(std::vector<const Tensor*>& inputA, std::vector<const
   hipblaslt_ext::GemmPreference gemmPref;
   gemmPref.setMaxWorkspaceBytes(0);
 
+  if (blockwise) {
+    // The selected TE views already store A as [M,K] and B as [N,K].
+    // Reinterpret them as column-major operands for a TN grouped GEMM.
+    transa = HIPBLAS_OP_T;
+    transb = HIPBLAS_OP_N;
+  }
   hipblaslt_ext::GroupedGemm groupedgemm(handle, transa, transb, A_type, B_type, D_type, D_type, computeType);
   // hipblaslt_ext::GemmEpilogue supports broadcasting
   groupedgemm.setProblem(m, n, k, b, epilogue, inputs);
@@ -2224,6 +2259,22 @@ void hipblaslt_groupedgemm(std::vector<const Tensor*>& inputA, std::vector<const
   NVTE_CHECK_HIPBLASLT(groupedgemm.run(device_args, stream));
   device_user_args.setStream(stream);
   NVTE_CHECK_CUDA(hipEventRecord(device_event, stream));
+  if (blockwise && use_bias) {
+    for (size_t i = 0; i < m.size(); ++i) {
+      constexpr int threads = 256;
+      const int blocks = static_cast<int>((m[i] * n[i] + threads - 1) / threads);
+      TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+          outputD[i]->data.dtype, OType,
+          TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+              bias[i]->data.dtype, BiasType,
+              hipLaunchKernelGGL((te_gemm_add_bias_kernel<OType, BiasType>), dim3(blocks),
+                                 dim3(threads), 0, stream,
+                                 static_cast<OType *>(outputD[i]->data.dptr),
+                                 static_cast<const BiasType *>(bias[i]->data.dptr),
+                                 m[i], n[i], m[i]);););
+      NVTE_CHECK_CUDA(hipGetLastError());
+    }
+  }
   if(use_bias && grad)
   {
     DType input_type = inputB[0]->data.dtype;
@@ -2665,8 +2716,11 @@ void cublas_gemm(const Tensor* inputA, const Tensor* inputB, Tensor* outputD,
                  int compute_stream_offset = -1) {
   const bool has_epilogue = (inputBias != nullptr && inputBias->data.dptr != nullptr) ||
                             (outputPreGelu != nullptr && outputPreGelu->data.dptr != nullptr);
-  const bool use_fp8 =
-      is_fp8_dtype(inputA->data.dtype) || is_fp8_dtype(inputB->data.dtype);
+  const DType a_dtype = is_fp8_block_scaling(inputA->scaling_mode) && !transa
+                            ? inputA->columnwise_data.dtype : inputA->data.dtype;
+  const DType b_dtype = is_fp8_block_scaling(inputB->scaling_mode) && transb
+                            ? inputB->columnwise_data.dtype : inputB->data.dtype;
+  const bool use_fp8 = is_fp8_dtype(a_dtype) || is_fp8_dtype(b_dtype);
   const char* force_rocm_gemm = std::getenv("NVTE_FORCE_ROCM_GEMM");
   const bool use_default_routing =
       !has_epilogue && !use_fp8 && alpha == 1.0f && !nvte_use_hipblaslt && !nvte_use_rocblas &&

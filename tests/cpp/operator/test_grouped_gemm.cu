@@ -272,6 +272,12 @@ inline std::string grouped_gemm_skip_reason(const TestParams& params) {
       return {};
     }
     return "FP8Current grouped GEMM is not supported on " + arch + ".";
+  } else if (params.recipe == InputRecipe::kFP8BlockScaling1D1D ||
+             params.recipe == InputRecipe::kFP8BlockScaling2D1D) {
+    if (arch == "gfx938" || arch == "gfx92a" || arch == "gfx946") {
+      return {};
+    }
+    return "FP8 block scaling grouped GEMM is not supported on " + arch + ".";
   } else if (params.recipe == InputRecipe::kMXFP8) {
     if (arch != "gfx92a" && arch != "gfx946") {
       return "MXFP8 is not supported on " + arch + ".";
