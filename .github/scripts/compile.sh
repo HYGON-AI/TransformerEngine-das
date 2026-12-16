@@ -97,7 +97,7 @@ download_blas(){
         LATEST=$(printf '%s\n' "$INDEX_HTML" \
         | grep -oE 'href="[^"]+"' \
         | sed 's/^href="//; s/"$//' \
-        | grep -iE "groupedGemm-[0-9]+-${VARIANT}\.tar\.gz$" \
+        | grep -iE "GroupedGemm-[0-9]+-${VARIANT}\.tar\.gz$" \
         | sort \
         | tail -n 1) || true
 
@@ -140,9 +140,9 @@ install_latest_blas() {
     echo "下载最新 nightly blas 包 (版本: ${blas_version})..."
     DEST_DIR="${PKG_DIR}" download_blas "${blas_version}"
 
-    # 包名形如 DTK-26.10-groupedGemm-1204-cut-centos8-x86_64.tar.gz，前缀大小写不定
+    # 包名形如 DTK-26.10-GroupedGemm-1204-cut-centos8-x86_64.tar.gz，前缀大小写不定
     local TARBALL
-    TARBALL="$(find "${PKG_DIR}" -maxdepth 1 -iname '*groupedGemm-*.tar.gz' | head -n 1)"
+    TARBALL="$(find "${PKG_DIR}" -maxdepth 1 -iname '*GroupedGemm-*.tar.gz' | head -n 1)"
     if [ -z "${TARBALL}" ]; then
         echo "错误：未找到下载的 blas 包" >&2
         return 1

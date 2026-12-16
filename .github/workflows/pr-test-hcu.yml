@@ -355,6 +355,15 @@ jobs:
               shell: bash
               run: python3 .github/scripts/parse_junit.py "${REPORTS_DIR:-reports}/junit" --no-fail
 
+            - name: Upload junit reports
+              if: github.event_name == 'pull_request_target'
+              uses: actions/upload-artifact@v4
+              with:
+                name: junit-xml-l0-${{ matrix.hw }}
+                path: ${{ env.REPORTS_DIR }}/junit/*.xml
+                if-no-files-found: ignore
+            
+
     test_l1:
         name: Test L1
         needs: [build]
@@ -479,3 +488,32 @@ jobs:
               if: always()
               shell: bash
               run: python3 .github/scripts/parse_junit.py "${REPORTS_DIR:-reports}/junit" --no-fail
+
+            - name: Upload junit reports
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                name: junit-xml-l1-${{ matrix.hw }}
+                path: ${{ env.REPORTS_DIR }}/junit/*.xml
+                if-no-files-found: ignore
+
+    report:
+        name: Report
+        needs: [test_l0, test_l1]
+        if: always()
+        runs-on: ubuntu-latest
+        permissions:
+          contents: read
+          actions: read
+          checks: write
+          pull-requests: write
+        steps:
+          - uses: actions/download-artifact@v4
+            with:
+              pattern: junit-xml-*
+              path: reports
+          - uses: EnricoMi/publish-unit-test-result-action@v2
+            with:
+              files: reports/**/*.xml
+              comment_title: PR 测试结果
+              check_name: 单元测试结果
