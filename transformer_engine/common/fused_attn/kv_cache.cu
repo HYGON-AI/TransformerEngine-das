@@ -54,7 +54,18 @@ __global__ __launch_bounds__(1024) void reindex_kv_cache_kernel(dtype *k_cache, 
   }
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+__device__ __forceinline__ int64_t head_major_cache_offset(int page, int token, int page_size,
+                                                           int heads, int dim, int element) {
+  const int head = element / dim;
+  return ((static_cast<int64_t>(page) * heads + head) * page_size + token) * dim +
+         element % dim;
+}
+
+template <typename dtype, bool head_major>
+#else
 template <typename dtype>
+#endif
 __global__ __launch_bounds__(1024) void copy_to_kv_cache_kernel(dtype *new_k, dtype *new_v, dtype *k_cache, dtype *v_cache,
                                         int *page_table, int *cu_new_lens, int *cu_cached_lens,
                                         NVTE_QKV_Format qkv_format, int h_kv, int d_k, int d_v,
@@ -76,6 +87,33 @@ __global__ __launch_bounds__(1024) void copy_to_kv_cache_kernel(dtype *new_k, dt
         int page_idx = is_non_paged ? batch_idx : page_list[(cached_len - new_len + i) / page_size];
         dtype *new_token_id_k = new_k + (batch_idx * max_ctx_len + i) * num_elts_k;
         dtype *new_token_id_v = new_v + (batch_idx * max_ctx_len + i) * num_elts_v;
+#ifdef __HIP_PLATFORM_AMD__
+        const int token = (cached_len - new_len + i) % page_size;
+        dtype *token_id_k = nullptr;
+        dtype *token_id_v = nullptr;
+        if constexpr (!head_major) {
+          token_id_k = k_cache + (page_idx * page_size + token) * num_elts_k;
+          token_id_v = v_cache + (page_idx * page_size + token) * num_elts_v;
+        }
+        for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+          if (j < num_elts_k) {
+            if constexpr (head_major) {
+              k_cache[head_major_cache_offset(page_idx, token, page_size, h_kv, d_k, j)] =
+                  new_token_id_k[j];
+            } else {
+              *(token_id_k + j) = *(new_token_id_k + j);
+            }
+          }
+          if (j < num_elts_v) {
+            if constexpr (head_major) {
+              v_cache[head_major_cache_offset(page_idx, token, page_size, h_kv, d_v, j)] =
+                  new_token_id_v[j];
+            } else {
+              *(token_id_v + j) = *(new_token_id_v + j);
+            }
+          }
+        }
+#else
         dtype *token_id_k =
             k_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_k;
         dtype *token_id_v =
@@ -88,6 +126,7 @@ __global__ __launch_bounds__(1024) void copy_to_kv_cache_kernel(dtype *new_k, dt
             *(token_id_v + j) = *(new_token_id_v + j);
           }
         }
+#endif
       }
     }
   } else if (qkv_format == NVTE_QKV_Format::NVTE_SBHD) {
@@ -102,6 +141,33 @@ __global__ __launch_bounds__(1024) void copy_to_kv_cache_kernel(dtype *new_k, dt
         int page_idx = is_non_paged ? batch_idx : page_list[(cached_len - new_len + i) / page_size];
         dtype *new_token_id_k = new_k + (i * b + batch_idx) * num_elts_k;
         dtype *new_token_id_v = new_v + (i * b + batch_idx) * num_elts_v;
+#ifdef __HIP_PLATFORM_AMD__
+        const int token = (cached_len - new_len + i) % page_size;
+        dtype *token_id_k = nullptr;
+        dtype *token_id_v = nullptr;
+        if constexpr (!head_major) {
+          token_id_k = k_cache + (page_idx * page_size + token) * num_elts_k;
+          token_id_v = v_cache + (page_idx * page_size + token) * num_elts_v;
+        }
+        for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+          if (j < num_elts_k) {
+            if constexpr (head_major) {
+              k_cache[head_major_cache_offset(page_idx, token, page_size, h_kv, d_k, j)] =
+                  new_token_id_k[j];
+            } else {
+              *(token_id_k + j) = *(new_token_id_k + j);
+            }
+          }
+          if (j < num_elts_v) {
+            if constexpr (head_major) {
+              v_cache[head_major_cache_offset(page_idx, token, page_size, h_kv, d_v, j)] =
+                  new_token_id_v[j];
+            } else {
+              *(token_id_v + j) = *(new_token_id_v + j);
+            }
+          }
+        }
+#else
         dtype *token_id_k =
             k_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_k;
         dtype *token_id_v =
@@ -114,6 +180,7 @@ __global__ __launch_bounds__(1024) void copy_to_kv_cache_kernel(dtype *new_k, dt
             *(token_id_v + j) = *(new_token_id_v + j);
           }
         }
+#endif
       }
     }
   } else if (qkv_format == NVTE_QKV_Format::NVTE_THD) {
@@ -128,6 +195,33 @@ __global__ __launch_bounds__(1024) void copy_to_kv_cache_kernel(dtype *new_k, dt
         int page_idx = is_non_paged ? batch_idx : page_list[(cached_len - new_len + i) / page_size];
         dtype *new_token_id_k = new_k + (cu_new_lens[batch_idx] + i) * num_elts_k;
         dtype *new_token_id_v = new_v + (cu_new_lens[batch_idx] + i) * num_elts_v;
+#ifdef __HIP_PLATFORM_AMD__
+        const int token = (cached_len - new_len + i) % page_size;
+        dtype *token_id_k = nullptr;
+        dtype *token_id_v = nullptr;
+        if constexpr (!head_major) {
+          token_id_k = k_cache + (page_idx * page_size + token) * num_elts_k;
+          token_id_v = v_cache + (page_idx * page_size + token) * num_elts_v;
+        }
+        for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+          if (j < num_elts_k) {
+            if constexpr (head_major) {
+              k_cache[head_major_cache_offset(page_idx, token, page_size, h_kv, d_k, j)] =
+                  new_token_id_k[j];
+            } else {
+              *(token_id_k + j) = *(new_token_id_k + j);
+            }
+          }
+          if (j < num_elts_v) {
+            if constexpr (head_major) {
+              v_cache[head_major_cache_offset(page_idx, token, page_size, h_kv, d_v, j)] =
+                  new_token_id_v[j];
+            } else {
+              *(token_id_v + j) = *(new_token_id_v + j);
+            }
+          }
+        }
+#else
         dtype *token_id_k =
             k_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_k;
         dtype *token_id_v =
@@ -140,12 +234,17 @@ __global__ __launch_bounds__(1024) void copy_to_kv_cache_kernel(dtype *new_k, dt
             *(token_id_v + j) = *(new_token_id_v + j);
           }
         }
+#endif
       }
     }
   }
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+template <typename dtype, bool head_major>
+#else
 template <typename dtype>
+#endif
 void copy_to_kv_cache_launcher(Tensor new_k, Tensor new_v, Tensor k_cache, Tensor v_cache,
                                Tensor page_table, Tensor cu_new_lens, Tensor cu_cached_lens,
                                NVTE_QKV_Format qkv_format, int h_kv, int d_k, int d_v, int b,
@@ -162,7 +261,11 @@ void copy_to_kv_cache_launcher(Tensor new_k, Tensor new_v, Tensor k_cache, Tenso
       NVTE_CHECK_CUDA(cudaGetLastError());
     }
     dim3 grid_size(b, max_ctx_len);
+#ifdef __HIP_PLATFORM_AMD__
+    copy_to_kv_cache_kernel<dtype, head_major><<<grid_size, block_size, 0, stream>>>(
+#else
     copy_to_kv_cache_kernel<<<grid_size, block_size, 0, stream>>>(
+#endif
         reinterpret_cast<dtype *>(new_k.data.dptr), reinterpret_cast<dtype *>(new_v.data.dptr),
         reinterpret_cast<dtype *>(k_cache.data.dptr), reinterpret_cast<dtype *>(v_cache.data.dptr),
         reinterpret_cast<int *>(page_table.data.dptr),
@@ -173,6 +276,9 @@ void copy_to_kv_cache_launcher(Tensor new_k, Tensor new_v, Tensor k_cache, Tenso
   }
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+template <bool head_major = false>
+#endif
 void copy_to_kv_cache(Tensor new_k, Tensor new_v, Tensor k_cache, Tensor v_cache, Tensor page_table,
                       Tensor cu_new_lens, Tensor cu_cached_lens, NVTE_QKV_Format qkv_format, int b,
                       int max_ctx_len, int max_seq_len, int max_pages_per_seq, bool is_non_paged,
@@ -187,11 +293,19 @@ void copy_to_kv_cache(Tensor new_k, Tensor new_v, Tensor k_cache, Tensor v_cache
                  qkv_format == NVTE_QKV_Format::NVTE_THD,
              "qkv_format must be {BSHD, SBHD, THD}.");
 
+#ifdef __HIP_PLATFORM_AMD__
+  TRANSFORMER_ENGINE_TYPE_SWITCH_FLOAT(
+      k_cache.dtype(), dtype,
+      copy_to_kv_cache_launcher<dtype, head_major>(new_k, new_v, k_cache, v_cache, page_table, cu_new_lens,
+                                       cu_cached_lens, qkv_format, h_kv, d_k, d_v, b, max_ctx_len,
+                                       max_seq_len, max_pages_per_seq, is_non_paged, stream););
+#else
   TRANSFORMER_ENGINE_TYPE_SWITCH_FLOAT(
       k_cache.dtype(), dtype,
       copy_to_kv_cache_launcher<dtype>(new_k, new_v, k_cache, v_cache, page_table, cu_new_lens,
                                        cu_cached_lens, qkv_format, h_kv, d_k, d_v, b, max_ctx_len,
                                        max_seq_len, max_pages_per_seq, is_non_paged, stream););
+#endif
 }
 
 template <typename scalar_t>
@@ -309,6 +423,23 @@ void nvte_copy_to_kv_cache(NVTETensor new_k, NVTETensor new_v, NVTETensor k_cach
                              *convertNVTETensorCheck(cu_cached_lens), qkv_format, b, max_ctx_len,
                              max_seq_len, max_pages_per_seq, is_non_paged, stream);
 }
+
+#ifdef __HIP_PLATFORM_AMD__
+extern "C" void nvte_copy_to_head_major_paged_kv_cache(
+    NVTETensor new_k, NVTETensor new_v, NVTETensor k_cache, NVTETensor v_cache,
+    NVTETensor page_table, NVTETensor cu_new_lens, NVTETensor cu_cached_lens,
+    NVTE_QKV_Format qkv_format, int b, int max_ctx_len, int max_seq_len, int max_pages_per_seq,
+    cudaStream_t stream) {
+  NVTE_API_CALL(nvte_copy_to_head_major_paged_kv_cache);
+  using namespace transformer_engine;
+  kv_cache::copy_to_kv_cache<true>(
+      *convertNVTETensorCheck(new_k), *convertNVTETensorCheck(new_v),
+      *convertNVTETensorCheck(k_cache), *convertNVTETensorCheck(v_cache),
+      *convertNVTETensorCheck(page_table), *convertNVTETensorCheck(cu_new_lens),
+      *convertNVTETensorCheck(cu_cached_lens), qkv_format, b, max_ctx_len, max_seq_len,
+      max_pages_per_seq, false, stream);
+}
+#endif
 
 /***************************************************************************************************
  * KV Cache: Convert a tensor from qkv_format = thd to qkv_format = bshd

@@ -21,6 +21,30 @@
 #include "transformer_engine/fused_attn.h"
 #include "transformer_engine/transformer_engine.h"
 
+#ifdef __HIP_PLATFORM_AMD__
+extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
+                         const NVTETensor Bias, const NVTETensor SoftmaxOffset, NVTETensor S,
+                         NVTETensor O, NVTETensorPack *Aux_CTX_Tensors,
+                         const NVTETensor cu_seqlens_q, const NVTETensor cu_seqlens_kv,
+                         const NVTETensor cu_seqlens_q_padded,
+                         const NVTETensor cu_seqlens_kv_padded, const NVTETensor page_table_k,
+                         const NVTETensor page_table_v, const NVTETensor rng_state,
+                         size_t max_seqlen_q, size_t max_seqlen_kv, bool is_training,
+                         bool return_max_logit, bool cuda_graph, float attn_scale, float dropout,
+                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
+                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_Bias_Type bias_type,
+                         NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
+                         int64_t window_size_left, int64_t window_size_right,
+                         bool bottom_right_diagonal, NVTETensor workspace,
+                         bool compact_paged_cache, cudaStream_t stream);
+
+extern "C" void nvte_copy_to_head_major_paged_kv_cache(
+    NVTETensor new_k, NVTETensor new_v, NVTETensor k_cache, NVTETensor v_cache,
+    NVTETensor page_table, NVTETensor cu_new_lens, NVTETensor cu_cached_lens,
+    NVTE_QKV_Format qkv_format, int b, int max_ctx_len, int max_seq_len, int max_pages_per_seq,
+    cudaStream_t stream);
+#endif
+
 namespace transformer_engine {
 namespace fused_attn {
 #ifndef __HIP_PLATFORM_AMD__
@@ -70,6 +94,8 @@ inline MXFP8PaddedSizes pad_s_d_for_mxfp8(int64_t s_q, int64_t s_kv, int64_t d_q
   p.d_v_scale_padded = DIVUP_TO_MULTIPLE(p.d_v_scale, 4);
   return p;
 }
+
+#endif  // __HIP_PLATFORM_AMD__
 
 // Get matrix strides for a 4D tensor [batch_size, num_heads, sequence_len, head_dim] given a QKV format.
 // strides must point to at least 4 int64_t elements.
@@ -223,6 +249,7 @@ inline void generateMatrixStridesWithLayout(int64_t b, int64_t h, int64_t hg, in
   }
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 void generateMatrixStrides(int64_t b, int64_t h, int64_t s_q, int64_t s_kv, int64_t d,
                            int64_t *strideA, NVTE_QKV_Layout layout, NVTE_QKV_Matrix matrix);
 

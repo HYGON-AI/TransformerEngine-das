@@ -13,6 +13,101 @@
 #include "common.h"
 #include "pybind.h"
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <limits>
+#include "../../../common/fused_attn/utils.h"
+
+namespace {
+
+bool is_head_major_paged_cache(const at::Tensor &cache) {
+  // The cache shape is [page, token, head, dim]. Check for contiguous [page, head, token, dim].
+  return cache.dim() == 4 && cache.transpose(1, 2).is_contiguous();
+}
+
+// Check that Q, K and V share a device and match the declared layout.
+at::Tensor check_hipdnn_qkv(const py::handle q_handle, const py::handle k_handle,
+                           const py::handle v_handle, NVTE_QKV_Layout layout,
+                           bool *compact_paged_cache = nullptr) {
+  const auto q = py::cast<at::Tensor>(q_handle);
+  const auto k = py::cast<at::Tensor>(k_handle);
+  const auto v = py::cast<at::Tensor>(v_handle);
+  const auto q_format = nvte_get_q_format(layout);
+  const auto kv_format = nvte_get_kv_format(layout);
+  NVTE_CHECK(q.is_cuda() && q.device() == k.device() && q.device() == v.device(),
+             "hipDNN fused attention requires Q, K and V on the same HIP device");
+  const int kv_rank = kv_format == NVTE_THD ? 3 : 4;
+  NVTE_CHECK(q.dim() == (q_format == NVTE_THD ? 3 : 4) && k.dim() == kv_rank && v.dim() == kv_rank,
+             "Tensor rank does not match the requested hipDNN QKV layout");
+  const auto shape = [](const at::Tensor &t, NVTE_QKV_Format format) {
+    std::array<size_t, 4> dims{};
+    std::copy(t.sizes().begin(), t.sizes().end(), dims.begin());
+    return AttentionShape(format, dims.data());
+  };
+  const auto sq = shape(q, q_format), sk = shape(k, kv_format), sv = shape(v, kv_format);
+  int64_t q_strides[4], k_strides[4], v_strides[4];
+  const auto batch = q_format == NVTE_THD ? sk.b() : sq.b();
+  transformer_engine::fused_attn::generateMatrixStridesWithLayout(
+      batch, sq.h(), sk.h(), sq.s(), sk.s(), sq.d(), sv.d(), q_strides, k_strides, v_strides,
+      layout);
+  const auto check_strides = [](const at::Tensor &t, NVTE_QKV_Format format,
+                                const int64_t *strides) {
+    std::array<int, 4> order{0, 1, 2, 3};
+    if (format == NVTE_SBHD) order = {2, 0, 1, 3};
+    if (format == NVTE_BSHD) order = {0, 2, 1, 3};
+    if (format == NVTE_THD) order = {2, 1, 3, 0};
+    for (int i = 0; i < t.dim(); ++i) {
+      NVTE_CHECK(t.size(i) == 1 || t.stride(i) == strides[order[i]],
+                 "Tensor strides do not match the requested hipDNN QKV layout");
+    }
+  };
+  check_strides(q, q_format, q_strides);
+  const bool paged = nvte_get_qkv_layout_group(layout) == NVTE_Paged_KV_HD_HD_HD;
+  if (paged && sk.h() > 1) {
+    NVTE_CHECK(compact_paged_cache && kv_format == NVTE_BSHD && is_head_major_paged_cache(k) &&
+                   is_head_major_paged_cache(v),
+               "hipDNN multi-head paged attention requires head-major K and V cache pages");
+    *compact_paged_cache = true;
+  } else {
+    check_strides(k, kv_format, k_strides);
+    check_strides(v, kv_format, v_strides);
+  }
+  return q;
+}
+
+// Check that the page table is a contiguous int32 matrix on the Q device.
+void check_hipdnn_page_table(const std::optional<at::Tensor> &table, const at::Tensor &q) {
+  NVTE_CHECK(table && table->device() == q.device() && table->scalar_type() == at::kInt &&
+                 table->dim() == 2 && table->is_contiguous(),
+             "hipDNN page tables must be contiguous int32 on the Q device");
+}
+
+// These masks use cumulative lengths for Q and KV.
+bool hipdnn_padding_mask(NVTE_Mask_Type mask) {
+  return mask == NVTE_PADDING_MASK || mask == NVTE_PADDING_CAUSAL_MASK ||
+         mask == NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK;
+}
+
+// Check cumulative lengths for padding and storage offsets for THD Q.
+void check_hipdnn_lengths(const at::Tensor &q, NVTE_Mask_Type mask, const at::Tensor &lengths_q,
+                          const at::Tensor &lengths_kv, const std::optional<at::Tensor> &offsets_q,
+                          const std::optional<at::Tensor> &offsets_kv) {
+  auto check = [&](const at::Tensor &offsets) {
+    NVTE_CHECK(offsets.device() == q.device() && offsets.scalar_type() == at::kInt &&
+                   offsets.dim() == 1 && offsets.is_contiguous(),
+               "hipDNN attention sequence offsets must be contiguous int32 on the Q device");
+  };
+  if (hipdnn_padding_mask(mask)) {
+    check(lengths_q);
+    check(lengths_kv);
+  }
+  if (q.dim() == 3) {
+    if (offsets_q) check(*offsets_q);
+    if (offsets_kv) check(*offsets_kv);
+  }
+}
+}  // namespace
+#endif
+
 namespace transformer_engine::pytorch {
 
 // get the fused attention backend
@@ -22,16 +117,12 @@ NVTE_Fused_Attn_Backend get_fused_attn_backend(
     float p_dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q,
     size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left,
     int64_t window_size_right, bool return_max_logit, bool cuda_graph, bool deterministic) {
-#ifdef __HIP_PLATFORM_AMD__
-  return NVTE_Fused_Attn_Backend::NVTE_No_Backend;
-#else
   NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
       is_training, static_cast<NVTEDType>(q_dtype), static_cast<NVTEDType>(kv_dtype), qkv_layout,
       bias_type, attn_mask_type, softmax_type, p_dropout, num_attn_heads, num_gqa_groups,
       max_seqlen_q, max_seqlen_kv, head_dim_qk, head_dim_v, window_size_left, window_size_right,
       return_max_logit, cuda_graph, deterministic);
   return fused_attention_backend;
-#endif
 }
 
 // helper function for S and dP quantizers
@@ -105,12 +196,24 @@ std::vector<py::object> fused_attn_fwd(
     const std::optional<at::Tensor> SoftmaxOffset, const std::optional<at::Generator> rng_gen,
     size_t rng_elts_per_thread, bool return_max_logit, bool cuda_graph) {
 #ifdef __HIP_PLATFORM_AMD__
-  assert(false);
+  bool compact_paged_cache = false;
+  const auto q_tensor = check_hipdnn_qkv(Q, K, V, qkv_layout, &compact_paged_cache);
+  at::cuda::CUDAGuard device_guard(q_tensor.device());
+  check_hipdnn_lengths(q_tensor, attn_mask_type, cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded,
+                       cu_seqlens_kv_padded);
+  if (nvte_get_qkv_layout_group(qkv_layout) == NVTE_Paged_KV_HD_HD_HD) {
+    check_hipdnn_page_table(page_table_k, q_tensor);
+    check_hipdnn_page_table(page_table_v, q_tensor);
+  }
+  NVTE_CHECK(s_quantizer.is_none() && o_quantizer.is_none() && window_size.size() == 2 &&
+                 (fake_dtype == at::kHalf || fake_dtype == at::kBFloat16),
+             "Unsupported hipDNN fused attention forward options");
 #else
   // Ensure that cuDNN handle is created on the correct device,
   // overriding torch.cuda.set_device calls from user side.
   // Assumes all tensors passed are on the same device.
   at::cuda::CUDAGuard device_guard(cu_seqlens_q.device());
+#endif
 
   auto none = py::none();
 
@@ -137,9 +240,17 @@ std::vector<py::object> fused_attn_fwd(
   const DType fake_dtype_te = GetTransformerEngineDType(fake_dtype);
   auto [te_O, py_O, o_amax_buf] =
       quantizer_helper(o_quantizer, o_shape, fake_dtype_te, true, std::nullopt);
+#ifdef __HIP_PLATFORM_AMD__
+  if (hipdnn_padding_mask(attn_mask_type) && o_format != NVTE_THD) {
+    te_O.zero_(at::cuda::getCurrentCUDAStream());
+  }
+#endif
 
   // construct NVTE tensors
   TensorWrapper te_Bias;
+#ifdef __HIP_PLATFORM_AMD__
+  at::Tensor hipdnn_bias;
+#endif
   TensorWrapper te_cu_seqlens_q, te_cu_seqlens_kv;
   TensorWrapper te_cu_seqlens_q_padded, te_cu_seqlens_kv_padded;
   TensorWrapper te_page_table_k, te_page_table_v;
@@ -157,9 +268,16 @@ std::vector<py::object> fused_attn_fwd(
     NVTE_ERROR("Fused attention only supports FP8 and BF16/FP16 data types. \n");
   }
   if ((bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI) && (Bias.has_value())) {
+#ifdef __HIP_PLATFORM_AMD__
+    NVTE_CHECK(Bias->device() == q_tensor.device(),
+               "hipDNN bias must match Q's device");
+    hipdnn_bias = Bias->contiguous();
+    te_Bias = makeTransformerEngineTensor(hipdnn_bias);
+#else
     auto bias_sizes = Bias.value().sizes().vec();
     std::vector<size_t> bias_shape{bias_sizes.begin(), bias_sizes.end()};
     te_Bias = makeTransformerEngineTensor(Bias.value().data_ptr(), bias_shape, DType::kFloat32);
+#endif
   }
   auto cu_seqlens_q_sizes = cu_seqlens_q.sizes().vec();
   std::vector<size_t> cu_seqlens_q_shape{cu_seqlens_q_sizes.begin(), cu_seqlens_q_sizes.end()};
@@ -206,6 +324,30 @@ std::vector<py::object> fused_attn_fwd(
                                     DType::kFloat32, nullptr, nullptr, nullptr);
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+  at::Tensor rng_state;
+  if (is_training && p_dropout != 0) {
+    const size_t batch = q_tensor.dim() == 3 ? cu_seqlens_q.numel() - 1 : o_parsed.b();
+    size_t draws = 1;
+    for (size_t dim : {batch, o_parsed.h(), max_seqlen_q, max_seqlen_kv}) {
+      NVTE_CHECK(dim != 0 && draws <= (std::numeric_limits<int64_t>::max() - 3) / dim,
+                 "Invalid hipDNN dropout shape");
+      draws *= dim;
+    }
+    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
+        rng_gen, at::cuda::detail::getDefaultCUDAGenerator());
+    rng_state = at::empty({2}, q_tensor.options().dtype(at::kLong));
+    philox_unpack(init_philox_state(gen, draws), rng_state.data_ptr<int64_t>());
+    // hipDNN takes a Philox counter. PyTorch counts individual draws.
+    rng_state.select(0, 1).floor_divide_(4);
+  } else if (is_training) {
+    rng_state = at::zeros({2}, q_tensor.options().dtype(at::kLong));
+  }
+  TensorWrapper te_rng_state;
+  if (rng_state.defined()) {
+    te_rng_state = makeTransformerEngineTensor(rng_state);
+  }
+#else
   // extract rng seed and offset
   auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
       rng_gen, at::cuda::detail::getDefaultCUDAGenerator());
@@ -214,6 +356,7 @@ std::vector<py::object> fused_attn_fwd(
   auto rng_state = torch::empty({2}, options);
   philox_unpack(philox_args, static_cast<int64_t *>(rng_state.data_ptr()));
   auto te_rng_state = makeTransformerEngineTensor(rng_state);
+#endif
 
   // create auxiliary output tensors
   NVTETensorPack nvte_aux_tensor_pack;
@@ -224,14 +367,22 @@ std::vector<py::object> fused_attn_fwd(
 
   // populate tensors with appropriate shapes and dtypes
   NVTE_SCOPED_GIL_RELEASE({
+#ifdef __HIP_PLATFORM_AMD__
+    nvte_hipdnn_fused_attn_fwd(
+#else
     nvte_fused_attn_fwd(
+#endif
         te_Q.data(), te_K.data(), te_V.data(), te_Bias.data(), te_SoftmaxOffset.data(), te_S.data(),
         te_O.data(), &nvte_aux_tensor_pack, te_cu_seqlens_q.data(), te_cu_seqlens_kv.data(),
         te_cu_seqlens_q_padded.data(), te_cu_seqlens_kv_padded.data(), te_page_table_k.data(),
         te_page_table_v.data(), te_rng_state.data(), max_seqlen_q, max_seqlen_kv, is_training,
         return_max_logit, cuda_graph, attn_scale, p_dropout, qkv_layout, o_format,
         qkv_scale_inv_format, bias_type, attn_mask_type, softmax_type, window_size[0],
-        window_size[1], bottom_right_diagonal, workspace.data(), at::cuda::getCurrentCUDAStream());
+        window_size[1], bottom_right_diagonal, workspace.data(),
+#ifdef __HIP_PLATFORM_AMD__
+        compact_paged_cache,
+#endif
+        at::cuda::getCurrentCUDAStream());
   });
 
   // allocate memory for workspace and auxiliary output tensors
@@ -255,15 +406,33 @@ std::vector<py::object> fused_attn_fwd(
   size_t i = 0;
   at::Tensor output_tensor;
   // intermediate softmax stats tensor S
-  output_tensor =
-      allocateSpace(nvte_shape_to_vector(nvte_tensor_shape(nvte_aux_tensor_pack.tensors[i])),
-                    static_cast<DType>(nvte_tensor_type(nvte_aux_tensor_pack.tensors[i])), false);
-  set_tensor_param(i++, output_tensor);
+#ifdef __HIP_PLATFORM_AMD__
+  // Avoid creating an empty stats tensor when hipDNN inference only returns O.
+  const bool has_stats = nvte_aux_tensor_pack.size != 0;
+#else
+  constexpr bool has_stats = true;
+#endif
+  if (has_stats) {
+    output_tensor =
+        allocateSpace(nvte_shape_to_vector(nvte_tensor_shape(nvte_aux_tensor_pack.tensors[i])),
+                      static_cast<DType>(nvte_tensor_type(nvte_aux_tensor_pack.tensors[i])), false);
+#ifdef __HIP_PLATFORM_AMD__
+    if (hipdnn_padding_mask(attn_mask_type)) {
+      output_tensor.fill_(-std::numeric_limits<float>::infinity());
+    }
+#endif
+    set_tensor_param(i++, output_tensor);
+  }
   // return_max_logit=true allocates Max after S
   if (return_max_logit) {
     output_tensor =
         allocateSpace(nvte_shape_to_vector(nvte_tensor_shape(nvte_aux_tensor_pack.tensors[i])),
                       static_cast<DType>(nvte_tensor_type(nvte_aux_tensor_pack.tensors[i])), false);
+#ifdef __HIP_PLATFORM_AMD__
+    if (hipdnn_padding_mask(attn_mask_type)) {
+      output_tensor.fill_(-std::numeric_limits<float>::infinity());
+    }
+#endif
     set_tensor_param(i++, output_tensor);
   }
   // rng_state
@@ -271,9 +440,15 @@ std::vector<py::object> fused_attn_fwd(
     set_tensor_param(i++, rng_state);
   }
   // bias (optional)
+#ifdef __HIP_PLATFORM_AMD__
+  if (i < nvte_aux_tensor_pack.size && hipdnn_bias.defined()) {
+    set_tensor_param(i++, hipdnn_bias);
+  }
+#else
   if ((bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI) && (Bias.has_value())) {
     set_tensor_param(i++, Bias.value());
   }
+#endif
   // softmax_offset (optional)
   if ((softmax_type != NVTE_VANILLA_SOFTMAX) && (SoftmaxOffset.has_value())) {
     set_tensor_param(i++, SoftmaxOffset.value());
@@ -281,14 +456,22 @@ std::vector<py::object> fused_attn_fwd(
 
   // execute the kernel
   NVTE_SCOPED_GIL_RELEASE({
+#ifdef __HIP_PLATFORM_AMD__
+    nvte_hipdnn_fused_attn_fwd(
+#else
     nvte_fused_attn_fwd(
+#endif
         te_Q.data(), te_K.data(), te_V.data(), te_Bias.data(), te_SoftmaxOffset.data(), te_S.data(),
         te_O.data(), &nvte_aux_tensor_pack, te_cu_seqlens_q.data(), te_cu_seqlens_kv.data(),
         te_cu_seqlens_q_padded.data(), te_cu_seqlens_kv_padded.data(), te_page_table_k.data(),
         te_page_table_v.data(), te_rng_state.data(), max_seqlen_q, max_seqlen_kv, is_training,
         return_max_logit, cuda_graph, attn_scale, p_dropout, qkv_layout, o_format,
         qkv_scale_inv_format, bias_type, attn_mask_type, softmax_type, window_size[0],
-        window_size[1], bottom_right_diagonal, workspace.data(), at::cuda::getCurrentCUDAStream());
+        window_size[1], bottom_right_diagonal, workspace.data(),
+#ifdef __HIP_PLATFORM_AMD__
+        compact_paged_cache,
+#endif
+        at::cuda::getCurrentCUDAStream());
   });
 
   // destroy tensor wrappers, but not allocated memory
@@ -296,7 +479,6 @@ std::vector<py::object> fused_attn_fwd(
 
   // if training, [O, softmax-related tensors, rng_state]; if inference, [O]
   return output_tensors;
-#endif
 }
 
 // fused attention BWD with separate Q, K and V
@@ -314,8 +496,35 @@ std::vector<py::object> fused_attn_bwd(
     const std::optional<at::Tensor> cu_seqlens_kv_padded, py::handle s_quantizer,
     py::handle dp_quantizer, py::handle dqkv_quantizer, bool cuda_graph) {
 #ifdef __HIP_PLATFORM_AMD__
-  assert(false);
-#else
+  const auto q_tensor = check_hipdnn_qkv(Q, K, V, qkv_layout);
+  at::cuda::CUDAGuard device_guard(q_tensor.device());
+  check_hipdnn_lengths(q_tensor, attn_mask_type, cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded,
+                       cu_seqlens_kv_padded);
+  const auto o_tensor = py::cast<at::Tensor>(O);
+  const auto do_tensor = py::cast<at::Tensor>(dO);
+  const size_t aux_count = bias_type == NVTE_POST_SCALE_BIAS ? 3 : 2;
+  const bool has_max_logit = Aux_CTX_Tensors.size() == aux_count + 1;
+  NVTE_CHECK(
+      s_quantizer.is_none() && dp_quantizer.is_none() && dqkv_quantizer.is_none() &&
+          window_size.size() == 2 && (fake_dtype == at::kHalf || fake_dtype == at::kBFloat16) &&
+          o_tensor.device() == q_tensor.device() && do_tensor.device() == q_tensor.device() &&
+          o_tensor.is_contiguous() && do_tensor.is_contiguous() &&
+          (Aux_CTX_Tensors.size() == aux_count || has_max_logit) &&
+          Aux_CTX_Tensors[0].device() == q_tensor.device() &&
+          Aux_CTX_Tensors[0].is_contiguous(),
+      "Unsupported hipDNN fused attention backward options");
+  if (p_dropout != 0.0f) {
+    const auto &rng_state = Aux_CTX_Tensors[has_max_logit ? 2 : 1];
+    NVTE_CHECK(rng_state.device() == q_tensor.device() && rng_state.is_contiguous(),
+               "hipDNN dropout requires a contiguous RNG state on the Q device");
+  }
+  if (bias_type == NVTE_POST_SCALE_BIAS) {
+    NVTE_CHECK(
+        Aux_CTX_Tensors[has_max_logit ? 3 : 2].device() == q_tensor.device() &&
+            Aux_CTX_Tensors[has_max_logit ? 3 : 2].is_contiguous(),
+        "hipDNN attention requires contiguous bias on the Q device");
+  }
+#endif
   auto none = py::none();
 
   // create QKV, O, dO tensor wrappers
@@ -583,7 +792,6 @@ std::vector<py::object> fused_attn_bwd(
   nvte_tensor_pack_destroy(&nvte_aux_tensor_pack);
 
   return {py_dQ, py_dK, py_dV, py::cast(dBias), py::cast(dSoftmaxOffset)};
-#endif
 }
 
 at::Tensor fa_prepare_fwd(at::Tensor qkvi) {
@@ -1083,6 +1291,17 @@ void copy_to_kv_cache(at::Tensor new_k, at::Tensor new_v, at::Tensor k_cache, at
   auto te_cu_new_lens = makeTransformerEngineTensor(cu_new_lens);
   auto te_cu_cached_lens = makeTransformerEngineTensor(cu_cached_lens);
 
+#ifdef __HIP_PLATFORM_AMD__
+  if (!is_non_paged && (!k_cache.is_contiguous() || !v_cache.is_contiguous())) {
+    NVTE_CHECK(is_head_major_paged_cache(k_cache) && is_head_major_paged_cache(v_cache),
+               "Paged K and V cache must use the same supported layout");
+    nvte_copy_to_head_major_paged_kv_cache(
+        te_new_k.data(), te_new_v.data(), te_k_cache.data(), te_v_cache.data(),
+        te_page_table.data(), te_cu_new_lens.data(), te_cu_cached_lens.data(),
+        qkv_format, b, max_ctx_len, max_seq_len, max_pages_per_seq, at::cuda::getCurrentCUDAStream());
+    return;
+  }
+#endif
   nvte_copy_to_kv_cache(te_new_k.data(), te_new_v.data(), te_k_cache.data(), te_v_cache.data(),
                         te_page_table.data(), te_cu_new_lens.data(), te_cu_cached_lens.data(),
                         qkv_format, b, max_ctx_len, max_seq_len, max_pages_per_seq, is_non_paged,
