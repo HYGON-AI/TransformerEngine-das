@@ -13,6 +13,7 @@ import logging
 import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.common.recipe import (
     Format,
@@ -2114,6 +2115,8 @@ class DotProductAttention(TransformerEngineBaseModule):
                     flash_attention_backend == FlashAttentionUtils.version
                     and not isinstance(value_layer, Float8TensorStorage)
                     and head_dim_qk != head_dim_v
+                    # Hygon FA2 supports MLA with 192-wide Q/K and 128-wide V natively.
+                    and not (IS_HIP_EXTENSION and head_dim_qk == 192 and head_dim_v == 128)
                 ):
                     (
                         query_layer,
