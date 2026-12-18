@@ -714,11 +714,53 @@ if (NVTE_UB_WITH_MPI)
     target_compile_definitions(transformer_engine PUBLIC NVTE_UB_WITH_MPI)
 endif()
 
-option(NVTE_ENABLE_NVSHMEM "Compile with NVSHMEM library" OFF)
+option(NVTE_ENABLE_NVSHMEM "Enable SHMEM (rocSHMEM on ROCm, NVSHMEM on CUDA)" OFF)
 if (NVTE_ENABLE_NVSHMEM)
-    add_subdirectory(nvshmem_api)
-    target_link_libraries(transformer_engine PUBLIC nvshmemapi)
-    target_include_directories(transformer_engine PUBLIC ${NVSHMEMAPI_INCLUDE_DIR})
+    if (USE_ROCM)
+        set(ROCSHMEM_HOME "$ENV{ROCSHMEM_HOME}" CACHE PATH "Location of the split rocSHMEM installation")
+        if (NOT ROCSHMEM_HOME)
+            message(FATAL_ERROR "Set ROCSHMEM_HOME to the split rocSHMEM installation")
+        endif()
+        get_filename_component(ROCSHMEM_HOME "${ROCSHMEM_HOME}" REALPATH)
+        set(_rocshmem_include "${ROCSHMEM_HOME}/include")
+        set(_rocshmem_lib "${ROCSHMEM_HOME}/lib")
+        set(_rocshmem_host "${_rocshmem_lib}/librocshmem_host.so")
+        set(_rocshmem_device "${_rocshmem_lib}/librocshmem_device.a")
+        foreach(_required IN ITEMS "${_rocshmem_include}/rocshmem/rocshmem.hpp"
+                                   "${_rocshmem_host}" "${_rocshmem_device}")
+            if (NOT EXISTS "${_required}")
+                message(FATAL_ERROR "Required split rocSHMEM artifact is missing: ${_required}")
+            endif()
+        endforeach()
+
+        find_package(MPI REQUIRED COMPONENTS CXX)
+        # HIPify translates the shared CUDA/ROCm wait source. Keep RDC confined to SHMEM TUs.
+        add_library(te_rocshmem_device OBJECT
+            nvshmem_api/nvshmem_waitkernel.hip)
+        set_target_properties(te_rocshmem_device PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_compile_options(te_rocshmem_device PRIVATE -fgpu-rdc)
+        target_compile_definitions(te_rocshmem_device PRIVATE NVTE_ENABLE_NVSHMEM)
+        target_include_directories(te_rocshmem_device PRIVATE
+            "${_rocshmem_include}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_link_libraries(te_rocshmem_device PRIVATE MPI::MPI_CXX)
+
+        target_sources(transformer_engine PRIVATE $<TARGET_OBJECTS:te_rocshmem_device>)
+        # Pass the host DSO by name to the HIP driver. With DTK 26.10 AICC, passing it
+        # as a positional file leaves the registration object's fatbin reference resolved
+        # by host.so instead of defining the alias for Core's own GPU image.
+        target_link_libraries(transformer_engine PRIVATE
+            -Wl,--whole-archive "${_rocshmem_device}" -Wl,--no-whole-archive
+            "-L${_rocshmem_lib}" -Wl,--no-as-needed -lrocshmem_host -Wl,--as-needed)
+        target_link_options(transformer_engine PRIVATE -fgpu-rdc
+            -Wl,-u,ROCSHMEM_CTX_DEFAULT -Wl,-u,rocshmem_force_link_device_module)
+        set_property(TARGET transformer_engine APPEND PROPERTY BUILD_RPATH "${_rocshmem_lib}")
+        set_property(TARGET transformer_engine APPEND PROPERTY INSTALL_RPATH "${_rocshmem_lib}")
+        message(STATUS "Using split rocSHMEM libraries from ${_rocshmem_lib}")
+    else()
+        add_subdirectory(nvshmem_api)
+        target_link_libraries(transformer_engine PUBLIC nvshmemapi)
+        target_include_directories(transformer_engine PUBLIC ${NVSHMEMAPI_INCLUDE_DIR})
+    endif()
 endif()
 
 option(NVTE_WITH_CUBLASMP "Use cuBLASMp for tensor parallel GEMMs" OFF)

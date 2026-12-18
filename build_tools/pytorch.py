@@ -169,6 +169,7 @@ def setup_pytorch_extension(
 
     library_dirs = []
     libraries = []
+    shmem_link_args = {}
     if bool(int(os.getenv("NVTE_UB_WITH_MPI", "0"))):
         assert (
             os.getenv("MPI_HOME") is not None
@@ -181,17 +182,25 @@ def setup_pytorch_extension(
             library_dirs.append(mpi_path / "lib")
             libraries.append("mpi")
 
-    if bool(int(os.getenv("NVTE_ENABLE_NVSHMEM", 0))):
-        assert (
-            os.getenv("NVSHMEM_HOME") is not None
-        ), "NVSHMEM_HOME must be set when compiling with NVTE_ENABLE_NVSHMEM=1"
-        nvshmem_home = Path(os.getenv("NVSHMEM_HOME"))
-        include_dirs.append(nvshmem_home / "include")
-        library_dirs.append(nvshmem_home / "lib")
-        libraries.append("nvshmem_host")
+    if bool(int(os.getenv("NVTE_ENABLE_NVSHMEM", "0"))):
+        home = "ROCSHMEM_HOME" if rocm_build() else "NVSHMEM_HOME"
+        if not os.getenv(home):
+            raise ValueError(f"{home} must be set when compiling with NVTE_ENABLE_NVSHMEM=1")
+        prefix = Path(os.environ[home]).resolve()
+        include_dirs.append(prefix / "include")
         cxx_flags.append("-DNVTE_ENABLE_NVSHMEM")
         if rocm_build():
+            if not os.getenv("MPI_HOME"):
+                raise ValueError("MPI_HOME must be set to compile the rocSHMEM headers")
+            include_dirs.append(Path(os.environ["MPI_HOME"]) / "include")
             nvcc_flags.append("-DNVTE_ENABLE_NVSHMEM")
+            shmem_link_args = {
+                "extra_objects": [str(prefix / "lib/librocshmem_host.so")],
+                "runtime_library_dirs": [str(prefix / "lib")],
+            }
+        else:
+            library_dirs.append(prefix / "lib")
+            libraries.append("nvshmem_host")
 
     if bool(int(os.getenv("NVTE_WITH_CUBLASMP", 0))):
         cxx_flags.append("-DNVTE_WITH_CUBLASMP")
@@ -212,6 +221,7 @@ def setup_pytorch_extension(
             },
             libraries=[str(lib) for lib in libraries],
             library_dirs=[str(lib_dir) for lib_dir in library_dirs],
+            **shmem_link_args,
         )
     else:
         return CppExtension(
