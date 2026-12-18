@@ -629,6 +629,40 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Clean up and finalize the NVSHMEM communication backend and free associated resources",
         py::call_guard<py::gil_scoped_release>());
 
+#if defined(NVTE_ENABLE_NVSHMEM) && defined(USE_ROCM)
+  m.def("rocshmem_alltoall_on_current_stream",
+        &transformer_engine::pytorch::rocshmem_alltoall_on_current_stream,
+        "Exchange equal byte blocks with every PE.",
+        py::arg("src"), py::arg("dst"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("rocshmem_broadcast_on_current_stream",
+        &transformer_engine::pytorch::rocshmem_broadcast_on_current_stream,
+        "Broadcast src from root to every PE.",
+        py::arg("src"), py::arg("dst"), py::arg("root"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("rocshmem_allreduce_sum_on_current_stream",
+        &transformer_engine::pytorch::rocshmem_allreduce_sum_on_current_stream,
+        "Sum FP32 tensors across all PEs.",
+        py::arg("src"), py::arg("dst"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("rocshmem_allgather_on_current_stream",
+        &transformer_engine::pytorch::rocshmem_allgather_on_current_stream,
+        "Gather equal byte blocks in PE order.",
+        py::arg("src"), py::arg("dst"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("rocshmem_reduce_scatter_sum_on_current_stream",
+        &transformer_engine::pytorch::rocshmem_reduce_scatter_sum_on_current_stream,
+        "Sum FP32 tensors and scatter equal chunks in PE order.",
+        py::arg("src"), py::arg("dst"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("rocshmem_alltoallv_on_current_stream",
+        &transformer_engine::pytorch::rocshmem_alltoallv_on_current_stream,
+        "Exchange uint8 segments with per-PE int64 device counts and offsets in bytes.",
+        py::arg("src"), py::arg("dst"), py::arg("src_counts"), py::arg("src_displs"),
+        py::arg("dst_counts"), py::arg("dst_displs"),
+        py::call_guard<py::gil_scoped_release>());
+#endif
+
   // multi-tensor functions
   m.def("multi_tensor_scale", &transformer_engine::pytorch::multi_tensor_scale_cuda,
         "Fused overflow check + scale for a list of contiguous tensors",
