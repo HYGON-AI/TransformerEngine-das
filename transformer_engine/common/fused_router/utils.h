@@ -20,10 +20,6 @@
 #include "transformer_engine/fused_router.h"
 #include "transformer_engine/transformer_engine.h"
 
-#ifdef __HIP_PLATFORM_AMD__
-#define __syncwarp __syncthreads
-#endif
-
 namespace transformer_engine {
 namespace fused_router {
 
@@ -401,7 +397,9 @@ __device__ inline void radix_topk_and_mask(CompType *scores, int data_size, int 
 
     // Warp ballot to count how many lanes have a qualifying element
 #ifdef __HIP_PLATFORM_AMD__
-    unsigned long long ballot = __ballot_sync((unsigned long long)0xffffffff, is_greater);
+    // Keep the 32 bits belonging to this logical warp within the wavefront.
+    unsigned long long ballot = __ballot_sync(__activemask(), is_greater);
+    ballot = (ballot >> (__lane_id() - lane_id)) & 0xffffffffull;
     int lane_prefix = __popcll(ballot & ((1ull << lane_id) - 1));  // exclusive prefix
     int total_qualifying = __popcll(ballot);
 #else
@@ -431,7 +429,8 @@ __device__ inline void radix_topk_and_mask(CompType *scores, int data_size, int 
     bool is_equal = valid && (u == desired);
 
 #ifdef __HIP_PLATFORM_AMD__
-    unsigned long long ballot = __ballot_sync((unsigned long long)0xffffffff, is_equal);
+    unsigned long long ballot = __ballot_sync(__activemask(), is_equal);
+    ballot = (ballot >> (__lane_id() - lane_id)) & 0xffffffffull;
     int lane_prefix = __popcll(ballot & ((1ull << lane_id) - 1));
     int total_equal = __popcll(ballot);
 #else

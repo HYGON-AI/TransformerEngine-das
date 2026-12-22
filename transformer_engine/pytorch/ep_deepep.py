@@ -432,7 +432,6 @@ def prepare(
     )
     if host_total:
         # Eager mode has no overflow: kept rows equal the original demand.
-        # Preserve the pinned-host copy and ep_prepare's outer stream sync.
         total_recv_tokens.copy_(state.num_expert_rows, non_blocking=True)
     recv_capacity = context.recv_capacity_per_rank
     if not context.drop_on_overflow and recv_capacity is not None:
@@ -550,6 +549,30 @@ def dispatch(
     if context.drop_on_overflow:
         state.header[3].copy_(scatter_stats[2].sum(dtype=torch.int64))
     state.save_dispatch(handle)
+
+
+def prepare_and_dispatch(
+    context: "DeepEPContext",
+    handle_mem: torch.Tensor,
+    topk_idx: torch.Tensor,
+    tokens: torch.Tensor,
+    topk_weights: torch.Tensor,
+    token_counts: torch.Tensor,
+    total_recv_tokens: torch.Tensor,
+    top_k: int,
+    alignment: int,
+    recv_tokens: Optional[torch.Tensor] = None,
+    recv_topk_weights: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare and dispatch into supplied buffers, or size both outputs in eager mode."""
+    prepare(context, handle_mem, topk_idx, token_counts, top_k, alignment, total_recv_tokens)
+    if recv_tokens is None and recv_topk_weights is None:
+        torch.cuda.current_stream().synchronize()
+        num_recv_tokens = int(total_recv_tokens.item())
+        recv_tokens = tokens.new_empty((num_recv_tokens, tokens.shape[-1]))
+        recv_topk_weights = topk_weights.new_empty((num_recv_tokens,))
+    dispatch(context, handle_mem, tokens, topk_weights, recv_tokens, recv_topk_weights)
+    return recv_tokens, recv_topk_weights
 
 
 def combine(
