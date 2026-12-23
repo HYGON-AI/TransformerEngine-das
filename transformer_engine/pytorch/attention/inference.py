@@ -4,11 +4,13 @@
 
 """Inference"""
 import logging
+import os
 from collections import OrderedDict, defaultdict
 from typing import Optional, List
 from einops import rearrange
 
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch.attention.custom_ops import (
     copy_to_kv_cache,
@@ -645,22 +647,48 @@ class PagedKVCacheManager(KVCacheManager):
 
     def allocate_memory(self, layer_number):
         """Allocate memory for the cache"""
-        k_cache = torch.zeros(
-            self.total_num_pages,
-            self.page_size,
-            self.num_heads,
-            self.head_dim_k,
-            dtype=self.dtype,
-            device=torch.cuda.current_device(),
-        )
-        v_cache = torch.zeros(
-            self.total_num_pages,
-            self.page_size,
-            self.num_heads,
-            self.head_dim_v,
-            dtype=self.dtype,
-            device=torch.cuda.current_device(),
-        )
+        if IS_HIP_EXTENSION:
+            device = torch.cuda.current_device()
+            # Cache allocation precedes backend selection. The current gfx936 SDPA
+            # provider needs head-major pages when the cache has multiple KV heads.
+            head_major = (
+                self.num_heads > 1
+                and self.dtype in (torch.float16, torch.bfloat16)
+                and os.getenv("NVTE_FUSED_ATTN", "1") != "0"
+                and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx936"
+            )
+
+            def allocate_pages(head_dim):
+                if head_major:
+                    # Keep the public [page, token, head, dim] shape with heads stored first.
+                    return torch.zeros(
+                        self.total_num_pages, self.num_heads, self.page_size, head_dim,
+                        dtype=self.dtype, device=device,
+                    ).transpose(1, 2)
+                return torch.zeros(
+                    self.total_num_pages, self.page_size, self.num_heads, head_dim,
+                    dtype=self.dtype, device=device,
+                )
+
+            k_cache = allocate_pages(self.head_dim_k)
+            v_cache = allocate_pages(self.head_dim_v)
+        else:
+            k_cache = torch.zeros(
+                self.total_num_pages,
+                self.page_size,
+                self.num_heads,
+                self.head_dim_k,
+                dtype=self.dtype,
+                device=torch.cuda.current_device(),
+            )
+            v_cache = torch.zeros(
+                self.total_num_pages,
+                self.page_size,
+                self.num_heads,
+                self.head_dim_v,
+                dtype=self.dtype,
+                device=torch.cuda.current_device(),
+            )
         # Mutated in place, so CUDA graphs are only captured if the addresses are fixed.
         torch._dynamo.mark_static_address(k_cache)
         torch._dynamo.mark_static_address(v_cache)
