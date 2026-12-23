@@ -751,6 +751,24 @@ void nvshmem_wait_on_current_stream(at::Tensor signal, const std::string &wait_k
 
 void nvshmem_finalize();
 
+#if defined(NVTE_ENABLE_NVSHMEM) && defined(USE_ROCM)
+void rocshmem_alltoall_on_current_stream(const at::Tensor &src, const at::Tensor &dst);
+
+void rocshmem_broadcast_on_current_stream(const at::Tensor &src, const at::Tensor &dst, int root);
+
+void rocshmem_allreduce_sum_on_current_stream(const at::Tensor &src, const at::Tensor &dst);
+
+void rocshmem_allgather_on_current_stream(const at::Tensor &src, const at::Tensor &dst);
+
+void rocshmem_reduce_scatter_sum_on_current_stream(const at::Tensor &src, const at::Tensor &dst);
+
+void rocshmem_alltoallv_on_current_stream(const at::Tensor &src, const at::Tensor &dst,
+                                          const at::Tensor &src_counts,
+                                          const at::Tensor &src_displs,
+                                          const at::Tensor &dst_counts,
+                                          const at::Tensor &dst_displs);
+#endif
+
 /***************************************************************************************************
  * Comm+GEMM Overlap Wrappers
  **************************************************************************************************/
