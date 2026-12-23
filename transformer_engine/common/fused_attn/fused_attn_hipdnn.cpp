@@ -63,6 +63,10 @@ struct PagedCache {
   size_t num_pages = 0;
   size_t page_size = 0;
   bool head_major = false;
+  int64_t k_table_stride = 0;
+  int64_t v_table_stride = 0;
+
+  size_t required_pages(size_t sk) const { return transformer_engine::DIVUP(sk, page_size); }
 };
 
 bool is_paged_cache(NVTE_QKV_Layout layout) {
@@ -79,8 +83,7 @@ bool uses_padding(NVTE_Mask_Type mask) {
 bool supports_paged_cache(size_t groups, size_t sk, const PagedCache &cache) {
   // With one KV head, the two page layouts are identical.
   return (groups == 1 || cache.head_major) && cache.num_pages != 0 && cache.page_size != 0 &&
-         sk <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
-         sk % cache.page_size == 0;
+         sk <= static_cast<size_t>(std::numeric_limits<int32_t>::max());
 }
 
 bool supported_layout(NVTE_QKV_Layout layout) {
@@ -341,8 +344,8 @@ SdpaPlan &get_hipdnn_plan(const SdpaConfig &config, bool is_training, bool backw
                                    window.left, window.right,
                                    window.left >= 0 &&
                                        (window.bottom_right || is_bottom_right_mask(mask)),
-                                   cache.num_pages, cache.page_size, return_max_logit,
-                                   is_training, backward,
+                                   cache.num_pages, cache.page_size, cache.k_table_stride,
+                                   cache.v_table_stride, return_max_logit, is_training, backward,
                                    do_format, grad_layout, deterministic);
   // Plans are per thread and device, like the native fused attention graphs.
   static thread_local std::map<std::decay_t<decltype(key)>, SdpaPlanPtr> plans;
@@ -472,11 +475,13 @@ SdpaPlan &get_hipdnn_plan(const SdpaConfig &config, bool is_training, bool backw
     attr.set_generate_stats(is_training || return_max_logit);
     set_sdpa_options(attr, config, *plan);
     if (paged) {
-      const int64_t pages_per_sequence = sk / cache.page_size;
-      const Extents dims{q_dims[0], 1, pages_per_sequence, 1};
-      const Extents strides{pages_per_sequence, pages_per_sequence, 1, 1};
-      plan->page_table_k = input("page_table_k", dims, strides, fe::DataType::INT32);
-      plan->page_table_v = input("page_table_v", dims, strides, fe::DataType::INT32);
+      // A preallocated table can have more columns than this sequence needs.
+      const Extents dims{q_dims[0], 1, static_cast<int64_t>(cache.required_pages(sk)), 1};
+      const auto page_table = [&](const char *name, int64_t stride) {
+        return input(name, dims, {stride, stride, 1, 1}, fe::DataType::INT32);
+      };
+      plan->page_table_k = page_table("page_table_k", cache.k_table_stride);
+      plan->page_table_v = page_table("page_table_v", cache.v_table_stride);
       attr.set_paged_attention_k_table(plan->page_table_k)
           .set_paged_attention_v_table(plan->page_table_v)
           .set_paged_attention_max_seq_len_kv(static_cast<int32_t>(sk));
@@ -547,13 +552,14 @@ void bind_sdpa_lengths(std::unordered_map<GraphTensor, void *> &pack, const Sdpa
   }
 }
 
-void *page_table_data(NVTETensor tensor, const SdpaConfig &config) {
+const SimpleTensor &check_page_table(NVTETensor tensor, const SdpaConfig &config) {
   const auto &table = convertNVTETensorCheck(tensor)->data;
-  const size_t pages_per_sequence = config.sk / config.cache.page_size;
   NVTE_CHECK(table.dptr && table.dtype == DType::kInt32 && table.shape.size() == 2 &&
-                 table.shape[0] >= config.batch && table.shape[1] == pages_per_sequence,
+                 table.shape[0] >= config.batch &&
+                 table.shape[1] >= config.cache.required_pages(config.sk) &&
+                 table.shape[1] <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
              "hipDNN requires int32 page tables covering the KV cache");
-  return table.dptr;
+  return table;
 }
 
 void bind_sdpa_rng(std::unordered_map<GraphTensor, void *> &pack, const SdpaPlan &plan,
@@ -751,6 +757,13 @@ extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor 
     bias = &convertNVTETensorCheck(Bias)->data;
     set_bias_shape(config, *bias);
   }
+  const SimpleTensor *k_table = nullptr, *v_table = nullptr;
+  if (is_paged_cache(qkv_layout)) {
+    k_table = &check_page_table(page_table_k, config);
+    v_table = &check_page_table(page_table_v, config);
+    config.cache.k_table_stride = static_cast<int64_t>(k_table->shape[1]);
+    config.cache.v_table_stride = static_cast<int64_t>(v_table->shape[1]);
+  }
   auto handle = hipdnn_handle(stream);
   auto &plan =
       get_hipdnn_plan(config, is_training, false, o_format, qkv_layout, false, handle, stream);
@@ -782,8 +795,8 @@ extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor 
   bind_sdpa_rng(pack, plan, rng_state, wk.dptr, stream);
   if (bias) pack.emplace(plan.bias, bias->dptr);
   if (plan.page_table_k) {
-    pack.emplace(plan.page_table_k, page_table_data(page_table_k, config));
-    pack.emplace(plan.page_table_v, page_table_data(page_table_v, config));
+    pack.emplace(plan.page_table_k, k_table->dptr);
+    pack.emplace(plan.page_table_v, v_table->dptr);
   }
   if (plan.stats) {
     const size_t expected_size = (return_max_logit ? 2 : 1) + (is_training ? (bias ? 2 : 1) : 0);
