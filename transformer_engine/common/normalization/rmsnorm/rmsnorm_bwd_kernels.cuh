@@ -51,6 +51,83 @@ union dx_add_t<Ivec, Ovec, FusedAdd, false> {
   dx_t dx;
 };
 
+#ifdef __HIP_PLATFORM_AMD__
+// One block computes the scalar mean(dy * y) needed by every dx tile of a row.
+template <typename T, int HIDDEN_SIZE, int THREADS, int BYTES_PER_LDG>
+__global__ __launch_bounds__(THREADS) void rmsnorm_bwd_row_coeff(BackwardKernelParams params) {
+  constexpr int ELTS = BYTES_PER_LDG / sizeof(T);
+  constexpr int VECTORS = HIDDEN_SIZE / ELTS;
+  using RowReducer = Reducer<float, 1, 1, THREADS / THREADS_PER_WARP>;
+  __shared__ float smem[RowReducer::SMEM_BYTES / sizeof(float)];
+
+  const int row = blockIdx.x;
+  const float rs = static_cast<const float *>(params.rs)[row];
+  const float shift = params.zero_centered_gamma ? 1.f : 0.f;
+  const size_t base = static_cast<size_t>(row) * VECTORS;
+  float dot = 0.f;
+#pragma unroll
+  for (int col = threadIdx.x; col < VECTORS; col += THREADS) {
+    Vec<T, ELTS> x, dz, gamma;
+    x.load_from(params.x, base + col);
+    dz.load_from(params.dz, base + col);
+    gamma.load_from(params.gamma, col);
+#pragma unroll
+    for (int i = 0; i < ELTS; ++i) {
+      const float y = rs * static_cast<float>(x.data.elt[i]);
+      const float dy =
+          (static_cast<float>(gamma.data.elt[i]) + shift) * static_cast<float>(dz.data.elt[i]);
+      dot += dy * y;
+    }
+  }
+  RowReducer reducer(params, 0, 0, 0, threadIdx.x / THREADS_PER_WARP,
+                     threadIdx.x % THREADS_PER_WARP, smem);
+  dot = reducer.reduce(dot, Sum<float>());
+  if (threadIdx.x == 0) {
+    static_cast<float *>(params.workspace)[row] = dot * (1.f / HIDDEN_SIZE);
+  }
+}
+
+// Reuse gamma across rows and emit one partial dgamma per column and row group.
+template <typename T, int HIDDEN_SIZE, int THREADS, int BYTES_PER_LDG>
+__global__ __launch_bounds__(THREADS) void rmsnorm_bwd_apply_row_coeff(
+    BackwardKernelParams params) {
+  constexpr int ELTS = BYTES_PER_LDG / sizeof(T);
+  constexpr int VECTORS = HIDDEN_SIZE / ELTS;
+  constexpr int TILES = VECTORS / THREADS;
+  static_assert(HIDDEN_SIZE % (THREADS * ELTS) == 0, "Expected full column tiles");
+  const int group = blockIdx.x / TILES;
+  const int col = (blockIdx.x % TILES) * THREADS + threadIdx.x;
+  const int rows_per_group = 1 + (params.rows - 1) / params.ctas_per_col;
+  const int start = group * rows_per_group;
+  const float shift = params.zero_centered_gamma ? 1.f : 0.f;
+  Vec<T, ELTS> gamma;
+  gamma.load_from(params.gamma, col);
+  Vec<float, ELTS> dgamma;
+  dgamma.clear();
+
+#pragma unroll 1
+  for (int j = 0; j < rows_per_group && j < params.rows - start; ++j) {
+    const int row = start + j;
+    const size_t index = static_cast<size_t>(row) * VECTORS + col;
+    const float rs = static_cast<const float *>(params.rs)[row];
+    const float correction = static_cast<const float *>(params.workspace)[row];
+    Vec<T, ELTS> x, dz, dx;
+    x.load_from(params.x, index);
+    dz.load_from(params.dz, index);
+#pragma unroll
+    for (int i = 0; i < ELTS; ++i) {
+      const float y = rs * static_cast<float>(x.data.elt[i]);
+      const float grad = static_cast<float>(dz.data.elt[i]);
+      const float dy = (static_cast<float>(gamma.data.elt[i]) + shift) * grad;
+      dx.data.elt[i] = static_cast<T>(rs * (dy - correction * y));
+      dgamma.data.elt[i] += grad * y;
+    }
+    dx.store_to(params.dx, index);
+  }
+  dgamma.store_to(params.dgamma_part, static_cast<size_t>(group) * VECTORS + col);
+}
+#endif
+
 template <typename Ktraits, bool FusedAdd>
 __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_kernel(
     BackwardKernelParams params) {

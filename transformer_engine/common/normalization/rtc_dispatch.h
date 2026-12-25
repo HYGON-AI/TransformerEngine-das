@@ -53,6 +53,9 @@ void register_rmsnorm_bwd_tuned(DType wtype, DType itype, DType otype, DType cty
                                 int ctas_per_row, int warps_m, int warps_n, int bytes_per_ldg_main,
                                 int bytes_per_ldg_final, bool with_add,
                                 StaticFallback<BackwardKernelParams> static_fallback = nullptr);
+#ifdef __HIP_PLATFORM_AMD__
+void register_rmsnorm_bwd_split(DType dtype, int hidden_size);
+#endif
 void register_rmsnorm_bwd_general(DType wtype, DType itype, DType otype, DType ctype,
                                   int hidden_size, int warps_m, int warps_n, int bytes_per_ldg_main,
                                   int bytes_per_ldg_final, bool with_add,

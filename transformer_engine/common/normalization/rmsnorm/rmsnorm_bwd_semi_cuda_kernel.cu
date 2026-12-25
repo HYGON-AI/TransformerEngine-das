@@ -247,6 +247,21 @@ REGISTER_NORM_LAUNCHER(RMSNorm, Backward, tuned, 8192, fp32, fp32, fp32, fp32, 1
 REGISTER_NORM_LAUNCHER(RMSNorm, Backward, tuned, 8192, fp16, fp16, fp16, fp32, 1, 1, 4, 16, 4);
 REGISTER_NORM_LAUNCHER(RMSNorm, Backward, tuned, 8192, bf16, bf16, bf16, fp32, 1, 1, 4, 16, 4);
 
+#ifdef __HIP_PLATFORM_AMD__
+// The split kernels require matching input, output and weight types. When RTC is
+// disabled, the registry uses the existing general launcher for the static fallback.
+#define REGISTER_RMSN_BWD_SPLIT(HIDDEN_SIZE, TYPE)                               \
+  [[maybe_unused]] static const int rmsn_bwd_split_##HIDDEN_SIZE##_##TYPE = [] { \
+    rtc_norm::register_rmsnorm_bwd_split(TypeToDType<TYPE>::value, HIDDEN_SIZE); \
+    return 0;                                                                    \
+  }()
+
+REGISTER_RMSN_BWD_SPLIT(16384, fp32);
+REGISTER_RMSN_BWD_SPLIT(16384, fp16);
+REGISTER_RMSN_BWD_SPLIT(16384, bf16);
+#undef REGISTER_RMSN_BWD_SPLIT
+#endif
+
 // Create rmsnorm bwd general launch function and register. Macro signature:
 //  HIDDEN_SIZE, WTYPE, ITYPE, OTYPE, CTYPE, ...
 //                             WARPS_M, WARPS_N, BYTES_PER_LDG, BYTES_PER_LDG_FINAL
