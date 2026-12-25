@@ -337,16 +337,26 @@ struct AdamFunctor {
 
     n -= chunk_idx * chunk_size;
 
-    // see note in multi_tensor_scale_kernel.cu
+#ifdef __HIP_PLATFORM_AMD__
+    // Rotate whole rounds only. All four lists must use the same permutation.
+    constexpr int round_size = BLOCK_SIZE * ILP;
+    const bool rotate =
+        n >= chunk_size && chunk_size >= 2 * round_size && (chunk_size & (chunk_size - 1)) == 0;
+    const index_t phase = rotate ? (chunk_idx & (chunk_size / round_size - 1)) * round_size : 0;
+#else
+    constexpr bool rotate = false;
+    constexpr index_t phase = 0;
+#endif
     for (index_t i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
+      const index_t base = rotate ? (phase + i_start) & (chunk_size - 1) : i_start;
       MATH_T r_g[ILP];
       MATH_T r_p[ILP];
       MATH_T r_m[ILP];
       MATH_T r_v[ILP];
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        int i = base + threadIdx.x + ii * blockDim.x;
+        if (rotate || (i < n && i < chunk_size)) {
           r_g[ii] = static_cast<MATH_T>(g[i]);
           r_p[ii] = static_cast<MATH_T>(p[i]);
           r_m[ii] = static_cast<MATH_T>(m[i]);
@@ -358,6 +368,37 @@ struct AdamFunctor {
           r_v[ii] = MATH_T(0);
         }
       }
+#ifdef __HIP_PLATFORM_AMD__
+      // Prepare two independent denominators before issuing the final divisions.
+      static_assert(ILP % 2 == 0);
+      const bool l2 = mode == ADAM_MODE_0;
+#pragma unroll
+      for (int pair = 0; pair < ILP; pair += 2) {
+        MATH_T num[2], den[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int k = pair + j;
+          const MATH_T grad = l2 ? r_g[k] + decay * r_p[k] : r_g[k];
+          MATH_T m_old = beta1 * r_m[k], m_new = (1 - beta1) * grad;
+          MATH_T v_old = beta2 * r_v[k], v_new = (1 - beta2) * grad * grad;
+          // Keep the original product rounding when the compiler schedules both updates.
+          asm("" : "+v"(m_old), "+v"(m_new), "+v"(v_old), "+v"(v_new));
+          r_m[k] = m_old + m_new;
+          r_v[k] = v_old + v_new;
+          num[j] = r_m[k] / beta1_correction;
+          den[j] = sqrtf(r_v[k] / beta2_correction) + epsilon;
+        }
+        // Make both denominators available before either dependent division is issued.
+        asm("" : "+v"(den[0]), "+v"(den[1]));
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int k = pair + j;
+          MATH_T update = num[j] / den[j];
+          if (!l2) update += decay * r_p[k];
+          r_p[k] -= lr * update;
+        }
+      }
+#else
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         if (mode == ADAM_MODE_0) {  // L2
@@ -379,10 +420,11 @@ struct AdamFunctor {
           r_p[ii] = r_p[ii] - (lr * update);
         }
       }
+#endif
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        int i = base + threadIdx.x + ii * blockDim.x;
+        if (rotate || (i < n && i < chunk_size)) {
           p[i] = static_cast<PARAM_T>(r_p[ii]);
           m[i] = static_cast<MOMENT_T>(r_m[ii]);
           v[i] = static_cast<MOMENT_T>(r_v[ii]);
