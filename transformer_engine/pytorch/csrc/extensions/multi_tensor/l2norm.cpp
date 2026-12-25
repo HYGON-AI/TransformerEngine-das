@@ -14,7 +14,12 @@ std::tuple<at::Tensor, at::Tensor> multi_tensor_l2norm_cuda(
   bool per_tensor = per_tensor_python.has_value() ? per_tensor_python.value() : false;
 
   auto float_options = tensor_lists[0][0].options().dtype(at::kFloat);
+#ifdef USE_ROCM
+  // The HIP L2NormFunctor initializes all 320 slots, including those outside the first grid.
+  auto output = at::empty({320}, float_options);
+#else
   auto output = at::zeros({320}, float_options);
+#endif
 
   at::Tensor output_per_tensor;
   at::Tensor ret_per_tensor;

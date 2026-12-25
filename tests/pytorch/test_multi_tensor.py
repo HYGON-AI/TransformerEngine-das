@@ -291,6 +291,29 @@ def test_multi_tensor_l2norm(input_size_pair, applier, repeat, in_type, per_tens
     assert overflow_buf.item() == 0
 
 
+@pytest.mark.parametrize("per_tensor", [False, True])
+@pytest.mark.parametrize(
+    "sizes",
+    [
+        # A single tensor spans the 320-block launch limit.
+        pytest.param([321 * 4096], id="split_tensor"),
+        # The first launch hits the tensor limit. The second uses more scratch slots.
+        pytest.param([4] * 110 + [212 * 4096], id="larger_second_grid"),
+    ],
+)
+def test_multi_tensor_l2norm_multiple_launches(sizes, per_tensor):
+    inputs = list(torch.ones(sum(sizes), device="cuda", dtype=torch.float32).split(sizes))
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device="cuda")
+    applier = MultiTensorApply(4096)
+    norm, norms = applier(tex.multi_tensor_l2norm, overflow_buf, [inputs], per_tensor)
+
+    counts = torch.tensor(sizes, dtype=torch.float32, device="cuda")
+    torch.testing.assert_close(norm.reshape(()), counts.sum().sqrt())
+    if per_tensor:
+        torch.testing.assert_close(norms, counts.sqrt())
+    assert overflow_buf.item() == 0
+
+
 @pytest.mark.parametrize("input_size_pair", input_size_pairs)
 @pytest.mark.parametrize("applier", appliers)
 @pytest.mark.parametrize("repeat", [1, 55])
