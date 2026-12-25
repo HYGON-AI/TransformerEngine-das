@@ -28,11 +28,13 @@ input_size_pairs = [
     (33333, 555),
     (555, 33333),
 ]
+# Both tensors must contain complete chunks to exercise the aligned scale kernels.
+scale_input_size_pairs = input_size_pairs + [pytest.param((65536, 2 * 65536), id="full_chunks")]
 appliers = [MultiTensorApply(2048 * 32), MultiTensorApply(333), MultiTensorApply(33333)]
 mxfp8_available, reason_for_no_mxfp8 = is_mxfp8_available(return_reason=True)
 
 
-@pytest.mark.parametrize("input_size_pair", input_size_pairs)
+@pytest.mark.parametrize("input_size_pair", scale_input_size_pairs)
 @pytest.mark.parametrize("applier", appliers)
 @pytest.mark.parametrize("repeat", [1, 55])
 @pytest.mark.parametrize("in_type", [torch.float32, torch.float16, torch.bfloat16])
@@ -142,7 +144,7 @@ def test_multi_tensor_scale(input_size_pair, applier, repeat, in_type, out_type,
     )
 
 
-@pytest.mark.parametrize("input_size_pair", input_size_pairs)
+@pytest.mark.parametrize("input_size_pair", scale_input_size_pairs)
 @pytest.mark.parametrize("applier", appliers)
 @pytest.mark.parametrize("repeat", [1, 55])
 @pytest.mark.parametrize("in_type", [torch.float32, torch.float16, torch.bfloat16])
