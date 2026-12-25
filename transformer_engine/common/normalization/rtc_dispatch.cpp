@@ -680,6 +680,66 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
   TeNormalizationRegistry<BackwardKernelParams>::registerFunction(key, std::move(closure));
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+void register_rmsnorm_bwd_split(DType dtype, int hidden) {
+  using Registry = TeNormalizationRegistry<BackwardKernelParams>;
+  constexpr int threads = 256;
+  constexpr int bytes_per_load = 16;
+  const int tile = threads * bytes_per_load / byte_size_of(dtype);
+  NVTE_CHECK(hidden > 0 && hidden % tile == 0, "Split RMSNorm requires complete column tiles");
+  const int tiles = hidden / tile;
+  auto key = [=](bool tuned) {
+    return get_key(NVTE_Norm_Backend::Te, NVTE_Norm_Type::RMSNorm, NVTE_Norm_Stage::Backward, dtype,
+                   dtype, dtype, DType::kFloat32, 0, hidden, false, tuned);
+  };
+  const auto label = concat_strings("rmsnorm_bwd_split,t=", static_cast<int>(dtype), ",h=", hidden);
+  const auto args = concat_strings("<", cpp_name_for(dtype), ", ", hidden, ", ", threads, ", ",
+                                   bytes_per_load, ">");
+  const auto reduce = concat_strings(label, ",reduce");
+  const auto apply = concat_strings(label, ",apply");
+  const auto finalize = concat_strings(label, ",finalize");
+  const auto reduce_expr =
+      concat_strings("&::transformer_engine::normalization::rmsnorm_bwd_row_coeff", args);
+  const auto apply_expr =
+      concat_strings("&::transformer_engine::normalization::rmsnorm_bwd_apply_row_coeff", args);
+  const auto finalize_expr =
+      concat_strings("&::transformer_engine::normalization::rmsnorm_bwd_finalize_general_kernel<",
+                     cpp_name_for(dtype), ", float, 4, 1, 4, 32>");
+
+  auto closure = [=](LaunchParams<BackwardKernelParams>& launch, bool configure) {
+    auto& params = launch.params;
+    if (!rtc::is_enabled() || params.rows == 0) {
+      // Keep the existing general registration and its optional static fallback.
+      return Registry::getKernel(key(false))(launch, configure);
+    }
+    auto& mgr = rtc::KernelManager::instance();
+    auto ensure = [&](const std::string& name, const std::string& expr) {
+      if (!mgr.is_compiled(name)) {
+        compile_norm_kernel(mgr, name, expr,
+                            string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu,
+                            "rmsnorm_bwd_kernel.cu");
+      }
+    };
+    ensure(reduce, reduce_expr);
+    ensure(apply, apply_expr);
+    ensure(finalize, finalize_expr);
+    if (configure) {
+      // Target eight rows per partial and bound the partial buffer for long sequences.
+      params.ctas_per_row = 1;
+      params.ctas_per_col =
+          std::min(1 + (params.rows - 1) / 8, std::max(1, launch.multiprocessorCount));
+      launch.workspace_bytes = static_cast<size_t>(params.rows) * sizeof(float);
+      launch.dgamma_part_bytes = static_cast<size_t>(params.ctas_per_col) * hidden * sizeof(float);
+      return;
+    }
+    mgr.launch(reduce, dim3(params.rows), dim3(threads), 0, launch.stream, params);
+    mgr.launch(apply, dim3(params.ctas_per_col * tiles), dim3(threads), 0, launch.stream, params);
+    mgr.launch(finalize, dim3(hidden / 32), dim3(32, 4), 0, launch.stream, params);
+  };
+  Registry::registerFunction(key(true), std::move(closure));
+}
+#endif
+
 void register_rmsnorm_bwd_general(DType wt, DType it, DType ot, DType ct, int hidden, int wm,
                                   int wn, int bl_main, int bl_final, bool with_add,
                                   StaticFallback<BackwardKernelParams> static_fallback) {
