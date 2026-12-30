@@ -20,6 +20,7 @@ from .utils import (
     cuda_version,
     get_cuda_include_dirs,
     debug_build_enabled,
+    nccl_ep_enabled,
     setup_mpi_flags,
     rocm_build,
     hipify,
@@ -38,7 +39,7 @@ def install_requirements() -> List[str]:
             "packaging",
             "pydantic",
             "nvdlfw-inspect",
-            "nvidia-cudnn-frontend>=1.25.0",
+            "nvidia-cudnn-frontend>=1.28.0",
         ]
     else:
         return ["torch>=2.1", "einops", "packaging", "pydantic", "nvdlfw-inspect"]
@@ -160,7 +161,7 @@ def setup_pytorch_extension(
     # Mirror the NCCL EP gate from setup.py / common CMake. When disabled, the
     # ep.cpp source no-ops at the #ifdef boundary; without the define it would
     # produce undefined references to nvte_ep_*.
-    if not rocm_build() and bool(int(os.getenv("NVTE_WITH_NCCL_EP", "1"))):
+    if nccl_ep_enabled():
         cxx_flags.append("-DNVTE_WITH_NCCL_EP")
         # PyTorch's symm-mem headers gate the NCCL_HAS_SYMMEM_* feature macros on
         # USE_NCCL. The EP extension shares the symm-mem NCCL comm with torch, so
