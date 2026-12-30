@@ -19,6 +19,8 @@
 
 namespace {
 
+using transformer_engine::fused_attn::uses_padding;
+
 bool is_head_major_paged_cache(const at::Tensor &cache) {
   // The cache shape is [page, token, head, dim]. Check for contiguous [page, head, token, dim].
   return cache.dim() == 4 && cache.transpose(1, 2).is_contiguous();
@@ -74,36 +76,29 @@ at::Tensor check_hipdnn_qkv(const py::handle q_handle, const py::handle k_handle
   return q;
 }
 
-// Check that the page table is a contiguous int32 matrix on the Q device.
+// Check the page table before wrapping its data pointer as int32.
 void check_hipdnn_page_table(const std::optional<at::Tensor> &table, const at::Tensor &q) {
   NVTE_CHECK(table && table->device() == q.device() && table->scalar_type() == at::kInt &&
-                 table->dim() == 2 && table->is_contiguous(),
+                 table->is_contiguous(),
              "hipDNN page tables must be contiguous int32 on the Q device");
 }
 
-// These masks use cumulative lengths for Q and KV.
-bool hipdnn_padding_mask(NVTE_Mask_Type mask) {
-  return mask == NVTE_PADDING_MASK || mask == NVTE_PADDING_CAUSAL_MASK ||
-         mask == NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK;
-}
-
-// Check cumulative lengths for padding and storage offsets for THD Q.
-void check_hipdnn_lengths(const at::Tensor &q, NVTE_Mask_Type mask, const at::Tensor &lengths_q,
-                          const at::Tensor &lengths_kv, const std::optional<at::Tensor> &offsets_q,
+// Only THD tensors use storage offsets in addition to cumulative lengths.
+void check_hipdnn_lengths(const at::Tensor &q, NVTE_QKV_Layout layout, NVTE_Mask_Type mask,
+                          const at::Tensor &lengths_q, const at::Tensor &lengths_kv,
+                          const std::optional<at::Tensor> &offsets_q,
                           const std::optional<at::Tensor> &offsets_kv) {
   auto check = [&](const at::Tensor &offsets) {
     NVTE_CHECK(offsets.device() == q.device() && offsets.scalar_type() == at::kInt &&
                    offsets.dim() == 1 && offsets.is_contiguous(),
                "hipDNN attention sequence offsets must be contiguous int32 on the Q device");
   };
-  if (hipdnn_padding_mask(mask)) {
+  if (uses_padding(mask)) {
     check(lengths_q);
     check(lengths_kv);
   }
-  if (q.dim() == 3) {
-    if (offsets_q) check(*offsets_q);
-    if (offsets_kv) check(*offsets_kv);
-  }
+  if (offsets_q && nvte_get_q_format(layout) == NVTE_THD) check(*offsets_q);
+  if (offsets_kv && nvte_get_kv_format(layout) == NVTE_THD) check(*offsets_kv);
 }
 }  // namespace
 #endif
@@ -199,8 +194,8 @@ std::vector<py::object> fused_attn_fwd(
   bool compact_paged_cache = false;
   const auto q_tensor = check_hipdnn_qkv(Q, K, V, qkv_layout, &compact_paged_cache);
   at::cuda::CUDAGuard device_guard(q_tensor.device());
-  check_hipdnn_lengths(q_tensor, attn_mask_type, cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded,
-                       cu_seqlens_kv_padded);
+  check_hipdnn_lengths(q_tensor, qkv_layout, attn_mask_type, cu_seqlens_q, cu_seqlens_kv,
+                       cu_seqlens_q_padded, cu_seqlens_kv_padded);
   if (nvte_get_qkv_layout_group(qkv_layout) == NVTE_Paged_KV_HD_HD_HD) {
     check_hipdnn_page_table(page_table_k, q_tensor);
     check_hipdnn_page_table(page_table_v, q_tensor);
@@ -241,7 +236,7 @@ std::vector<py::object> fused_attn_fwd(
   auto [te_O, py_O, o_amax_buf] =
       quantizer_helper(o_quantizer, o_shape, fake_dtype_te, true, std::nullopt);
 #ifdef __HIP_PLATFORM_AMD__
-  if (hipdnn_padding_mask(attn_mask_type) && o_format != NVTE_THD) {
+  if (uses_padding(attn_mask_type) && o_format != NVTE_THD) {
     te_O.zero_(at::cuda::getCurrentCUDAStream());
   }
 #endif
@@ -417,7 +412,7 @@ std::vector<py::object> fused_attn_fwd(
         allocateSpace(nvte_shape_to_vector(nvte_tensor_shape(nvte_aux_tensor_pack.tensors[i])),
                       static_cast<DType>(nvte_tensor_type(nvte_aux_tensor_pack.tensors[i])), false);
 #ifdef __HIP_PLATFORM_AMD__
-    if (hipdnn_padding_mask(attn_mask_type)) {
+    if (uses_padding(attn_mask_type)) {
       output_tensor.fill_(-std::numeric_limits<float>::infinity());
     }
 #endif
@@ -429,7 +424,7 @@ std::vector<py::object> fused_attn_fwd(
         allocateSpace(nvte_shape_to_vector(nvte_tensor_shape(nvte_aux_tensor_pack.tensors[i])),
                       static_cast<DType>(nvte_tensor_type(nvte_aux_tensor_pack.tensors[i])), false);
 #ifdef __HIP_PLATFORM_AMD__
-    if (hipdnn_padding_mask(attn_mask_type)) {
+    if (uses_padding(attn_mask_type)) {
       output_tensor.fill_(-std::numeric_limits<float>::infinity());
     }
 #endif
@@ -498,8 +493,8 @@ std::vector<py::object> fused_attn_bwd(
 #ifdef __HIP_PLATFORM_AMD__
   const auto q_tensor = check_hipdnn_qkv(Q, K, V, qkv_layout);
   at::cuda::CUDAGuard device_guard(q_tensor.device());
-  check_hipdnn_lengths(q_tensor, attn_mask_type, cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded,
-                       cu_seqlens_kv_padded);
+  check_hipdnn_lengths(q_tensor, qkv_layout, attn_mask_type, cu_seqlens_q, cu_seqlens_kv,
+                       cu_seqlens_q_padded, cu_seqlens_kv_padded);
   const auto o_tensor = py::cast<at::Tensor>(O);
   const auto do_tensor = py::cast<at::Tensor>(dO);
   const size_t aux_count = bias_type == NVTE_POST_SCALE_BIAS ? 3 : 2;

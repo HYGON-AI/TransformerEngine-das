@@ -33,6 +33,7 @@ namespace {
 using transformer_engine::convertNVTETensor;
 using transformer_engine::convertNVTETensorCheck;
 using transformer_engine::DType;
+using transformer_engine::fused_attn::uses_padding;
 using transformer_engine::Shape;
 using transformer_engine::SimpleTensor;
 using transformer_engine::Tensor;
@@ -41,6 +42,7 @@ using GraphTensor = std::shared_ptr<fe::graph::TensorAttributes>;
 using Extents = std::array<int64_t, 4>;
 constexpr int64_t rng_alignment = 16;
 
+// Check whether the current GPU can use the hipDNN SDPA provider.
 bool hipdnn_supported_arch() {
   static const bool supported = [] {
     int device = 0;
@@ -75,11 +77,7 @@ bool is_paged_cache(NVTE_QKV_Layout layout) {
 
 bool is_thd_query(NVTE_QKV_Layout layout) { return nvte_get_q_format(layout) == NVTE_THD; }
 
-bool uses_padding(NVTE_Mask_Type mask) {
-  return mask == NVTE_PADDING_MASK || mask == NVTE_PADDING_CAUSAL_MASK ||
-         mask == NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK;
-}
-
+// Check the page table and sequence length constraints for paged KV cache.
 bool supports_paged_cache(size_t groups, size_t sk, const PagedCache &cache) {
   // With one KV head, the two page layouts are identical.
   return (groups == 1 || cache.head_major) && cache.num_pages != 0 && cache.page_size != 0 &&
@@ -113,12 +111,6 @@ bool supported_layout(NVTE_QKV_Layout layout) {
   }
 }
 
-bool supports_bias(NVTE_Bias_Type bias, NVTE_Mask_Type mask) {
-  return bias == NVTE_NO_BIAS || (bias == NVTE_POST_SCALE_BIAS && !uses_padding(mask)) ||
-         (bias == NVTE_ALIBI &&
-          (mask == NVTE_CAUSAL_MASK || mask == NVTE_CAUSAL_BOTTOM_RIGHT_MASK));
-}
-
 bool supports_head_dims(NVTE_QKV_Layout layout, size_t dim_qk, size_t dim_v) {
   return dim_qk != 0 && dim_v != 0 &&
          (dim_qk == dim_v || nvte_get_qkv_layout_group(layout) == NVTE_HD_HD_HD);
@@ -128,17 +120,25 @@ bool is_bottom_right_mask(NVTE_Mask_Type mask) {
   return mask == NVTE_CAUSAL_BOTTOM_RIGHT_MASK || mask == NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK;
 }
 
-bool supports_window(NVTE_Mask_Type mask, size_t sq, size_t sk, const SdpaWindow &window) {
+bool supports_window(NVTE_Mask_Type mask, const SdpaWindow &window) {
   const auto left = window.left, right = window.right;
   const bool causal = mask == NVTE_CAUSAL_MASK || mask == NVTE_PADDING_CAUSAL_MASK ||
                       is_bottom_right_mask(mask);
   if (!causal && mask != NVTE_NO_MASK && mask != NVTE_PADDING_MASK) return false;
-  if (is_bottom_right_mask(mask) && sq > sk) return false;
   if (left == -1) return right == -1 || (causal && right == 0);
   return left >= 0 && left < std::numeric_limits<int32_t>::max() && right >= 0 &&
-         right <= std::numeric_limits<int32_t>::max() && (!causal || right == 0) && sq <= sk;
+         right <= std::numeric_limits<int32_t>::max() && (!causal || right == 0);
 }
 
+// Identify the ALiBi statistics case that hipDNN currently cannot calculate correctly.
+bool unsupported_bottom_right_alibi_stats(NVTE_Bias_Type bias, NVTE_Mask_Type mask,
+                                          size_t sq, size_t sk, const SdpaWindow &window,
+                                          bool return_max_logit) {
+  const bool bottom_right = is_bottom_right_mask(mask) || (window.left >= 0 && window.bottom_right);
+  return return_max_logit && bias == NVTE_ALIBI && bottom_right && (uses_padding(mask) || sq != sk);
+}
+
+// Check the backend-level limits before building a hipDNN graph.
 bool hipdnn_supports(bool training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_QKV_Layout layout,
                      NVTE_Bias_Type bias, NVTE_Mask_Type mask, NVTE_Softmax_Type softmax,
                      float dropout, size_t h, size_t hg, size_t sq, size_t sk, size_t dq, size_t dv,
@@ -146,18 +146,18 @@ bool hipdnn_supports(bool training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_
                      bool return_max_logit = false) {
   const bool paged = is_paged_cache(layout);
   const bool thd = is_thd_query(layout);
-  if (paged && (training || !uses_padding(mask) ||
-                (cache && !supports_paged_cache(hg, sk, *cache)))) return false;
-  if (window.left >= 0 && (bias != NVTE_NO_BIAS || dropout != 0)) return false;
-  // hipDNN omits the bottom-right ALiBi shift from Max when Q is shorter than KV.
-  if (return_max_logit && bias == NVTE_ALIBI && mask == NVTE_CAUSAL_BOTTOM_RIGHT_MASK && sq < sk) {
+  if (paged && (training || (cache && !supports_paged_cache(hg, sk, *cache)))) return false;
+  if (bias != NVTE_NO_BIAS && bias != NVTE_POST_SCALE_BIAS && bias != NVTE_ALIBI) return false;
+  // hipDNN omits the bottom-right ALiBi shift from LSE and Max. With padding,
+  // actual lengths can differ even when the maximum sequence lengths match.
+  if (unsupported_bottom_right_alibi_stats(bias, mask, sq, sk, window, return_max_logit)) {
     return false;
   }
   return (q_dtype == kNVTEFloat16 || q_dtype == kNVTEBFloat16) && kv_dtype == q_dtype &&
          supported_layout(layout) && (!thd || uses_padding(mask)) &&
-         supports_bias(bias, mask) && softmax == NVTE_VANILLA_SOFTMAX && dropout >= 0 &&
-         dropout < 1 && h != 0 && hg != 0 && h % hg == 0 && sq != 0 && sk != 0 &&
-         supports_head_dims(layout, dq, dv) && supports_window(mask, sq, sk, window);
+         softmax == NVTE_VANILLA_SOFTMAX && dropout >= 0 && dropout < 1 && h != 0 && hg != 0 &&
+         h % hg == 0 && sq != 0 && sk != 0 && supports_head_dims(layout, dq, dv) &&
+         supports_window(mask, window);
 }
 
 bool supported_format(NVTE_QKV_Format format) {
@@ -185,6 +185,7 @@ HipdnnLifetime &hipdnn_lifetime() {
   return *lifetime;
 }
 
+// Set provider options and locate the SDPA kernels shipped with the loaded DTK.
 void configure_hipdnn_environment() {
   static std::once_flag once;
   std::call_once(once, [] {
@@ -218,6 +219,7 @@ void configure_hipdnn_environment() {
   });
 }
 
+// Create a hipDNN handle and register safe shutdown handling.
 void create_hipdnn_handle(hipdnnHandle_t *handle) {
   configure_hipdnn_environment();
   NVTE_CHECK(hipdnnCreate(handle) == HIPDNN_STATUS_SUCCESS, "hipDNN handle creation failed");
@@ -238,6 +240,7 @@ void create_hipdnn_handle(hipdnnHandle_t *handle) {
   }
 }
 
+// Destroy the handle unless the hipDNN frontend is already shutting down.
 void destroy_hipdnn_handle(hipdnnHandle_t handle) {
   if (handle != nullptr) {
     auto &lifetime = hipdnn_lifetime();
@@ -252,6 +255,7 @@ using HipdnnHandles =
     transformer_engine::detail::HandleManager<hipdnnHandle_t, create_hipdnn_handle,
                                                destroy_hipdnn_handle>;
 
+// Get the thread-local handle and attach it to the current stream.
 hipdnnHandle_t hipdnn_handle(cudaStream_t stream) {
   auto handle = HipdnnHandles::Instance().GetHandle();
   NVTE_CHECK(hipdnnSetStream(handle, stream) == HIPDNN_STATUS_SUCCESS, "hipDNN stream setup failed");
@@ -269,8 +273,8 @@ struct SdpaConfig {
   NVTE_Bias_Type bias_type;
   size_t bias_batch = 0;
   size_t bias_heads = 0;
-  SdpaWindow window;
-  PagedCache cache;
+  SdpaWindow window{};
+  PagedCache cache{};
   bool return_max_logit = false;
 
   Shape dense_stats_shape() const { return {batch, heads, sq, 1}; }
@@ -309,6 +313,7 @@ std::vector<int64_t> values(const Extents &shape) {
   return {shape.begin(), shape.end()};
 }
 
+// Translate TE masks, windows, dropout and bias settings to hipDNN attributes.
 template <typename Attributes>
 void set_sdpa_options(Attributes &attr, const SdpaConfig &config, const SdpaPlan &plan) {
   const auto mask = config.mask;
@@ -333,6 +338,7 @@ void set_sdpa_options(Attributes &attr, const SdpaConfig &config, const SdpaPlan
   if (config.bias_type == NVTE_ALIBI) attr.set_alibi_mask(true);
 }
 
+// Build or reuse the graph and execution plan for this attention configuration.
 SdpaPlan &get_hipdnn_plan(const SdpaConfig &config, bool is_training, bool backward,
                          NVTE_QKV_Format do_format, NVTE_QKV_Layout grad_layout,
                          bool deterministic, hipdnnHandle_t handle, cudaStream_t stream) {
@@ -515,12 +521,14 @@ SdpaPlan &get_hipdnn_plan(const SdpaConfig &config, bool is_training, bool backw
   return *plans.emplace(key, std::move(plan)).first->second;
 }
 
+// Validate a tensor rank and convert its shape to the requested TE layout.
 AttentionShape tensor_shape(const Tensor *tensor, NVTE_QKV_Format format) {
   NVTE_CHECK(supported_format(format) && tensor->data.shape.size() == (format == NVTE_THD ? 3 : 4),
              "Tensor rank does not match the hipDNN attention layout");
   return {format, tensor->data.shape.data()};
 }
 
+// Validate a cumulative-length tensor and return its device pointer.
 void *sequence_offsets(const SimpleTensor &data, size_t count) {
   NVTE_CHECK(
       data.dtype == DType::kInt32 && data.shape.size() == 1 && data.shape[0] == count && data.dptr,
@@ -528,6 +536,7 @@ void *sequence_offsets(const SimpleTensor &data, size_t count) {
   return data.dptr;
 }
 
+// Bind cumulative lengths and optional padded offsets to the graph inputs.
 void bind_sdpa_lengths(std::unordered_map<GraphTensor, void *> &pack, const SdpaPlan &plan,
                        size_t batch, NVTETensor cu_seqlens_q, NVTETensor cu_seqlens_kv,
                        NVTETensor cu_seqlens_q_padded, NVTETensor cu_seqlens_kv_padded) {
@@ -552,6 +561,7 @@ void bind_sdpa_lengths(std::unordered_map<GraphTensor, void *> &pack, const Sdpa
   }
 }
 
+// Validate a paged KV table and return its tensor description.
 const SimpleTensor &check_page_table(NVTETensor tensor, const SdpaConfig &config) {
   const auto &table = convertNVTETensorCheck(tensor)->data;
   NVTE_CHECK(table.dptr && table.dtype == DType::kInt32 && table.shape.size() == 2 &&
@@ -562,13 +572,17 @@ const SimpleTensor &check_page_table(NVTETensor tensor, const SdpaConfig &config
   return table;
 }
 
-void bind_sdpa_rng(std::unordered_map<GraphTensor, void *> &pack, const SdpaPlan &plan,
-                   NVTETensor rng_state, void *workspace, cudaStream_t stream) {
-  if (!plan.seed) return;
+// Validate the saved Philox state used by dropout.
+const int64_t *check_rng_state(NVTETensor rng_state, const char *message) {
   const auto &rng = convertNVTETensorCheck(rng_state)->data;
   NVTE_CHECK(rng.dtype == DType::kInt64 && rng.shape.size() == 1 && rng.shape[0] == 2 && rng.dptr,
-             "hipDNN dropout requires an int64 seed and offset");
-  const auto *state = static_cast<const int64_t *>(rng.dptr);
+             message);
+  return static_cast<const int64_t *>(rng.dptr);
+}
+
+// Copy the Philox seed and offset into the aligned workspace expected by hipDNN.
+void bind_sdpa_rng(std::unordered_map<GraphTensor, void *> &pack, const SdpaPlan &plan,
+                   const int64_t *state, void *workspace, cudaStream_t stream) {
   // The backend requires each scalar pointer to be 16-byte aligned.
   auto *seed = static_cast<char *>(workspace) + plan.rng_workspace_offset;
   auto *offset = seed + rng_alignment;
@@ -579,6 +593,7 @@ void bind_sdpa_rng(std::unordered_map<GraphTensor, void *> &pack, const SdpaPlan
   pack.emplace(plan.offset, offset);
 }
 
+// Read the batch and head broadcast dimensions from an attention bias tensor.
 void set_bias_shape(SdpaConfig &config, const SimpleTensor &bias) {
   NVTE_CHECK(bias.dptr && bias.dtype == config.dtype && bias.shape.size() == 4 &&
                  (bias.shape[0] == 1 || bias.shape[0] == config.batch) &&
@@ -589,20 +604,21 @@ void set_bias_shape(SdpaConfig &config, const SimpleTensor &bias) {
   config.bias_heads = bias.shape[1];
 }
 
+// Check that a ragged tensor can be addressed with hipDNN's int32 offsets.
 bool ragged_span_fits_int32(size_t tokens, size_t heads, size_t head_dim) {
   constexpr size_t max_offset = std::numeric_limits<int32_t>::max();
   return heads == 0 || head_dim == 0 || tokens <= max_offset / heads / head_dim;
 }
 
-SdpaConfig make_sdpa_config(const Tensor *q, const Tensor *k, const Tensor *v,
-                            NVTE_QKV_Layout layout, NVTE_QKV_Format o_format, NVTE_Mask_Type mask,
-                            NVTE_Bias_Type bias_type, float scale, float dropout,
-                            size_t max_seqlen_q, size_t max_seqlen_kv, NVTETensor cu_seqlens_q) {
+// Validate QKV tensors and collect the dimensions used to build the SDPA graph.
+auto make_sdpa_config(const Tensor *q, const Tensor *k, const Tensor *v, NVTE_QKV_Layout layout,
+                      NVTE_QKV_Format o_format, NVTE_Mask_Type mask, NVTE_Bias_Type bias_type,
+                      float scale, float dropout, size_t max_seqlen_q, size_t max_seqlen_kv,
+                      NVTETensor cu_seqlens_q) {
   const bool thd_q = is_thd_query(layout);
   const bool thd_kv = nvte_get_kv_format(layout) == NVTE_THD;
   const bool paged = is_paged_cache(layout);
-  NVTE_CHECK(supported_layout(layout) && supported_format(o_format) &&
-                 thd_q == (o_format == NVTE_THD) && std::isfinite(scale),
+  NVTE_CHECK(thd_q == (o_format == NVTE_THD) && std::isfinite(scale),
              "Unsupported layout or attention scale for hipDNN fused attention");
   const auto q_shape = tensor_shape(q, nvte_get_q_format(layout));
   const auto k_shape = tensor_shape(k, nvte_get_kv_format(layout));
@@ -611,8 +627,7 @@ SdpaConfig make_sdpa_config(const Tensor *q, const Tensor *k, const Tensor *v,
              "hipDNN fused attention requires Q, K, and V to have the same dtype");
   NVTE_CHECK(k_shape.b() == v_shape.b() &&
                  k_shape.s() == v_shape.s() && k_shape.t() == v_shape.t() &&
-                 k_shape.h() == v_shape.h() && q_shape.d() == k_shape.d() &&
-                 supports_head_dims(layout, q_shape.d(), v_shape.d()),
+                 k_shape.h() == v_shape.h() && q_shape.d() == k_shape.d(),
              "Inconsistent Q, K, and V shapes for hipDNN fused attention");
   // The provider multiplies each int32 token offset by its tensor's token stride.
   const auto max_head_dim = std::max(q_shape.d(), v_shape.d());
@@ -634,26 +649,25 @@ SdpaConfig make_sdpa_config(const Tensor *q, const Tensor *k, const Tensor *v,
   }
   NVTE_CHECK(batch != 0 && (paged || thd_kv || k_shape.b() == batch),
              "Inconsistent Q and KV batch sizes for hipDNN fused attention");
-  return {batch,
-          q_shape.h(),
-          k_shape.h(),
-          thd_q ? max_seqlen_q : q_shape.s(),
-          (paged || thd_kv) ? max_seqlen_kv : k_shape.s(),
-          q_shape.d(),
-          v_shape.d(),
-          layout,
-          o_format,
-          q->data.dtype,
-          mask,
-          scale,
-          dropout,
-          bias_type,
-          0,
-          0,
-          {},
-          paged ? PagedCache{k_shape.b(), k_shape.s()} : PagedCache{}};
+  SdpaConfig config{batch,
+                    q_shape.h(),
+                    k_shape.h(),
+                    thd_q ? max_seqlen_q : q_shape.s(),
+                    (paged || thd_kv) ? max_seqlen_kv : k_shape.s(),
+                    q_shape.d(),
+                    v_shape.d(),
+                    layout,
+                    o_format,
+                    q->data.dtype,
+                    mask,
+                    scale,
+                    dropout,
+                    bias_type};
+  if (paged) config.cache = {k_shape.b(), k_shape.s()};
+  return std::make_tuple(config, q_shape, k_shape);
 }
 
+// Validate an output or gradient tensor against the expected layout and shape.
 void check_sdpa_tensor(const Tensor *tensor, NVTE_QKV_Format format, DType dtype,
                        const AttentionShape &ref, size_t dim) {
   const auto shape = tensor_shape(tensor, format);
@@ -662,6 +676,7 @@ void check_sdpa_tensor(const Tensor *tensor, NVTE_QKV_Format format, DType dtype
              "Inconsistent tensor shape or dtype for hipDNN fused attention");
 }
 
+// Return true while querying workspace and describe the required size.
 bool request_workspace(SimpleTensor &workspace, int64_t bytes) {
   if (!workspace.dptr) {
     workspace.shape = {static_cast<size_t>(std::max<int64_t>(bytes, 1))};
@@ -673,6 +688,7 @@ bool request_workspace(SimpleTensor &workspace, int64_t bytes) {
   return false;
 }
 
+// Validate an LSE or Max tensor returned through the auxiliary tensor pack.
 const SimpleTensor &check_stats_tensor(NVTETensor tensor, const Shape &expected_shape) {
   const auto &stats = convertNVTETensorCheck(tensor)->data;
   NVTE_CHECK(stats.dtype == DType::kFloat32 && stats.shape == expected_shape && stats.dptr,
@@ -680,23 +696,34 @@ const SimpleTensor &check_stats_tensor(NVTETensor tensor, const Shape &expected_
   return stats;
 }
 
-const SimpleTensor &check_stats(const NVTETensorPack *aux, const SdpaConfig &config,
-                                const Tensor *q) {
-  const size_t aux_count = config.bias_type == NVTE_POST_SCALE_BIAS ? 3 : 2;
+// References to the saved tensors needed by the backward graph.
+struct BackwardAux {
+  void *stats;
+  const int64_t *rng;
+  const SimpleTensor *bias;
+};
+
+// Read Stats, optional Max, RNG and bias from the forward auxiliary pack.
+BackwardAux parse_backward_aux(const NVTETensorPack *aux, const SdpaConfig &config, const Tensor *q) {
+  const bool has_bias = config.bias_type == NVTE_POST_SCALE_BIAS;
+  const size_t aux_count = has_bias ? 3 : 2;
   NVTE_CHECK(aux && (aux->size == aux_count || aux->size == aux_count + 1),
              "Incorrect hipDNN attention auxiliary tensor count");
   // The public Python wrapper removes Max before backward. Direct callers may pass
   // the forward pack unchanged, with Max between Stats and RNG.
-  const bool has_max_logit = aux->size == aux_count + 1;
-  if (has_max_logit) check_stats_tensor(aux->tensors[1], config.dense_stats_shape());
-  const auto &rng = convertNVTETensorCheck(aux->tensors[has_max_logit ? 2 : 1])->data;
-  NVTE_CHECK(rng.dtype == DType::kInt64 && rng.shape == std::vector<size_t>{2} && rng.dptr,
-             "Invalid RNG state for hipDNN fused attention backward");
-  return check_stats_tensor(aux->tensors[0], config.lse_shape(q));
+  size_t index = 1;
+  if (aux->size == aux_count + 1) {
+    check_stats_tensor(aux->tensors[index++], config.dense_stats_shape());
+  }
+  const auto *rng =
+      check_rng_state(aux->tensors[index++], "Invalid RNG state for hipDNN fused attention backward");
+  const auto *bias = has_bias ? &convertNVTETensorCheck(aux->tensors[index])->data : nullptr;
+  return {check_stats_tensor(aux->tensors[0], config.lse_shape(q)).dptr, rng, bias};
 }
 
 }  // namespace
 
+// Report whether hipDNN can handle the requested fused-attention configuration.
 NVTE_Fused_Attn_Backend transformer_engine::fused_attn::get_hipdnn_fused_attn_backend(
     bool is_training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_QKV_Layout qkv_layout,
     NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
@@ -716,6 +743,7 @@ NVTE_Fused_Attn_Backend transformer_engine::fused_attn::get_hipdnn_fused_attn_ba
   return NVTE_No_Backend;
 }
 
+// Build the forward plan, bind runtime tensors, and execute hipDNN SDPA.
 extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
                          const NVTETensor Bias, const NVTETensor SoftmaxOffset, NVTETensor S,
                          NVTETensor O, NVTETensorPack *Aux_CTX_Tensors,
@@ -736,10 +764,15 @@ extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor 
   const auto *q = convertNVTETensorCheck(Q), *k = convertNVTETensorCheck(K),
              *v = convertNVTETensorCheck(V), *o = convertNVTETensorCheck(O);
   if (!is_training) dropout = 0;
-  auto config = make_sdpa_config(q, k, v, qkv_layout, o_format, attn_mask_type, bias_type,
-                                 attn_scale, dropout, max_seqlen_q, max_seqlen_kv, cu_seqlens_q);
+  auto [config, q_shape, k_shape] =
+      make_sdpa_config(q, k, v, qkv_layout, o_format, attn_mask_type, bias_type, attn_scale,
+                       dropout, max_seqlen_q, max_seqlen_kv, cu_seqlens_q);
   config.window = {window_size_left, window_size_right, bottom_right_diagonal};
   config.return_max_logit = return_max_logit;
+  NVTE_CHECK(
+      !unsupported_bottom_right_alibi_stats(bias_type, attn_mask_type, config.sq, config.sk,
+                                            config.window, return_max_logit),
+      "hipDNN does not support return_max_logit with bottom-right causal ALiBi");
   config.cache.head_major = compact_paged_cache;
   NVTE_CHECK(!(is_training && is_thd_query(qkv_layout) && (cuda_graph || stream_is_capturing(stream))),
              "hipDNN THD attention backward does not support graph capture");
@@ -750,8 +783,7 @@ extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor 
                       config.dim_qk, config.dim_v, config.window, &config.cache, return_max_logit) &&
           max_seqlen_q >= config.sq && max_seqlen_kv >= config.sk,
       "Unsupported configuration for hipDNN fused attention forward");
-  check_sdpa_tensor(o, o_format, config.dtype, tensor_shape(q, nvte_get_q_format(qkv_layout)),
-                    config.dim_v);
+  check_sdpa_tensor(o, o_format, config.dtype, q_shape, config.dim_v);
   const SimpleTensor *bias = nullptr;
   if (bias_type == NVTE_POST_SCALE_BIAS) {
     bias = &convertNVTETensorCheck(Bias)->data;
@@ -792,7 +824,11 @@ extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor 
       {plan.q, q->data.dptr}, {plan.k, k->data.dptr}, {plan.v, v->data.dptr}, {plan.o, o->data.dptr}};
   bind_sdpa_lengths(pack, plan, config.batch, cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded,
                     cu_seqlens_kv_padded);
-  bind_sdpa_rng(pack, plan, rng_state, wk.dptr, stream);
+  if (plan.seed) {
+    const auto *state =
+        check_rng_state(rng_state, "hipDNN dropout requires an int64 seed and offset");
+    bind_sdpa_rng(pack, plan, state, wk.dptr, stream);
+  }
   if (bias) pack.emplace(plan.bias, bias->dptr);
   if (plan.page_table_k) {
     pack.emplace(plan.page_table_k, k_table->dptr);
@@ -818,6 +854,7 @@ extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor 
   check_hipdnn(plan.graph.execute(handle, pack, wk.dptr));
 }
 
+// Build the backward plan, bind saved statistics and gradients, and execute hipDNN SDPA.
 void transformer_engine::fused_attn::hipdnn_fused_attn_bwd(
     const NVTETensor Q, const NVTETensor K, const NVTETensor V, const NVTETensor O,
     const NVTETensor dO, const NVTETensorPack *Aux_CTX_Tensors, NVTETensor dQ, NVTETensor dK,
@@ -835,8 +872,9 @@ void transformer_engine::fused_attn::hipdnn_fused_attn_bwd(
              *dout = convertNVTETensorCheck(dO);
   const auto *dq = convertNVTETensorCheck(dQ), *dk = convertNVTETensorCheck(dK),
              *dv = convertNVTETensorCheck(dV);
-  auto config = make_sdpa_config(q, k, v, qkv_layout, o_format, attn_mask_type, bias_type,
-                                 attn_scale, dropout, max_seqlen_q, max_seqlen_kv, cu_seqlens_q);
+  auto [config, q_shape, k_shape] =
+      make_sdpa_config(q, k, v, qkv_layout, o_format, attn_mask_type, bias_type, attn_scale,
+                       dropout, max_seqlen_q, max_seqlen_kv, cu_seqlens_q);
   config.window = {window_size_left, window_size_right, bottom_right_diagonal};
   NVTE_CHECK(!(is_thd_query(qkv_layout) && (cuda_graph || stream_is_capturing(stream))),
              "hipDNN THD attention backward does not support graph capture");
@@ -845,7 +883,7 @@ void transformer_engine::fused_attn::hipdnn_fused_attn_bwd(
       hipdnn_supports(true, dtype, dtype, qkv_layout, bias_type, attn_mask_type, softmax_type,
                       dropout, config.heads, config.groups, config.sq, config.sk, config.dim_qk,
                       config.dim_v, config.window, &config.cache) &&
-          max_seqlen_q >= config.sq && max_seqlen_kv >= config.sk && supported_format(do_format) &&
+          max_seqlen_q >= config.sq && max_seqlen_kv >= config.sk &&
           supported_layout(dqkv_layout) && !is_paged_cache(dqkv_layout) &&
           is_thd_query(qkv_layout) == is_thd_query(dqkv_layout) &&
           (nvte_get_kv_format(qkv_layout) == NVTE_THD) ==
@@ -853,21 +891,14 @@ void transformer_engine::fused_attn::hipdnn_fused_attn_bwd(
           (o_format == NVTE_THD) == (do_format == NVTE_THD) &&
           supports_head_dims(dqkv_layout, config.dim_qk, config.dim_v),
       "Unsupported configuration for hipDNN fused attention backward");
-  const auto stats = check_stats(Aux_CTX_Tensors, config, q).dptr;
-  const bool has_max_logit =
-      Aux_CTX_Tensors->size == (bias_type == NVTE_POST_SCALE_BIAS ? 4 : 3);
-  const size_t rng_index = has_max_logit ? 2 : 1;
-  const SimpleTensor *bias = nullptr;
+  const auto [stats, rng, bias] = parse_backward_aux(Aux_CTX_Tensors, config, q);
   const SimpleTensor *dbias = nullptr;
-  if (bias_type == NVTE_POST_SCALE_BIAS) {
-    bias = &convertNVTETensorCheck(Aux_CTX_Tensors->tensors[has_max_logit ? 3 : 2])->data;
+  if (bias) {
     dbias = &convertNVTETensorCheck(dBias)->data;
     set_bias_shape(config, *bias);
     NVTE_CHECK(dbias->dptr && dbias->shape == bias->shape && dbias->dtype == bias->dtype,
                "hipDNN dBias must match the bias shape and dtype");
   }
-  const auto q_shape = tensor_shape(q, nvte_get_q_format(qkv_layout));
-  const auto k_shape = tensor_shape(k, nvte_get_kv_format(qkv_layout));
   check_sdpa_tensor(o, o_format, config.dtype, q_shape, config.dim_v);
   check_sdpa_tensor(dout, do_format, config.dtype, q_shape, config.dim_v);
   check_sdpa_tensor(dq, nvte_get_q_format(dqkv_layout), config.dtype, q_shape, config.dim_qk);
@@ -892,7 +923,7 @@ void transformer_engine::fused_attn::hipdnn_fused_attn_bwd(
       {plan.dq, dq->data.dptr}, {plan.dk, dk->data.dptr}, {plan.dv, dv->data.dptr}};
   bind_sdpa_lengths(pack, plan, config.batch, cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded,
                     cu_seqlens_kv_padded);
-  bind_sdpa_rng(pack, plan, Aux_CTX_Tensors->tensors[rng_index], wk.dptr, stream);
+  if (plan.seed) bind_sdpa_rng(pack, plan, rng, wk.dptr, stream);
   if (bias) {
     pack.emplace(plan.bias, bias->dptr);
     pack.emplace(plan.dbias, dbias->dptr);

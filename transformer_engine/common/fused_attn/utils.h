@@ -95,6 +95,11 @@ inline MXFP8PaddedSizes pad_s_d_for_mxfp8(int64_t s_q, int64_t s_kv, int64_t d_q
   return p;
 }
 
+#else
+inline bool uses_padding(NVTE_Mask_Type mask) {
+  return mask == NVTE_PADDING_MASK || mask == NVTE_PADDING_CAUSAL_MASK ||
+         mask == NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK;
+}
 #endif  // __HIP_PLATFORM_AMD__
 
 // Get matrix strides for a 4D tensor [batch_size, num_heads, sequence_len, head_dim] given a QKV format.
