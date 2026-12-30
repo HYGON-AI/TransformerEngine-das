@@ -1,22 +1,19 @@
 # HCU 发布打包流程
 #
-# 参考 pr-test-hcu.yml 的 Build job: 装载 DTK/AICC/torch, 编译 wheel, 经 auditwheel
-# 与 CIUpload REPAIR 得到最终发布形态的 wheel, 再附加到 GitHub Release。
-#
-# 触发方式:
-#   - release published: 用 release 的 tag 构建, 并把 wheel 上传到该 release
-#   - workflow_dispatch: 可指定 tag 构建并上传; release-version 留空时只构建分支并上传 artifact
+# PR 合入 release_v* 后构建合入提交并上传 Nightly。
+# 手动触发时构建指定的 tag 或所选分支，同样上传 Nightly。
 
 name: Release (HCU)
 
 on:
-    push:
+    pull_request_target:
+        types: [closed]
         branches:
          - 'release_v*'
     workflow_dispatch:
         inputs:
             release-version:
-                description: 'Release tag to build and upload to (leave empty to only build the selected branch)'
+                description: 'Tag to build for Nightly (leave empty to publish the selected branch)'
                 required: false
                 default: ''
             torch-version:
@@ -33,7 +30,7 @@ permissions:
 
 # 发布流程不互相取消, 避免中断正在进行的构建
 concurrency:
-    group: release-hcu-${{ github.event.release.tag_name || github.ref }}
+    group: release-hcu-${{ github.event.pull_request.number || github.ref }}
     cancel-in-progress: false
 
 env:
@@ -42,9 +39,11 @@ env:
     DEVPI_URL: ${{ vars.DEVPI_URL }}
 
 jobs:
-    # matrix 只能引用 job 输出, 所以先把 push 的默认值或手动输入的逗号分隔版本列表转成 JSON 数组
     prepare:
         name: Prepare matrix
+        if: >-
+            github.event_name == 'workflow_dispatch' ||
+            (github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha != '')
         runs-on: ubuntu-latest
         outputs:
             torch_matrix: ${{ steps.matrix.outputs.torch_matrix }}
@@ -55,7 +54,7 @@ jobs:
               env:
                   # 手动输入优先，留空时按实际构建的 release 分支/tag 选择默认版本
                   TORCH_VERSIONS: ${{ inputs.torch-version }}
-                  RELEASE_REF: ${{ github.event.release.tag_name || inputs.release-version || github.ref }}
+                  RELEASE_REF: ${{ github.base_ref || inputs.release-version || github.ref }}
               run: |
                   if [ -z "${TORCH_VERSIONS}" ]; then
                       case "${RELEASE_REF##*/}" in
@@ -90,13 +89,12 @@ jobs:
         env:
             # matrix 上下文只在 job 级可用, 不能放在 workflow 级 env
             TORCH_VERSION: ${{ matrix.torch-version }}
-            PYPI_KEY: ${{ secrets.PYPI_KEY }}
         steps:
-            # release 事件检出 tag, 手动指定 release-version 时检出该 tag, 否则检出所选分支
+            # PR 使用合入后的提交，避免把后续直接 push 的代码带入本次发布。
             - name: Checkout release
               uses: actions/checkout@v4
               with:
-                ref: ${{ github.event.release.tag_name || inputs.release-version || github.ref }}
+                ref: ${{ github.event.pull_request.merge_commit_sha || inputs.release-version || github.ref }}
                 fetch-depth: 0
                 # Keep the token out of .git/config.
                 persist-credentials: false
@@ -156,7 +154,14 @@ jobs:
                 LOCAL_VER="$(git rev-parse --short=6 HEAD)"
                 CIUpload REPAIR --dtk_version 2610 --torch_version ${TORCH_VERSION} --git_commit ${LOCAL_VER} --outputdir repair -f ${new_whl}
                 pip install --force-reinstall --no-deps repair/*.whl
-                CIUpload NIGHTLY --dtk_version 2610 --password ${PYPI_KEY} -f repair/*.whl
+
+            - name: Upload Nightly wheel
+              shell: bash
+              working-directory: dist
+              env:
+                PYPI_KEY: ${{ secrets.PYPI_KEY }}
+              run: CIUpload NIGHTLY --dtk_version 2610 --password "${PYPI_KEY}" -f repair/*.whl
+
             # 记录本次构建实际用到的 aicc 与 BLAS 版本, 方便在 release 里回溯
             - name: Record build versions
               shell: bash
