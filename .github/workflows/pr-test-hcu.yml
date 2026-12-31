@@ -8,7 +8,7 @@ run-name: >-
             github.event.pull_request.number,
             github.event.pull_request.base.ref
         ) ||
-        github.event_name == 'schedule' && format('HCU Scheduled Full Test · {0}', github.ref_name) ||
+        github.event_name == 'schedule' && 'HCU Scheduled Full Test · latest release' ||
         github.event_name == 'workflow_dispatch' && inputs['pr-number'] != '' &&
         format('HCU Manual Full Test · PR #{0} → {1}', inputs['pr-number'], github.ref_name) ||
         format('HCU Manual Full Test · {0}', github.ref_name)
@@ -19,7 +19,7 @@ on:
     pull_request_target:
         branches:
          - main
-         - release/*
+         - 'release_v*'
         types: [ labeled ]
     workflow_dispatch:
         inputs:
@@ -28,9 +28,9 @@ on:
                 required: false
                 default: ''
             torch-version:
-                description: 'Torch version to test'
+                description: 'Torch version to test (leave empty to use the branch default)'
                 required: false
-                default: '2.13.0'
+                default: ''
             image:
                 description: 'build docker image'
                 required: false
@@ -53,7 +53,6 @@ env:
   DEVPI_URL: ${{ vars.DEVPI_URL }}
   # PR runs have no inputs, so fall back to the defaults.
   DTK_PKG: ${{ inputs.dtk-pkg || '/ArchivedFile/dtk-pkg/dtk26.10/DTK-26.10-Rocky8.6-x86_64.tar.gz' }}
-  TORCH_VERSION: ${{ inputs.torch-version || '2.13.0' }}
   HCU_DTK_VERSION: '2610'
 
 jobs:
@@ -62,15 +61,35 @@ jobs:
         if: github.event_name != 'pull_request_target' || github.event.label.name == 'ok-to-test'
         runs-on: ubuntu-latest
         timeout-minutes: 5
-        permissions: {}
+        outputs:
+            checkout_ref: ${{ steps.target.outputs.sha || github.base_ref || github.ref }}
+            torch_version: ${{ inputs.torch-version || steps.target.outputs.torch_version }}
         steps:
-            - name: Add run information to summary
+            - name: Select test target and write summary
+              id: target
               shell: bash
               env:
+                GH_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}
+                TORCH_VERSION: ${{ inputs.torch-version }}
                 PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
                 TARGET_BRANCH: ${{ github.event.pull_request.base.ref || github.ref_name }}
                 TEST_SCOPE: ${{ github.event_name == 'pull_request_target' && 'Build + L0 single-GPU smoke test' || 'Build + L0 single-GPU full suite + L1 8-GPU full suite' }}
               run: |
+                if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+                    latest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?per_page=100" \
+                        --jq '.[] | [.name, .commit.sha] | @tsv' \
+                        | awk '$1 ~ /^release_v[0-9]+\.[0-9]+$/' | sort -V | tail -n 1)
+                    read -r TARGET_BRANCH sha <<< "$latest"
+                    [[ -n "$sha" ]] || { echo "::error::No release_vX.Y branch found"; exit 1; }
+                    echo "sha=$sha" >> "$GITHUB_OUTPUT"
+                fi
+                if [[ -z "$TORCH_VERSION" ]]; then
+                    case "$TARGET_BRANCH" in
+                        release_v2.20) TORCH_VERSION=2.14.1 ;;
+                        *) TORCH_VERSION=2.13.0 ;;
+                    esac
+                    echo "torch_version=$TORCH_VERSION" >> "$GITHUB_OUTPUT"
+                fi
                 {
                     printf '### Run information\n\n'
                     if [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
@@ -83,7 +102,9 @@ jobs:
 
     build:
         name: Build
-        if: github.event_name != 'pull_request_target' || github.event.label.name == 'ok-to-test'
+        needs: run_information
+        env:
+            TORCH_VERSION: ${{ needs.run_information.outputs.torch_version }}
         # 测试 job 按这里记录的版本安装 aicc / BLAS, 保证两个 job 环境完全一致
         outputs:
             aicc_version: ${{ steps.pin.outputs.aicc_version }}
@@ -98,7 +119,7 @@ jobs:
             - name: Checkout base branch
               uses: actions/checkout@v4
               with:
-                ref: ${{ github.event.pull_request.base.ref || github.ref }}
+                ref: ${{ needs.run_information.outputs.checkout_ref }}
                 fetch-depth: 0
                 # Keep the token out of .git/config so PR code cannot read it.
                 persist-credentials: false
@@ -216,7 +237,7 @@ jobs:
                 
     test_l0:
         name: Test L0
-        needs: [build]
+        needs: [run_information, build]
         strategy:
           fail-fast: false
           matrix:
@@ -228,6 +249,7 @@ jobs:
         env:
           HIP_VISIBLE_DEVICES: 0
           CUDA_VISIBLE_DEVICES: 0
+          TORCH_VERSION: ${{ needs.run_information.outputs.torch_version }}
           AICC_VERSION: ${{ needs.build.outputs.aicc_version }}
           WHEEL_DIR: ${{ needs.build.outputs.wheel_dir }}
         steps:
@@ -235,7 +257,7 @@ jobs:
             - name: Checkout base branch
               uses: actions/checkout@v4
               with:
-                ref: ${{ github.event.pull_request.base.ref || github.ref }}
+                ref: ${{ needs.run_information.outputs.checkout_ref }}
                 fetch-depth: 0
                 # Keep the token out of .git/config so PR code cannot read it.
                 persist-credentials: false
@@ -357,7 +379,7 @@ jobs:
 
     test_l1:
         name: Test L1
-        needs: [build]
+        needs: [run_information, build]
         if: github.event_name != 'pull_request_target'
         strategy:
           fail-fast: false
@@ -370,6 +392,7 @@ jobs:
         env:
           HIP_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
           CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+          TORCH_VERSION: ${{ needs.run_information.outputs.torch_version }}
           AICC_VERSION: ${{ needs.build.outputs.aicc_version }}
           WHEEL_DIR: ${{ needs.build.outputs.wheel_dir }}
         steps:
@@ -377,7 +400,7 @@ jobs:
             - name: Checkout base branch
               uses: actions/checkout@v4
               with:
-                ref: ${{ github.event.pull_request.base.ref || github.ref }}
+                ref: ${{ needs.run_information.outputs.checkout_ref }}
                 fetch-depth: 0
                 # Keep the token out of .git/config so PR code cannot read it.
                 persist-credentials: false
