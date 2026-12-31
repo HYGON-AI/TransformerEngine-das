@@ -32,15 +32,74 @@ __device__ __forceinline__ bool is_aligned(T *p) {
   return ((uint64_t)p) % (ILP * sizeof(T)) == 0;
 }
 
-template <typename T>
+template <int Width = ILP, typename T>
 __device__ __forceinline__ void load_store(T *dst, T *src, int dst_offset, int src_offset) {
-  typedef typename std::aligned_storage<ILP * sizeof(T), ILP * alignof(T)>::type LT;
+  typedef typename std::aligned_storage<Width * sizeof(T), Width * alignof(T)>::type LT;
   ((LT *)dst)[dst_offset] = ((LT *)src)[src_offset];  // NOLINT(*)
 }
 
 __device__ __forceinline__ float get_scale_value(float scale) { return scale; }
 
 __device__ __forceinline__ float get_scale_value(const float *scale_ptr) { return *scale_ptr; }
+
+#ifdef __HIP_PLATFORM_AMD__
+// Rotate by whole rounds so in-place updates still visit each element exactly once.
+template <int Width, typename In, typename Out>
+__device__ __forceinline__ bool scale_aligned_pairs(In *in, Out *out, float scale, int chunk_size,
+                                                    int chunk_idx) {
+  const int vectors = chunk_size / Width;
+  const int phase = (chunk_idx & (vectors / BLOCK_SIZE - 1)) * BLOCK_SIZE;
+  bool finite = true;
+  for (int i = threadIdx.x; i < vectors; i += 2 * BLOCK_SIZE) {
+    const int first = (phase + i) & (vectors - 1);
+    const int second = (phase + i + BLOCK_SIZE) & (vectors - 1);
+    alignas(Width * sizeof(In)) In x[2][Width];
+    load_store<Width>(x[0], in, 0, first);
+    load_store<Width>(x[1], in, 0, second);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      alignas(Width * sizeof(Out)) Out y[Width];
+#pragma unroll
+      for (int k = 0; k < Width; ++k) {
+        const float value = static_cast<float>(x[j][k]);
+        y[k] = value * scale;
+        finite = finite && isfinite(value);
+      }
+      load_store<Width>(out, y, j == 0 ? first : second, 0);
+    }
+  }
+  return finite;
+}
+
+template <typename In, typename Out>
+struct AlignedScaleFunctor {
+  template <typename Scale>
+  __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *flag,
+                                             TensorListMetadata<2> &tl, Scale scale) {
+    constexpr int width = sizeof(In) == 2 && sizeof(Out) == 2 ? 8 : ILP;
+    const int tensor = tl.block_to_tensor[blockIdx.x];
+    const int chunk = tl.block_to_chunk[blockIdx.x];
+    const int64_t offset = chunk * chunk_size;
+    auto *in = static_cast<In *>(tl.addresses[0][tensor]) + offset;
+    auto *out = static_cast<Out *>(tl.addresses[1][tensor]) + offset;
+    if (!scale_aligned_pairs<width>(in, out, get_scale_value(scale), chunk_size, chunk)) *flag = 1;
+  }
+};
+
+template <typename In, typename Out>
+bool can_scale_aligned(int chunk_size, const std::vector<std::vector<Tensor *>> &lists) {
+  constexpr int width = sizeof(In) == 2 && sizeof(Out) == 2 ? 8 : ILP;
+  if (chunk_size < 2 * BLOCK_SIZE * width || (chunk_size & (chunk_size - 1)) != 0) return false;
+  for (size_t i = 0; i < lists[0].size(); ++i) {
+    if (lists[0][i]->numel() % chunk_size != 0 ||
+        reinterpret_cast<uintptr_t>(lists[0][i]->data.dptr) % (width * sizeof(In)) != 0 ||
+        reinterpret_cast<uintptr_t>(lists[1][i]->data.dptr) % (width * sizeof(Out)) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+#endif
 
 template <typename in_t, typename out_t, typename scale_t>
 __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is_infinite_gmem,
@@ -125,6 +184,20 @@ struct ScalePtrFunctor {
   }
 };
 
+template <typename In, typename Out, typename Functor, typename Scale>
+void launch_scale(int chunk_size, const Tensor &flag,
+                  const std::vector<std::vector<Tensor *>> &lists, Functor fallback,
+                  cudaStream_t stream, Scale scale) {
+#ifdef __HIP_PLATFORM_AMD__
+  if (can_scale_aligned<In, Out>(chunk_size, lists)) {
+    multi_tensor_apply<BLOCK_SIZE, 2>(chunk_size, flag, lists, AlignedScaleFunctor<In, Out>(),
+                                      stream, scale);
+    return;
+  }
+#endif
+  multi_tensor_apply<BLOCK_SIZE, 2>(chunk_size, flag, lists, fallback, stream, scale);
+}
+
 void multi_tensor_scale_cuda(int chunk_size, Tensor is_infinite,
                              std::vector<std::vector<Tensor *>> tensor_lists, float scale,
                              cudaStream_t stream) {
@@ -132,8 +205,8 @@ void multi_tensor_scale_cuda(int chunk_size, Tensor is_infinite,
       tensor_lists[0][0]->dtype(), p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           tensor_lists[1][0]->dtype(), g_in_type,
-          multi_tensor_apply<BLOCK_SIZE, 2>(chunk_size, is_infinite, tensor_lists,
-                                ScaleFunctor<p_in_type, g_in_type>(), stream, scale);))
+          launch_scale<p_in_type, g_in_type>(chunk_size, is_infinite, tensor_lists,
+                                             ScaleFunctor<p_in_type, g_in_type>(), stream, scale);))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
@@ -144,8 +217,9 @@ void multi_tensor_scale_tensor_cuda(int chunk_size, Tensor is_infinite,
       tensor_lists[0][0]->dtype(), p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           tensor_lists[1][0]->dtype(), g_in_type,
-          multi_tensor_apply<BLOCK_SIZE, 2>(chunk_size, is_infinite, tensor_lists,
-                                ScalePtrFunctor<p_in_type, g_in_type>(), stream, scale);))
+          launch_scale<p_in_type, g_in_type>(chunk_size, is_infinite, tensor_lists,
+                                             ScalePtrFunctor<p_in_type, g_in_type>(), stream,
+                                             scale);))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 

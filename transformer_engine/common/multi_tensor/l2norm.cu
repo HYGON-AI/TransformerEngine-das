@@ -126,6 +126,36 @@ reduce_block_into_lanes_max_op(T *x, T val, int lanes = 1,
 
 template <typename x_t>
 struct L2NormFunctor {
+#ifdef __HIP_PLATFORM_AMD__
+  // Return the first unpaired vector for the original tail loop. Only full power-of-two
+  // chunks use a nonzero phase, so partial chunks never wrap around.
+  template <int Width>
+  __device__ __forceinline__ static int accumulate_pairs(const x_t *x, int count, int chunk_idx,
+                                                         float *vals) {
+    const int phase = (chunk_idx & (count / BLOCK_SIZE - 1)) * BLOCK_SIZE;
+    const int mask = phase ? count - 1 : -1;
+    int i = threadIdx.x;
+#pragma unroll 2
+    for (; i + BLOCK_SIZE < count; i += 2 * BLOCK_SIZE) {
+      alignas(Width * sizeof(x_t)) x_t pair[2][Width];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int index = (phase + i + j * BLOCK_SIZE) & mask;
+        __builtin_memcpy(pair[j], x + Width * index, sizeof(pair[j]));
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int k = 0; k < Width; ++k) {
+          const float value = static_cast<float>(pair[j][k]);
+          vals[k % ILP] += value * value;
+        }
+      }
+    }
+    return i;
+  }
+#endif
+
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *noop_gmem,
                                              TensorListMetadata<1> &tl,  // NOLINT(*),
                                              float *output, float *output_per_tensor,
@@ -154,8 +184,22 @@ struct L2NormFunctor {
 
     // to make things simple, we put aligned case in a different code path
     if (n % ILP == 0 && chunk_size % ILP == 0 && is_aligned(x)) {
-      for (int i_start = threadIdx.x; i_start * ILP < n && i_start * ILP < chunk_size;
-           i_start += blockDim.x) {
+      int i_start = threadIdx.x;
+#ifdef __HIP_PLATFORM_AMD__
+      // For full aligned chunks read 16 bytes per lane, otherwise keep the original width.
+      const int elements = n < chunk_size ? n : chunk_size;
+      const bool rotate = n >= chunk_size && chunk_size >= 2 * BLOCK_SIZE * ILP &&
+                          (chunk_size & (chunk_size - 1)) == 0;
+      constexpr int width = 16 / sizeof(x_t);
+      if (rotate && elements >= 2 * BLOCK_SIZE * width &&
+          (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+        accumulate_pairs<width>(x, elements / width, chunk_idx, vals);
+        i_start = elements / ILP;
+      } else {
+        i_start = accumulate_pairs<ILP>(x, elements / ILP, rotate ? chunk_idx : 0, vals);
+      }
+#endif
+      for (; i_start * ILP < n && i_start * ILP < chunk_size; i_start += blockDim.x) {
         // load
         load_store(r_x, x, 0, i_start);
 #pragma unroll
@@ -182,10 +226,24 @@ struct L2NormFunctor {
 
     float final = reduce_block_into_lanes(s_vals, val);
 
+#ifdef __HIP_PLATFORM_AMD__
+    // The HIP binding allocates uninitialized scratch. Overwrite the first grid's slots
+    // and zero the rest before cleanup reads them or a later grid accumulates into them.
+    // A tensor may span launches, so check both its index and the first chunk.
+    const bool first = tl.start_tensor_this_launch == 0 && tl.block_to_chunk[0] == 0;
+    if (first && blockIdx.x == 0) {
+      for (int i = gridDim.x + threadIdx.x; i < depth_to_max_blocks[0]; i += blockDim.x)
+        output[i] = 0.f;
+    }
+#endif
     if (threadIdx.x == 0) {
       if (!isfinite(final))
         *noop_gmem = 1;  // Blindly fire off a write.  These will race but that's ok.
+#ifdef __HIP_PLATFORM_AMD__
+      output[blockIdx.x] = first ? final : output[blockIdx.x] + final;
+#else
       output[blockIdx.x] += final;
+#endif
       if (per_tensor)
         output_per_tensor[(tl.start_tensor_this_launch + tensor_loc) * max_chunks_per_tensor +
                           chunk_idx] = final;

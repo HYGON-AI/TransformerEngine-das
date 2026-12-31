@@ -203,6 +203,12 @@ REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 8192, fp32, fp32, fp32, fp32, 1,
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 8192, fp16, fp16, fp16, fp32, 1, 1, 4, 16);
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 8192, bf16, bf16, bf16, fp32, 1, 1, 4, 16);
 
+#ifdef __HIP_PLATFORM_AMD__
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 16384, fp32, fp32, fp32, fp32, 1, 1, 16, 16);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 16384, fp16, fp16, fp16, fp32, 1, 1, 16, 16);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 16384, bf16, bf16, bf16, fp32, 1, 1, 16, 16);
+#endif
+
 // Create rmsnorm general launch function and register. Macro signature:
 //  HIDDEN_SIZE, WTYPE, ITYPE, OTYPE, CTYPE, WARPS_M, WARPS_N, BYTES_PER_LDG
 
