@@ -171,12 +171,18 @@ class _RoutePlan(NamedTuple):
             ("per_expert", torch.int32, (context.num_experts,)),
         ]
         if rdma > 1:
-            budget = 10 * byte_alignment + 128 * rows + 8 * (
-                send * rdma + rows * min(size, 8) + size * size + 4 * size * channels
-            )
+            # DeepEP internode_dispatch returns these fields after in_rank.
+            # SourceMeta holds two int32 values, exposed as eight bytes.
             native_fields = [
-                ("descriptors", torch.int64, (9, 8)),
-                ("native_bytes", torch.uint8, (budget,)),
+                ("rdma_channel_prefix", torch.int32, (rdma, channels)),
+                ("gbl_channel_prefix", torch.int32, (size, channels)),
+                ("recv_rdma_channel_prefix", torch.int32, (rdma, channels)),
+                ("recv_rdma_rank_prefix", torch.int32, (rdma,)),
+                ("recv_gbl_channel_prefix", torch.int32, (size, channels)),
+                ("recv_gbl_rank_prefix", torch.int32, (size,)),
+                ("recv_src_meta", torch.uint8, (rows, 8)),
+                ("send_rdma_head", torch.int32, (send, rdma), True),
+                ("send_nvl_head", torch.int32, (rows, size // rdma)),
             ]
             send_fields.append(("per_rdma", torch.int32, (rdma,)))
         else:
@@ -187,9 +193,9 @@ class _RoutePlan(NamedTuple):
                 ("recv_src_idx", torch.int32, (rows,)),
                 ("send_head", torch.int32, (send, size), True),
             ]
-        # Header: generation, phase, source rows, expert rows, valid rows, native rows.
+        # Header: generation, phase, source rows, expert rows, valid rows, native rows, optional RDMA rows.
         groups = (
-            ("control", [("header", torch.int64, (6,))]),
+            ("control", [("header", torch.int64, (7 if rdma > 1 else 6,))]),
             ("communication", native_fields),
             ("routing", [
                 ("in_rank", torch.bool, (send, size), True),
@@ -254,15 +260,17 @@ class _RouteTensors:
 
     def __init__(self, context: "DeepEPContext", memory: torch.Tensor, num_tokens: int):
         context.require_initialized()
+        if context.recv_capacity_per_rank is None and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("HIP EP eager mode is not graph capturable")
         top_k, self.alignment = memory.shape[:2]
         self.top_k = top_k
         self.num_tokens = num_tokens
-        self.capacity = context.max_tokens_per_rank * context.buffer.group_size
         self.memory = memory.reshape(-1)
         self._context = context
         self._plan = context.route_layout(top_k)
         self._fields = self._plan.fields
-        self.internode = "native_bytes" in self._fields
+        self.capacity = self._fields["received_idx"].shape[0]
+        self.internode = self._plan.rdma_ranks > 0
 
     def __getattr__(self, name):
         """Bind only requested fields, caching views within this invocation."""
@@ -296,7 +304,13 @@ class _RouteTensors:
 
     @property
     def native_recv_rows(self):
+        """Receive extent written by the node-local dispatch kernel."""
         return self.header[5]
+
+    @property
+    def max_expert_rows(self) -> int:
+        local_experts = self._context.num_experts // self._context.buffer.group_size
+        return self.capacity * self.top_k + local_experts * (self.alignment - 1)
 
     def require_phase(self, context, phase):
         torch._assert_async(
@@ -306,24 +320,40 @@ class _RouteTensors:
             "HIP EP handle is stale, has mismatched token count, or lacks prepare/dispatch",
         )
 
+    def recv_rows(self, handle) -> int:
+        """Return the native index extent for cached scatter and both gathers."""
+        if not self.internode:
+            return handle[3].size(0)
+        # DeepEP's ten-tensor internode handle stores recv_src_meta at index 7.
+        if len(handle) != 10:
+            raise RuntimeError("Expected a ten-tensor DeepEP internode handle")
+        return handle[7].size(0)
+
+    def _internode_views(self, rows, rdma_rows):
+        """Match DeepEP's public ten-tensor handle order."""
+        return (
+            self.in_rank, self.rdma_channel_prefix, self.gbl_channel_prefix,
+            self.recv_rdma_channel_prefix, self.recv_rdma_rank_prefix,
+            self.recv_gbl_channel_prefix, self.recv_gbl_rank_prefix,
+            self.recv_src_meta[:rows], self.send_rdma_head, self.send_nvl_head[:rdma_rows],
+        )
+
     def save_dispatch(self, handle):
         """Save the native communication handle returned by dispatch."""
         if self.internode:
-            byte_alignment = self._context._route_alignment
-            native_dtypes = self._context._native_dtypes
-            descriptors = []
-            offset = 0
-            # DeepEP returns the same in_rank view as the first entry.
-            for tensor in handle[1:]:
-                offset = (offset + byte_alignment - 1) // byte_alignment * byte_alignment
-                nbytes = tensor.numel() * tensor.element_size()
-                if offset + nbytes > self.native_bytes.numel() or tensor.dim() > 4:
-                    raise RuntimeError("DeepEP internode metadata exceeds the Tensor handle layout")
-                self.native_bytes.narrow(0, offset, nbytes).copy_(tensor.reshape(-1).view(torch.uint8))
-                descriptors.append([offset, nbytes, native_dtypes.index(tensor.dtype), tensor.dim()]
-                                   + list(tensor.shape) + [0] * (4 - tensor.dim()))
-                offset += nbytes
-            self.descriptors.copy_(torch.tensor(descriptors, dtype=torch.int64, device=self.memory.device))
+            rows = rdma_rows = self.capacity
+            if self._context.recv_capacity_per_rank is None:
+                rows, rdma_rows = handle[7].size(0), handle[9].size(0)
+                self.header[5:7].copy_(self.header.new_tensor([rows, rdma_rows]))
+            # in_rank already aliases prepare. Reject ABI changes before copying.
+            views = self._internode_views(rows, rdma_rows)
+            for i, (dst, src) in enumerate(zip(views[1:], handle[1:]), 1):
+                if dst.shape != src.shape or dst.dtype != src.dtype:
+                    raise RuntimeError(
+                        f"DeepEP handle[{i}] expected {dst.shape} {dst.dtype}, "
+                        f"got {src.shape} {src.dtype}"
+                    )
+                dst.copy_(src)
             self.header[1].fill_(2)
         else:
             size = self._context.buffer.group_size
@@ -337,7 +367,6 @@ class _RouteTensors:
             )
 
     def native_handle(self, *, for_combine=False):
-        capturing = torch.cuda.is_current_stream_capturing()
         if not self.internode:
             rank_prefix, send_prefix, recv_prefix, src_idx, in_rank, send_head = self.handle
             # Rank/channel prefixes bound the valid rows on the GPU. Keep the
@@ -346,19 +375,34 @@ class _RouteTensors:
                 # The native combine notification can overwrite send_head.
                 send_head = send_head.clone()
             return rank_prefix, send_prefix, recv_prefix, src_idx, in_rank, send_head
-        if capturing:
-            raise NotImplementedError("The installed DeepEP internode HT API is not graph capturable")
-        # Internode dispatch already polls host counts; preserve its actual
-        # native shapes instead of pretending it accepts the intranode bound.
-        native_dtypes = self._context._native_dtypes
-        handle = [self.in_rank]
-        for offset, nbytes, dtype, ndim, *shape in self.descriptors.cpu().tolist():
-            handle.append(self.native_bytes.narrow(0, offset, nbytes)
-                          .view(native_dtypes[dtype]).view(shape[:ndim]))
+        rows = rdma_rows = self.capacity
+        if self._context.recv_capacity_per_rank is None:
+            rows, rdma_rows = self.header[5:7].tolist()
+        handle = self._internode_views(rows, rdma_rows)
         if for_combine:
-            # The final two entries are the RDMA and node-local send heads.
-            handle[-2:] = [head.clone() for head in handle[-2:]]
-        return tuple(handle)
+            # Native combine can overwrite both send heads.
+            return (*handle[:-2], handle[-2].clone(), handle[-1].clone())
+        return handle
+
+    def combine_gather(
+        self, expert_out: torch.Tensor, result: torch.Tensor, *,
+        weight_grad: Optional[torch.Tensor] = None,
+        grad_topk_weights: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Gather pre-weighted outputs or dispatch gradients into TE tensors."""
+        handle = self.native_handle(for_combine=True)
+        rows = self.recv_rows(handle)
+        ids = self.received_idx[:rows]
+        # The expert computation already accounts for the routing coefficients.
+        # Only dispatch backward also maps expert-major FP32 gradients to [T, K].
+        self._context.buffer.combine_gather(
+            expert_out, handle, self.scatter_output_index[:rows], ids,
+            torch.ones_like(ids, dtype=torch.float32),
+            topk_weights=weight_grad,
+            out=result,
+            out_topk_weights=grad_topk_weights,
+            config=self._context.combine_config,
+        )
 
 
 def _check_capacity(required, capacity, message):
@@ -381,9 +425,6 @@ def prepare(
     """Prepare send metadata and aligned receive counts; dispatch owns placement."""
     state = _RouteTensors(context, handle_mem, topk_idx.numel() // top_k)
     buffer = context.buffer
-    capturing = torch.cuda.is_current_stream_capturing()
-    if capturing and context.recv_capacity_per_rank is None:
-        raise RuntimeError("HIP EP eager mode is not graph capturable")
     if topk_idx.dim() < 2:
         raise RuntimeError("topk_idx must be at least 2D [..., top_k]")
     if not topk_idx.is_contiguous():
@@ -435,10 +476,8 @@ def prepare(
         total_recv_tokens.copy_(state.num_expert_rows, non_blocking=True)
     recv_capacity = context.recv_capacity_per_rank
     if not context.drop_on_overflow and recv_capacity is not None:
-        max_recv_tokens = context.max_tokens_per_rank * buffer.group_size
-        # Each route uses one expert row; each local expert adds at most A-1 padding rows.
-        max_expert_rows = max_recv_tokens * top_k + num_local_experts * (state.alignment - 1)
-        if capturing or recv_capacity < max_expert_rows:
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing or recv_capacity < state.max_expert_rows:
             _check_capacity(
                 state.num_expert_rows if capturing else int(state.num_expert_rows.item()),
                 recv_capacity,
@@ -539,6 +578,10 @@ def dispatch(
         num_worst_tokens=state.capacity if context.recv_capacity_per_rank is not None else 0,
         config=context.dispatch_config,
     )
+    if state.internode:
+        rows = state.recv_rows(handle)
+        if rows > state.capacity or received_idx.shape != (rows, top_k):
+            raise RuntimeError("DeepEP internode scatter returned invalid receive dimensions")
     # Read only the native receive prefix and invalidate the full reserved tail.
     # Exact-count dispatch may shrink its index view; the handle keeps its extent.
     num_indices = state.scatter_output_index.numel()
@@ -587,9 +630,7 @@ def combine(
     hidden_dim = result.size(-1)
     num_local_tokens = result.numel() // hidden_dim
     state = _RouteTensors(context, handle_mem, num_local_tokens)
-    buffer = context.buffer
     state.require_phase(context, 2)
-    handle = state.native_handle(for_combine=True)
     if expert_out.dim() < 2 or not expert_out.is_contiguous():
         raise RuntimeError("expert_out must be contiguous and at least 2D [..., H]")
     if expert_out.dtype != torch.bfloat16:
@@ -601,18 +642,7 @@ def combine(
         "expert_out has too few rows for the dispatched expert layout",
     )
 
-    num_recv_rows = handle[3].size(0)
-    gather_index = state.scatter_output_index[:num_recv_rows]
-    gather_topk_ids = state.received_idx[:num_recv_rows]
-    # The caller already applied routing weights to expert_out. Unit gather
-    # coefficients sum expert contributions without applying those weights twice.
-    gather_weights = torch.ones_like(gather_topk_ids, dtype=torch.float32)
-    # Empty receivers still participate to obtain results for tokens sent away.
-    buffer.combine_gather(
-        expert_out.reshape(-1, hidden_dim), handle,
-        gather_index, gather_topk_ids, gather_weights,
-        out=result.reshape(-1, hidden_dim), config=context.combine_config,
-    )
+    state.combine_gather(expert_out.reshape(-1, hidden_dim), result.reshape(-1, hidden_dim))
 
 
 def dispatch_bwd(
@@ -627,9 +657,7 @@ def dispatch_bwd(
     num_tokens, hidden_dim = grad_tokens.shape
     top_k = grad_topk_weights.size(-1)
     state = _RouteTensors(context, handle_mem, num_tokens)
-    buffer = context.buffer
     state.require_phase(context, 2)
-    handle = state.native_handle(for_combine=True)
     if grad.dim() < 2 or not grad.is_contiguous() or not g_recv_topk_weights.is_contiguous():
         raise RuntimeError("grad must be at least 2D and both gradients must be contiguous")
     if grad.dtype != torch.bfloat16 or g_recv_topk_weights.dtype != torch.float32:
@@ -647,17 +675,9 @@ def dispatch_bwd(
         state.num_expert_rows, capacity,
         "grad has too few rows for the dispatched expert layout",
     )
-    num_recv_rows = handle[3].size(0)
-    gather_index = state.scatter_output_index[:num_recv_rows]
-    gather_topk_ids = state.received_idx[:num_recv_rows]
-    # Native reads expert-major FP32 weight gradients through gather_index.
-    # Unit coefficients avoid weighting token gradients again.
-    gather_weights = torch.ones_like(gather_index, dtype=torch.float32)
-    buffer.combine_gather(
-        grad.reshape(-1, hidden_dim), handle,
-        gather_index, gather_topk_ids, gather_weights,
-        topk_weights=g_recv_topk_weights, out=grad_tokens, out_topk_weights=grad_topk_weights,
-        config=context.combine_config,
+    state.combine_gather(
+        grad.reshape(-1, hidden_dim), grad_tokens,
+        weight_grad=g_recv_topk_weights.reshape(-1), grad_topk_weights=grad_topk_weights,
     )
 
 
@@ -692,7 +712,7 @@ def combine_bwd(
 
     # Cached scatter reads the forward row positions without applying routing
     # weights. Empty receivers also participate in this communication.
-    num_recv_rows = handle[3].size(0)
+    num_recv_rows = state.recv_rows(handle)
     grad_expert_out.zero_()
     buffer.dispatch_scatter(
         grad.reshape(-1, hidden_dim),
@@ -724,7 +744,6 @@ class DeepEPContext:
         self.num_channels = 0
         # Match native allocator alignment for typed routing views.
         self._route_alignment = 256
-        self._native_dtypes = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
         self._route_layouts = {}
         self._default_num_sms: Optional[int] = None
         self._failed = False
@@ -832,7 +851,8 @@ class DeepEPContext:
             self._failed = True
             raise RuntimeError("DeepEP buffer initialization failed; restart the EP processes") from error
         self.buffer = buffer
-        self.num_channels = num_sms // 2
+        # DeepEP schedules three blocks per internode channel and two locally.
+        self.num_channels = num_sms // (3 if buffer.runtime.get_num_rdma_ranks() > 1 else 2)
         self.num_experts = num_experts
         self.max_tokens_per_rank = max_tokens_per_rank
         self.recv_capacity_per_rank = recv_capacity_per_rank
