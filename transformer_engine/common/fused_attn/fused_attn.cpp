@@ -739,10 +739,14 @@ void nvte_populate_rng_state_async(NVTETensor rng_state_dst, const NVTETensor se
 NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig config,
                                                     const char **message) {
   NVTE_API_CALL(nvte_get_fused_attn_backend_v2);
+#ifdef NVTE_WITH_HIPDNN
+  return transformer_engine::fused_attn::get_hipdnn_fused_attn_backend_v2(config, message);
+#else
   if (message != nullptr) {
     *message = "CUDA fused attention is unavailable on HIP.";
   }
   return NVTE_No_Backend;
+#endif
 }
 
 void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) {

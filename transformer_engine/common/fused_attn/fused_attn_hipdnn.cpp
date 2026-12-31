@@ -27,6 +27,7 @@
 
 #include "../util/handle_manager.h"
 #include "utils.h"
+#include "config_and_params.h"
 
 namespace {
 
@@ -706,6 +707,33 @@ NVTE_Fused_Attn_Backend transformer_engine::fused_attn::get_hipdnn_fused_attn_ba
                       max_seqlen_kv, head_dim_qk, head_dim_v, window, nullptr, return_max_logit)) {
     if (is_training && cuda_graph && is_thd_query(qkv_layout)) return NVTE_No_Backend;
     return NVTE_F16_arbitrary_seqlen;
+  }
+  return NVTE_No_Backend;
+}
+
+NVTE_Fused_Attn_Backend transformer_engine::fused_attn::get_hipdnn_fused_attn_backend_v2(
+    NVTEFusedAttnConfig config, const char **message) {
+  const auto &cfg = *get_fused_attn_config(config);
+  if (!hipdnn_supported_arch()) {
+    if (message != nullptr) *message = "hipDNN fused attention is supported only on gfx936";
+    return NVTE_No_Backend;
+  }
+  const float dropout = cfg.is_training ? cfg.dropout : 0.0f;
+  const SdpaWindow window{cfg.window_size_left, cfg.window_size_right,
+                          cfg.bottom_right_diagonal};
+  const bool supported = hipdnn_supports(
+      cfg.is_training, cfg.qkv_dtype, cfg.qkv_dtype, cfg.qkv_layout, cfg.bias_type,
+      cfg.attn_mask_type, cfg.softmax_type, dropout, cfg.num_attn_heads, cfg.num_gqa_groups,
+      cfg.max_seqlen_q, cfg.max_seqlen_kv, cfg.head_dim_qk, cfg.head_dim_v, window, nullptr,
+      cfg.return_max_logit);
+  if (supported && !(cfg.is_training && cfg.cuda_graph && is_thd_query(cfg.qkv_layout))) {
+    if (message != nullptr) *message = "";
+    return NVTE_F16_arbitrary_seqlen;
+  }
+  if (message != nullptr) {
+    *message = (cfg.is_training && cfg.cuda_graph && is_thd_query(cfg.qkv_layout))
+                   ? "hipDNN THD attention does not support graph capture"
+                   : "Unsupported configuration for hipDNN fused attention";
   }
   return NVTE_No_Backend;
 }
