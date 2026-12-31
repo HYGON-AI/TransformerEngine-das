@@ -1022,11 +1022,7 @@ def get_attention_backend(
 
     if head_dim_qk != head_dim_v:
         qkv_layout_group = qkv_layout.replace("b", "").replace("s", "").replace("t", "")
-        if IS_HIP_EXTENSION:
-            if use_fused_attention:
-                logger.debug("Disabling FusedAttention as it does not support MLA in rocm backend.")
-            use_fused_attention = False
-        elif use_fused_attention and qkv_layout_group != "hd_hd_hd":
+        if use_fused_attention and qkv_layout_group != "hd_hd_hd":
             logger.debug(
                 "Disabling FusedAttention as MLA is not supported with qkv_layout = %s.",
                 qkv_layout,
@@ -1600,8 +1596,10 @@ def get_attention_backend(
                 "Disabling FusedAttention as dbias calculation is not supported for 111s"
             )
             use_fused_attention = False
-
-    # Filter: cuDNN support
+    # hipDNN FusedAttention on ROCm does not currently support score_mod.
+    if IS_HIP_EXTENSION and use_fused_attention and has_score_mod:
+        logger.debug("Disabling hipDNN FusedAttention for score_mod")
+        use_fused_attention = False
     fused_attention_backend = None
     if use_fused_attention:
         recipe = fp8_meta["recipe"] if (fp8 and fp8_meta["recipe"].fp8_dpa) else None
