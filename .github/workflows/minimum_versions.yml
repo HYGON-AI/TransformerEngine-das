@@ -141,6 +141,7 @@ jobs:
             export PIP_INDEX_URL="${DEVPI_URL%/}/nightly/dtk2610/+simple/"
           fi
           python3 -m pip install "torch==${MIN_HCU_TORCH_VERSION}"
+          bash .github/scripts/install_with_torch.sh triton "${MIN_HCU_TORCH_VERSION}"
           python3 - <<'PY'
           import os
           import torch
