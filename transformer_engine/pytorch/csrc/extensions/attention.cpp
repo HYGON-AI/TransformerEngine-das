@@ -373,13 +373,10 @@ std::vector<py::object> fused_attn_fwd(
     philox_unpack(init_philox_state(gen, draws), rng_state.data_ptr<int64_t>());
     // hipDNN takes a Philox counter. PyTorch counts individual draws.
     rng_state.select(0, 1).floor_divide_(4);
-  } else if (is_training) {
+  } else {
     rng_state = at::zeros({2}, q_tensor.options().dtype(at::kLong));
   }
-  TensorWrapper te_rng_state;
-  if (rng_state.defined()) {
-    te_rng_state = makeTransformerEngineTensor(rng_state);
-  }
+  TensorWrapper te_rng_state = makeTransformerEngineTensor(rng_state);
 #else
   // extract rng seed and offset
   auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
@@ -473,23 +470,15 @@ std::vector<py::object> fused_attn_fwd(
   size_t i = 0;
   at::Tensor output_tensor;
   // intermediate softmax stats tensor S
+  output_tensor =
+      allocateSpace(nvte_shape_to_vector(nvte_tensor_shape(nvte_aux_tensor_pack.tensors[i])),
+                    static_cast<DType>(nvte_tensor_type(nvte_aux_tensor_pack.tensors[i])), false);
 #ifdef __HIP_PLATFORM_AMD__
-  // Avoid creating an empty stats tensor when hipDNN inference only returns O.
-  const bool has_stats = nvte_aux_tensor_pack.size != 0;
-#else
-  constexpr bool has_stats = true;
-#endif
-  if (has_stats) {
-    output_tensor =
-        allocateSpace(nvte_shape_to_vector(nvte_tensor_shape(nvte_aux_tensor_pack.tensors[i])),
-                      static_cast<DType>(nvte_tensor_type(nvte_aux_tensor_pack.tensors[i])), false);
-#ifdef __HIP_PLATFORM_AMD__
-    if (uses_padding(attn_mask_type)) {
-      output_tensor.fill_(-std::numeric_limits<float>::infinity());
-    }
-#endif
-    set_tensor_param(i++, output_tensor);
+  if (uses_padding(attn_mask_type) && output_tensor.numel() > 0) {
+    output_tensor.fill_(-std::numeric_limits<float>::infinity());
   }
+#endif
+  set_tensor_param(i++, output_tensor);
   // return_max_logit=true allocates Max after S
   if (return_max_logit) {
     output_tensor =

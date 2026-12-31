@@ -836,13 +836,11 @@ extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor 
       stats.shape = shape;
       stats.dtype = DType::kFloat32;
     };
-    if (plan.stats) add_stats(config.lse_shape(q));
+    add_stats(plan.stats ? config.lse_shape(q) : Shape{0});
     if (plan.max_logit) add_stats(config.dense_stats_shape());
-    if (is_training) {
-      convertNVTETensorCheck(Aux_CTX_Tensors->tensors[index++])->data =
-          {nullptr, {2}, DType::kInt64};
-      if (bias) convertNVTETensorCheck(Aux_CTX_Tensors->tensors[index++])->data = *bias;
-    }
+    convertNVTETensorCheck(Aux_CTX_Tensors->tensors[index++])->data =
+        {nullptr, {2}, DType::kInt64};
+    if (bias) convertNVTETensorCheck(Aux_CTX_Tensors->tensors[index++])->data = *bias;
     Aux_CTX_Tensors->size = index;
     return;
   }
@@ -861,23 +859,22 @@ extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor 
     pack.emplace(plan.page_table_k, k_table->dptr);
     pack.emplace(plan.page_table_v, v_table->dptr);
   }
+  const size_t expected_size = (return_max_logit ? 3 : 2) + (bias ? 1 : 0);
+  NVTE_CHECK(Aux_CTX_Tensors && Aux_CTX_Tensors->size == expected_size,
+             "Incorrect hipDNN attention auxiliary tensor count");
+  size_t index = 0;
   if (plan.stats) {
-    const size_t expected_size = (return_max_logit ? 2 : 1) + (is_training ? (bias ? 2 : 1) : 0);
-    NVTE_CHECK(Aux_CTX_Tensors && Aux_CTX_Tensors->size == expected_size,
-               "Incorrect hipDNN attention auxiliary tensor count");
-    size_t index = 0;
     pack.emplace(plan.stats,
-                 check_stats_tensor(Aux_CTX_Tensors->tensors[index++], config.lse_shape(q)).dptr);
-    if (plan.max_logit) {
-      pack.emplace(
-          plan.max_logit,
-          check_stats_tensor(Aux_CTX_Tensors->tensors[index++], config.dense_stats_shape()).dptr);
-    }
-    if (is_training) {
-      convertNVTETensorCheck(Aux_CTX_Tensors->tensors[index])->data.dptr =
-          convertNVTETensorCheck(rng_state)->data.dptr;
-    }
+                 check_stats_tensor(Aux_CTX_Tensors->tensors[index], config.lse_shape(q)).dptr);
   }
+  ++index;
+  if (plan.max_logit) {
+    pack.emplace(
+        plan.max_logit,
+        check_stats_tensor(Aux_CTX_Tensors->tensors[index++], config.dense_stats_shape()).dptr);
+  }
+  convertNVTETensorCheck(Aux_CTX_Tensors->tensors[index])->data.dptr =
+      convertNVTETensorCheck(rng_state)->data.dptr;
   check_hipdnn(plan.graph.execute(handle, pack, wk.dptr));
 }
 
