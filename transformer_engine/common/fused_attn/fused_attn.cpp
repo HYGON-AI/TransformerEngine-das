@@ -19,6 +19,8 @@
 #include "../util/system.h"
 #include "fused_attn_f16_arbitrary_seqlen.h"
 #include "fused_attn_fp8.h"
+#elif defined(NVTE_WITH_HIPDNN)
+#include "fused_attn_hipdnn.h"
 #endif
 
 namespace transformer_engine {
@@ -804,7 +806,14 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
     float dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q,
     size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left,
     int64_t window_size_right, bool return_max_logit, bool cuda_graph, bool deterministic) {
+#ifdef NVTE_WITH_HIPDNN
+  return transformer_engine::fused_attn::get_hipdnn_fused_attn_backend(
+      is_training, q_dtype, kv_dtype, qkv_layout, bias_type, attn_mask_type, softmax_type, dropout,
+      num_attn_heads, num_gqa_groups, max_seqlen_q, max_seqlen_kv, head_dim_qk, head_dim_v,
+      window_size_left, window_size_right, return_max_logit, cuda_graph);
+#else
   return NVTE_No_Backend;
+#endif
 }
 
 void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
@@ -816,12 +825,39 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
                          const NVTETensor page_table_v, const NVTETensor rng_state,
                          size_t max_seqlen_q, size_t max_seqlen_kv, bool is_training,
                          bool return_max_logit, bool cuda_graph, float attn_scale, float dropout,
-                         NVTE_QKV_Layout qkv_layout, NVTE_Bias_Type bias_type,
+                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
+                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_Bias_Type bias_type,
                          NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
                          int64_t window_size_left, int64_t window_size_right,
                          bool bottom_right_diagonal, NVTETensor workspace, cudaStream_t stream) {
-  NVTE_ERROR("nvte_fused_attn_fwd is not supported on ROCm.");
+  nvte_hipdnn_fused_attn_fwd(
+      Q, K, V, Bias, SoftmaxOffset, S, O, Aux_CTX_Tensors, cu_seqlens_q, cu_seqlens_kv,
+      cu_seqlens_q_padded, cu_seqlens_kv_padded, page_table_k, page_table_v, rng_state,
+      max_seqlen_q, max_seqlen_kv, is_training, return_max_logit, cuda_graph, attn_scale, dropout,
+      qkv_layout, o_format, qkv_scale_inv_format, bias_type, attn_mask_type, softmax_type,
+      window_size_left, window_size_right, bottom_right_diagonal, workspace, false, stream);
 }
+
+#ifndef NVTE_WITH_HIPDNN
+// Keep the public forward wrapper linkable in ROCm builds without hipDNN.
+extern "C" void nvte_hipdnn_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
+                         const NVTETensor Bias, const NVTETensor SoftmaxOffset, NVTETensor S,
+                         NVTETensor O, NVTETensorPack *Aux_CTX_Tensors,
+                         const NVTETensor cu_seqlens_q, const NVTETensor cu_seqlens_kv,
+                         const NVTETensor cu_seqlens_q_padded,
+                         const NVTETensor cu_seqlens_kv_padded, const NVTETensor page_table_k,
+                         const NVTETensor page_table_v, const NVTETensor rng_state,
+                         size_t max_seqlen_q, size_t max_seqlen_kv, bool is_training,
+                         bool return_max_logit, bool cuda_graph, float attn_scale, float dropout,
+                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
+                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_Bias_Type bias_type,
+                         NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
+                         int64_t window_size_left, int64_t window_size_right,
+                         bool bottom_right_diagonal, NVTETensor workspace,
+                         bool compact_paged_cache, cudaStream_t stream) {
+  NVTE_ERROR("nvte_fused_attn_fwd is not supported on ROCm without hipDNN.");
+}
+#endif
 
 void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
                          const NVTETensor O, const NVTETensor dO, const NVTETensor S, NVTETensor dP,
@@ -831,12 +867,23 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
                          const NVTETensor cu_seqlens_q_padded,
                          const NVTETensor cu_seqlens_kv_padded, size_t max_seqlen_q,
                          size_t max_seqlen_kv, float attn_scale, float dropout,
-                         NVTE_QKV_Layout qkv_layout, NVTE_Bias_Type bias_type,
-                         NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-                         int64_t window_size_left, int64_t window_size_right,
-                         bool bottom_right_diagonal, bool deterministic, bool cuda_graph,
-                         NVTETensor workspace, cudaStream_t stream) {
-  NVTE_ERROR("nvte_fused_attn_bwd is not supported on ROCm.");
+                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
+                         NVTE_QKV_Format do_format, NVTE_QKV_Layout dqkv_layout,
+                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_QKV_Format do_scale_inv_format,
+                         NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
+                         NVTE_Softmax_Type softmax_type, int64_t window_size_left,
+                         int64_t window_size_right, bool bottom_right_diagonal, bool deterministic,
+                         bool cuda_graph, NVTETensor workspace, cudaStream_t stream) {
+#ifdef NVTE_WITH_HIPDNN
+  transformer_engine::fused_attn::hipdnn_fused_attn_bwd(
+      Q, K, V, O, dO, Aux_CTX_Tensors, dQ, dK, dV, dBias, cu_seqlens_q, cu_seqlens_kv,
+      cu_seqlens_q_padded, cu_seqlens_kv_padded, max_seqlen_q, max_seqlen_kv, attn_scale, dropout,
+      qkv_layout, o_format, do_format, dqkv_layout, bias_type, attn_mask_type, softmax_type,
+      window_size_left, window_size_right, bottom_right_diagonal, deterministic, cuda_graph,
+      workspace, stream);
+#else
+  NVTE_ERROR("nvte_fused_attn_bwd is not supported on ROCm without hipDNN.");
+#endif
 }
 
 uint32_t nvte_get_runtime_num_segments(NVTETensor cu_seqlen, NVTETensor workspace, size_t len,

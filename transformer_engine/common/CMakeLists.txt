@@ -655,6 +655,10 @@ else()
       IGNORES "*/amd_detail/*"
       CUSTOM_MAP_FILE "${TE}/hipify_custom_map.json"
   )
+  find_package(hipdnn_frontend CONFIG QUIET HINTS "${ROCM_PATH}")
+  if(TARGET hipdnn_frontend AND HIPDNN_ENABLE_SDPA)
+    list(APPEND transformer_engine_SOURCES fused_attn/fused_attn_hipdnn.cpp)
+  endif()
   get_hipified_list("${transformer_engine_SOURCES}" te_hip_sources)
   message("${message_line}")
   message(STATUS "nvte hipified sources: ${te_hip_sources}")
@@ -664,6 +668,10 @@ else()
                             "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
   target_include_directories(transformer_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(TARGET hipdnn_frontend AND HIPDNN_ENABLE_SDPA)
+    target_compile_definitions(transformer_engine PRIVATE NVTE_WITH_HIPDNN)
+    target_link_libraries(transformer_engine PRIVATE hipdnn_frontend ${CMAKE_DL_LIBS})
+  endif()
   # Aotriton is currently unsupported 
   set(AotritonAndCk_fused_attn "unsupported")
 
