@@ -33,6 +33,11 @@ class _PackedRows:
             return tensor[self.selector]
         return tensor.index_select(0, self.selector)
 
+    def gather_lse(self, stats_ht):
+        if isinstance(self.selector, slice):
+            return stats_ht[:, self.selector].contiguous()
+        return stats_ht.index_select(1, self.selector).contiguous()
+
     def restore(self, compact):
         if self.covers_buffer:
             return compact
@@ -54,7 +59,6 @@ def _row_map(starts, lengths, physical_tokens, device, original_cu=None):
     if contiguous:
         selector = slice(start, start + cu[-1])
     else:
-        # Ends and row shifts are per-sequence; expand the row map on device.
         ends = torch.tensor(cu[1:], device=device, dtype=torch.int64)
         shifts = torch.tensor(
             [row - offset for row, offset in zip(starts, cu)], device=device, dtype=torch.int64
@@ -69,46 +73,24 @@ def _row_map(starts, lengths, physical_tokens, device, original_cu=None):
     )
     return _PackedRows(selector, cu_device, max(lengths, default=0), physical_tokens, covers_buffer)
 
-def _check_tensors(q, k, v):
-    if q.shape[1] == 0 or q.shape[1] != k.shape[1] or k.shape[:2] != v.shape[:2]:
-        raise ValueError("MLA CP FA2 requires matching Q/K/V head counts and K/V token counts")
-    if q.device != k.device or q.device != v.device:
-        raise ValueError("MLA CP FA2 requires Q, K and V on the same device")
 
-def _step_rows(q, k, cu_q, cu_k, padded_q, padded_k, max_q, max_k, causal):
-    physical_q = cu_q if padded_q is None else padded_q
-    physical_k = cu_k if padded_k is None else padded_k
-    metadata = (cu_q, cu_k, physical_q, physical_k)
-    if (
-        any(
-            t.ndim != 1 or t.dtype != torch.int32 or t.device != q.device or t.shape != cu_q.shape
-            for t in metadata
-        )
-        or cu_q.numel() < 2
-    ):
-        raise ValueError("MLA CP FA2 requires equally sized device int32 THD cumulative lengths")
+def _step_rows(q, k, cu_q, cu_k, padded_q, padded_k, causal):
     if q.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("MLA CP FA2 THD packing requires host metadata and cannot be captured")
 
-    # The existing split varlen ABI receives compact tensor sizes and max lengths on the host.
-    # Read only the per-sequence metadata in one transfer, then expand indices on the device.
-    cu_q_host, cu_k_host, offsets_q, offsets_k = torch.stack(metadata).cpu().tolist()
+    # Transfer only distinct per-sequence metadata to host.
+    if padded_q is None and padded_k is None:
+        cu_q_host, cu_k_host = torch.stack((cu_q, cu_k)).cpu().tolist()
+        offsets_q, offsets_k = cu_q_host, cu_k_host
+    else:
+        physical_q = cu_q if padded_q is None else padded_q
+        physical_k = cu_k if padded_k is None else padded_k
+        cu_q_host, cu_k_host, offsets_q, offsets_k = (
+            torch.stack((cu_q, cu_k, physical_q, physical_k)).cpu().tolist()
+        )
+
     lengths_q = [b - a for a, b in zip(cu_q_host, cu_q_host[1:])]
     lengths_k = [b - a for a, b in zip(cu_k_host, cu_k_host[1:])]
-    for cu, offsets, lengths, tensor, max_length in (
-        (cu_q_host, offsets_q, lengths_q, q, max_q),
-        (cu_k_host, offsets_k, lengths_k, k, max_k),
-    ):
-        if (
-            cu[0] != 0
-            or offsets[0] != 0
-            or offsets[-1] > tensor.shape[0]
-            or any(
-                length < 0 or length > max_length or length > end - start
-                for length, start, end in zip(lengths, offsets, offsets[1:])
-            )
-        ):
-            raise ValueError("Invalid MLA CP FA2 THD lengths or physical offsets")
     if causal and lengths_q != lengths_k:
         raise ValueError("MLA CP FA2 causal steps require equal per-sequence Q and KV lengths")
 
@@ -135,24 +117,24 @@ def _step_rows(q, k, cu_q, cu_k, padded_q, padded_k, max_q, max_k, causal):
     ]
     return q_rows, k_rows, queries_without_keys
 
+
 def _pack_for_fa2(rows, tensor):
     packed = rows.gather(tensor)
-    # FA2 accepts token and head strides. Only the head dimension must be contiguous.
     return packed if packed.stride(-1) == 1 else packed.contiguous()
 
+
 @torch.no_grad()
-def fused_attn_fwd(q, k, v, cu_q, cu_k, padded_q, padded_k, max_q, max_k, scale, causal):
-    _check_tensors(q, k, v)
+def fused_attn_fwd(q, k, v, cu_q, cu_k, padded_q, padded_k, scale, causal):
     q_rows, k_rows, queries_without_keys = _step_rows(
-        q, k, cu_q, cu_k, padded_q, padded_k, max_q, max_k, causal
+        q, k, cu_q, cu_k, padded_q, padded_k, causal
     )
     rng = None
     if q_rows.max_seqlen:
         forward, _ = _fa2()
         out, lse, _, rng = forward(
-            _pack_for_fa2(q_rows, q),
-            _pack_for_fa2(k_rows, k),
-            _pack_for_fa2(k_rows, v),
+            q_rows.gather(q),
+            k_rows.gather(k),
+            k_rows.gather(v),
             q_rows.cu_seqlens,
             k_rows.cu_seqlens,
             q_rows.max_seqlen,
@@ -166,10 +148,10 @@ def fused_attn_fwd(q, k, v, cu_q, cu_k, padded_q, padded_k, max_q, max_k, scale,
             None,
             False,
         )
-        if lse.dtype != torch.float32 or lse.shape != (q.shape[1], out.shape[0]):
-            raise RuntimeError("MLA CP FA2 expected packed FP32 LSE with shape [H, Tq]")
         out = q_rows.restore(out)
-        stats = q_rows.restore(lse.transpose(0, 1)).contiguous()
+        stats = q_rows.restore(lse.transpose(0, 1))
+        if q_rows.covers_buffer:
+            stats = stats.contiguous()
     else:
         out = v.new_zeros((q.shape[0], q.shape[1], v.shape[-1]))
         stats = q.new_zeros(q.shape[:2], dtype=torch.float32)
@@ -178,6 +160,7 @@ def fused_attn_fwd(q, k, v, cu_q, cu_k, padded_q, padded_k, max_q, max_k, scale,
     if rng is None:
         rng = q.new_zeros((2,), dtype=torch.int64)
     return out, [stats.unsqueeze(-1), rng]
+
 
 @torch.no_grad()
 def fused_attn_bwd(
@@ -191,24 +174,17 @@ def fused_attn_bwd(
     cu_k,
     padded_q,
     padded_k,
-    max_q,
-    max_k,
     scale,
     causal,
     deterministic,
 ):
-    _check_tensors(q, k, v)
     if len(aux) != 2:
         raise ValueError("MLA CP FA2 backward requires LSE and RNG state")
     stats, rng = aux
-    if stats.shape != (*q.shape[:2], 1) or stats.dtype != torch.float32 or stats.device != q.device:
-        raise ValueError("MLA CP FA2 backward requires device FP32 LSE [Tq,H,1]")
-    output_shape = (*q.shape[:2], v.shape[-1])
-    if any(
-        t.shape != output_shape or t.dtype != q.dtype or t.device != q.device for t in (out, dout)
-    ):
-        raise ValueError("Invalid MLA CP FA2 backward O or dO")
-    q_rows, k_rows, _ = _step_rows(q, k, cu_q, cu_k, padded_q, padded_k, max_q, max_k, causal)
+    if stats.shape != (*q.shape[:2], 1) or stats.dtype != torch.float32:
+        raise ValueError("MLA CP FA2 backward requires FP32 LSE with shape [Tq, H, 1]")
+
+    q_rows, k_rows, _ = _step_rows(q, k, cu_q, cu_k, padded_q, padded_k, causal)
     if not q_rows.max_seqlen:
         return torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v), None, None
 
@@ -218,8 +194,8 @@ def fused_attn_bwd(
     packed_v = _pack_for_fa2(k_rows, v)
     packed_out = _pack_for_fa2(q_rows, out)
     packed_dout = _pack_for_fa2(q_rows, dout)
-    lse = q_rows.gather(stats.squeeze(-1)).transpose(0, 1).contiguous()
-    # The split backward consumes the O/LSE merged by Megatron across the full ring.
+    lse = q_rows.gather_lse(stats.squeeze(-1).transpose(0, 1))
+    # varlen_bwd zeros dq/dk/dv internally when zero_tensors=True; avoid double zeroing.
     dq, dk, dv, *_ = backward(
         packed_dout,
         packed_q,
@@ -227,9 +203,9 @@ def fused_attn_bwd(
         packed_v,
         packed_out,
         lse,
-        torch.zeros(packed_q.shape, dtype=q.dtype, device=q.device),
-        torch.zeros(packed_k.shape, dtype=k.dtype, device=k.device),
-        torch.zeros(packed_v.shape, dtype=v.dtype, device=v.device),
+        torch.empty(packed_q.shape, dtype=q.dtype, device=q.device),
+        torch.empty(packed_k.shape, dtype=k.dtype, device=k.device),
+        torch.empty(packed_v.shape, dtype=v.dtype, device=v.device),
         q_rows.cu_seqlens,
         k_rows.cu_seqlens,
         None,

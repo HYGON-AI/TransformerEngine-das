@@ -173,48 +173,42 @@ META_S = FP8FwdTensorIdx.GEMM3_OUTPUT
 META_DP = FP8BwdTensorIdx.GRAD_INPUT3
 
 def _use_mla_cp_fa2(backend, q, k, v, qkv_layout):
-
     mode = os.getenv("NVTE_MLA_CP", "fused")
     if mode == "fused":
         return False
     if mode != "flash":
         raise ValueError("NVTE_MLA_CP must be 'fused' or 'flash'")
-    if (
-        backend != FusedAttnBackend.F16_arbitrary_seqlen
-        or qkv_layout != "thd_thd_thd"
-        or not all(t.ndim == 3 and t.dtype == torch.bfloat16 for t in (q, k, v))
-        or (q.shape[-1], k.shape[-1], v.shape[-1]) != (192, 192, 128)
-    ):
-        return False
-    return True
+    return (
+        backend == FusedAttnBackend.F16_arbitrary_seqlen
+        and qkv_layout == "thd_thd_thd"
+        and all(t.ndim == 3 and t.dtype == torch.bfloat16 for t in (q, k, v))
+        and (q.shape[-1], k.shape[-1], v.shape[-1]) == (192, 192, 128)
+    )
 
-# The MLA CP adapter passes fixed options to FA2, including dropout=0.
-# Reject unsupported options from direct TE callers so they aren't silently ignored.
+
 def _check_mla_cp_fa2_options(
     dropout,
-    fake_dtype,
     o_format,
     attn_bias_type,
     attn_mask_type,
     softmax_type,
     window_size,
     bottom_right_diagonal,
-    cuda_graph,
+    **unsupported,
 ):
     if (
         dropout != 0.0
-        or fake_dtype != torch.bfloat16
         or o_format != "thd"
         or attn_bias_type != "no_bias"
         or attn_mask_type not in {"padding", "padding_causal"}
         or softmax_type != "vanilla"
         or tuple(window_size) != (-1, -1)
         or bottom_right_diagonal
-        or cuda_graph
+        or any(unsupported.values())
     ):
         raise ValueError(
-            "NVTE_MLA_CP=flash requires BF16 THD, dropout=0, no bias or window, "
-            "vanilla softmax, padding or padding_causal, and eager execution"
+            "NVTE_MLA_CP=flash requires BF16 THD training with dropout=0, "
+            "no bias/window/max_logit, vanilla softmax, and padding or padding_causal mask"
         )
 
 
@@ -404,35 +398,18 @@ def fused_attn_fwd(
 
         _check_mla_cp_fa2_options(
             dropout,
-            fake_dtype,
             o_format,
             attn_bias_type,
             attn_mask_type,
             softmax_type,
             window_size,
             bottom_right_diagonal,
-            cuda_graph,
+            infer=not is_training,
+            return_max_logit=return_max_logit,
+            attn_bias=attn_bias is not None,
+            softmax_offset=softmax_offset is not None,
+            paged_kv=page_table_k is not None or page_table_v is not None,
         )
-        # This adapter takes plain BF16 THD tensors and returns O, LSE, and RNG
-        # state for training. Reject requests for paged KV, quantization, bias,
-        # softmax offsets, or max logits.
-        if (
-            not is_training
-            or return_max_logit
-            or any(
-                x is not None
-                for x in (
-                    page_table_k,
-                    page_table_v,
-                    s_quantizer,
-                    o_quantizer,
-                    attn_bias,
-                    softmax_offset,
-                    qkv_scale_inv_format,
-                )
-            )
-        ):
-            raise ValueError("The MLA CP FA2 adapter does not support these forward options.")
         with torch.cuda.device(q.device):
             return _mla_cp_fa2.fused_attn_fwd(
                 q,
@@ -442,8 +419,6 @@ def fused_attn_fwd(
                 cu_seqlens_kv,
                 cu_seqlens_q_padded,
                 cu_seqlens_kv_padded,
-                max_seqlen_q,
-                max_seqlen_kv,
                 attn_scale,
                 attn_mask_type == "padding_causal",
             )
@@ -707,30 +682,15 @@ def fused_attn_bwd(
 
         _check_mla_cp_fa2_options(
             dropout,
-            fake_dtype,
             o_format,
             attn_bias_type,
             attn_mask_type,
             softmax_type,
             window_size,
             bottom_right_diagonal,
-            cuda_graph,
+            do_format=do_format != "thd",
+            dqkv_layout=dqkv_layout != "thd_thd_thd",
         )
-        if (
-            do_format != "thd"
-            or dqkv_layout != "thd_thd_thd"
-            or any(
-                x is not None
-                for x in (
-                    s_quantizer,
-                    dp_quantizer,
-                    dqkv_quantizer,
-                    qkv_scale_inv_format,
-                    do_scale_inv_format,
-                )
-            )
-        ):
-            raise ValueError("The MLA CP FA2 adapter does not support these backward options.")
         with torch.cuda.device(q.device):
             return _mla_cp_fa2.fused_attn_bwd(
                 q,
@@ -743,8 +703,6 @@ def fused_attn_bwd(
                 cu_seqlens_kv,
                 cu_seqlens_q_padded,
                 cu_seqlens_kv_padded,
-                max_seqlen_q,
-                max_seqlen_kv,
                 attn_scale,
                 attn_mask_type == "padding_causal",
                 deterministic,
