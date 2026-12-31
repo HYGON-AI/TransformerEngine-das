@@ -5,6 +5,7 @@
 """Python interface for fused attention extensions"""
 
 import math
+import os
 from enum import IntEnum
 from typing import Tuple, List, Union, Optional
 import torch
@@ -170,6 +171,45 @@ META_O = FP8FwdTensorIdx.GEMM2_INPUT
 META_DO = FP8BwdTensorIdx.GRAD_INPUT2
 META_S = FP8FwdTensorIdx.GEMM3_OUTPUT
 META_DP = FP8BwdTensorIdx.GRAD_INPUT3
+
+def _use_mla_cp_fa2(backend, q, k, v, qkv_layout):
+    mode = os.getenv("NVTE_MLA_CP", "fused")
+    if mode == "fused":
+        return False
+    if mode != "flash":
+        raise ValueError("NVTE_MLA_CP must be 'fused' or 'flash'")
+    return (
+        backend == FusedAttnBackend.F16_arbitrary_seqlen
+        and qkv_layout == "thd_thd_thd"
+        and all(t.ndim == 3 and t.dtype == torch.bfloat16 for t in (q, k, v))
+        and (q.shape[-1], k.shape[-1], v.shape[-1]) == (192, 192, 128)
+    )
+
+
+def _check_mla_cp_fa2_options(
+    dropout,
+    o_format,
+    attn_bias_type,
+    attn_mask_type,
+    softmax_type,
+    window_size,
+    bottom_right_diagonal,
+    **unsupported,
+):
+    if (
+        dropout != 0.0
+        or o_format != "thd"
+        or attn_bias_type != "no_bias"
+        or attn_mask_type not in {"padding", "padding_causal"}
+        or softmax_type != "vanilla"
+        or tuple(window_size) != (-1, -1)
+        or bottom_right_diagonal
+        or any(unsupported.values())
+    ):
+        raise ValueError(
+            "NVTE_MLA_CP=flash requires BF16 THD training with dropout=0, "
+            "no bias/window/max_logit, vanilla softmax, and padding or padding_causal mask"
+        )
 
 
 def fused_attn_fwd(
@@ -352,6 +392,36 @@ def fused_attn_fwd(
             f" attn_mask_type={attn_mask_type!r}, q.shape={list(q.shape)},"
             f" q.dtype={q.dtype}, backend={fused_attention_backend}."
         )
+
+    if _use_mla_cp_fa2(fused_attention_backend, q, k, v, qkv_layout):
+        from . import _mla_cp_fa2
+
+        _check_mla_cp_fa2_options(
+            dropout,
+            o_format,
+            attn_bias_type,
+            attn_mask_type,
+            softmax_type,
+            window_size,
+            bottom_right_diagonal,
+            infer=not is_training,
+            return_max_logit=return_max_logit,
+            attn_bias=attn_bias is not None,
+            softmax_offset=softmax_offset is not None,
+            paged_kv=page_table_k is not None or page_table_v is not None,
+        )
+        with torch.cuda.device(q.device):
+            return _mla_cp_fa2.fused_attn_fwd(
+                q,
+                k,
+                v,
+                cu_seqlens_q,
+                cu_seqlens_kv,
+                cu_seqlens_q_padded,
+                cu_seqlens_kv_padded,
+                attn_scale,
+                attn_mask_type == "padding_causal",
+            )
 
     if fused_attention_backend == FusedAttnBackend["F16_arbitrary_seqlen"]:
         rng_elts_per_thread = BACKEND_F16arb_ELTS_PER_THREADS
@@ -607,6 +677,36 @@ def fused_attn_bwd(
             f" attn_mask_type={attn_mask_type!r}, q.shape={list(q.shape)},"
             f" q.dtype={q.dtype}, backend={fused_attention_backend}."
         )
+    if _use_mla_cp_fa2(fused_attention_backend, q, k, v, qkv_layout):
+        from . import _mla_cp_fa2
+
+        _check_mla_cp_fa2_options(
+            dropout,
+            o_format,
+            attn_bias_type,
+            attn_mask_type,
+            softmax_type,
+            window_size,
+            bottom_right_diagonal,
+            do_format=do_format != "thd",
+            dqkv_layout=dqkv_layout != "thd_thd_thd",
+        )
+        with torch.cuda.device(q.device):
+            return _mla_cp_fa2.fused_attn_bwd(
+                q,
+                k,
+                v,
+                o,
+                d_o,
+                aux_ctx_tensors,
+                cu_seqlens_q,
+                cu_seqlens_kv,
+                cu_seqlens_q_padded,
+                cu_seqlens_kv_padded,
+                attn_scale,
+                attn_mask_type == "padding_causal",
+                deterministic,
+            )
 
     if len(aux_ctx_tensors) < 1:
         raise ValueError(
